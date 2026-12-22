@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Команды и подтверждения Cascading Bridge",
+  "x-owner": "api",
+  "$defs": {
+    "connection": {
+      "x-owner": "api",
+      "type": "object", "additionalProperties": false, "required": ["ws_url", "room_name", "token"],
+      "properties": {"ws_url": {"$ref": "common.schema.json#/$defs/ws_url"}, "room_name": {"$ref": "common.schema.json#/$defs/id"}, "token": {"$ref": "common.schema.json#/$defs/jwt"}}
+    },
+    "command": {
+      "x-owner": "api",
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "command_id", "meeting_id", "node_id", "generation", "operation", "issued_at", "expires_at"],
+      "properties": {
+        "version": {"const": 1}, "command_id": {"$ref": "common.schema.json#/$defs/uuid"}, "meeting_id": {"$ref": "common.schema.json#/$defs/id"}, "node_id": {"$ref": "common.schema.json#/$defs/id"}, "generation": {"type": "integer", "minimum": 1}, "operation": {"enum": ["start", "stop"]}, "issued_at": {"$ref": "common.schema.json#/$defs/timestamp"}, "expires_at": {"$ref": "common.schema.json#/$defs/timestamp"}, "upstream_node_id": {"$ref": "common.schema.json#/$defs/id"}, "upstream": {"$ref": "#/$defs/connection"}, "edge": {"$ref": "#/$defs/connection"}
+      },
+      "allOf": [{"if": {"properties": {"operation": {"const": "start"}}}, "then": {"required": ["upstream_node_id", "upstream", "edge"]}, "else": {"not": {"anyOf": [{"required": ["upstream_node_id"]}, {"required": ["upstream"]}, {"required": ["edge"]}]}}}],
+      "description": "Core NATS bridge.<node_id>.cmd, только целевому мосту. node_id должен совпадать с subject. generation монотонно растёт для пары meeting_id/node_id, сравнивается с сохранённой API генерацией маршрута. Дубликат command_id идемпотентен; меньшая generation и истёкшая expires_at отклоняются. expires_at > issued_at и не позже срока JWT. upstream JWT: hidden=true, canSubscribe=true, canPublish=false; edge JWT: canPublish=true. Команды не сохраняются в JetStream/KV и не журналируются: содержат JWT. При отсутствии status API повторяет ту же актуальную команду в пределах срока, не считает доставку подтверждением готовности."
+    },
+    "status": {
+      "x-owner": "bridge-{node_id}",
+      "type": "object", "additionalProperties": false,
+      "required": ["version", "command_id", "meeting_id", "node_id", "generation", "bridge_instance_id", "state", "observed_at"],
+      "properties": {"version": {"const": 1}, "command_id": {"$ref": "common.schema.json#/$defs/uuid"}, "meeting_id": {"$ref": "common.schema.json#/$defs/id"}, "node_id": {"$ref": "common.schema.json#/$defs/id"}, "generation": {"type": "integer", "minimum": 1}, "bridge_instance_id": {"$ref": "common.schema.json#/$defs/uuid"}, "state": {"enum": ["starting", "ready", "stopped", "failed"]}, "observed_at": {"$ref": "common.schema.json#/$defs/timestamp"}, "ready_until": {"$ref": "common.schema.json#/$defs/timestamp"}, "error": {"$ref": "common.schema.json#/$defs/error"}},
+      "allOf": [
+        {"if": {"properties": {"state": {"const": "ready"}}}, "then": {"required": ["ready_until"]}, "else": {"not": {"required": ["ready_until"]}}},
+        {"if": {"properties": {"state": {"const": "failed"}}}, "then": {"required": ["error"]}, "else": {"not": {"required": ["error"]}}}
+      ],
+      "description": "Core NATS bridge.<node_id>.status. ready только после подключения upstream и edge и готовности передачи комнаты. Пока маршрут готов, повторять каждые 2 с: observed_at < ready_until <= observed_at+10 с. API проверяет subject, command_id, generation, instance и срок; expired ready не разрешает назначение. Новый процесс создаёт новый bridge_instance_id и подтверждает маршрут заново; старое подтверждение не переносится. Node Agent остаётся независимым."
+    }
+  }
+}

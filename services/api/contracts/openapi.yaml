@@ -1,0 +1,355 @@
+openapi: 3.1.0
+x-owner: api
+info:
+  title: REST API автономной ВКС
+  version: 1.0.0
+  description: >-
+    На этапе 2 реализованы встречи, join, hand и approve. Результаты и WebSocket
+    описаны для следующих этапов. Все операции требуют API Bearer JWT доверенного
+    издателя и проверки доступа к встрече; LiveKit JWT не заменяет API JWT.
+    Недостаточно запросить role=speaker: право публикации проверяется сервером.
+    Время UTC, таймкоды в миллисекундах от начала встречи. Независимые состояния
+    не сворачиваются в один статус. Результаты media, ASR и AI доступны независимо.
+    Только API владеет PostgreSQL и миграциями: импортирует JSON-результаты из RustFS
+    по durable событиям до Ack. Core progress может отсутствовать целиком и не влияет
+    на сохранение успешных результатов.
+jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
+servers:
+  - url: /v1
+security:
+  - bearerAuth: []
+paths:
+  /meetings:
+    get:
+      operationId: listMeetings
+      summary: Получить доступные пользователю встречи
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Страница встреч, сортировка created_at и meeting_id по убыванию
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/meeting_list
+        default:
+          $ref: '#/components/responses/Error'
+    post:
+      operationId: createMeeting
+      summary: Создать встречу в начальных состояниях
+      description: >-
+        meeting_id назначает API. meeting_state=scheduled; остальные три состояния=pending.
+        title и scenario неизменны после начала записи. Создание требует права организатора.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: schemas/rest.schema.json#/$defs/create_meeting
+      responses:
+        '201':
+          description: Встреча создана
+          headers:
+            Location:
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/meeting
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    get:
+      operationId: getMeeting
+      summary: Получить актуальные постоянные состояния встречи
+      responses:
+        '200':
+          $ref: '#/components/responses/Meeting'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/start:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    post:
+      operationId: startMeeting
+      summary: Начать запланированную встречу
+      description: >-
+        Только организатор; scheduled → live. Повтор для live возвращает текущую встречу.
+        API выбирает Origin с проверкой свежести Node Agent и ёмкости; если подходящей
+        ноды нет, 503 и состояние остаётся scheduled. Запуск записи подтверждается отдельно
+        рекордером, а не фактом HTTP-ответа.
+      responses:
+        '200':
+          $ref: '#/components/responses/Meeting'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/NoCapacity'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/end:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    post:
+      operationId: endMeeting
+      summary: Завершить активную встречу
+      description: >-
+        Только организатор; live → ended, повтор ended идемпотентен.
+        Остановка рекордера запускает finalizing; ответ не означает готовность записи,
+        транскрипта или отчёта. Времена начала и окончания устанавливает сервер.
+      responses:
+        '200':
+          $ref: '#/components/responses/Meeting'
+        '409':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/cancel:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    post:
+      operationId: cancelMeeting
+      summary: Отменить ещё не начатую встречу
+      description: Только организатор; scheduled → cancelled, повтор cancelled идемпотентен.
+      responses:
+        '200':
+          $ref: '#/components/responses/Meeting'
+        '409':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/join:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    post:
+      operationId: joinMeeting
+      summary: Выдать короткоживущий JWT и адрес выбранного SFU
+      description: >-
+        Только live. Спикер — Origin; зритель — Origin или Edge после подтверждения Bridge.
+        Перед каждой выдачей проверяются возраст KV nodes (<10 с по времени KV), online,
+        sfu_healthy, известная достаточная ёмкость и непросроченная готовность всей цепочки.
+        При отсутствии маршрута 503, не выдавать JWT на неподходящую ноду.
+        Ответ содержит Cache-Control: no-store; токены не журналируются.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: schemas/rest.schema.json#/$defs/join_request
+      responses:
+        '200':
+          $ref: '#/components/responses/Connection'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/NoCapacity'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/hand:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    put:
+      operationId: raiseHand
+      summary: Поднять собственную руку
+      description: Идемпотентно; только участник активной встречи, user_id берётся из API JWT.
+      responses:
+        '200':
+          description: Рука поднята
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/hand
+        default:
+          $ref: '#/components/responses/Error'
+    delete:
+      operationId: lowerHand
+      summary: Опустить собственную руку
+      responses:
+        '204':
+          description: Рука опущена, включая повторный запрос
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/participants/{user_id}/approve:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+      - name: user_id
+        in: path
+        required: true
+        schema:
+          $ref: ../../../contracts/schemas/common.schema.json#/$defs/id
+    post:
+      operationId: approveSpeaker
+      summary: Одобрить выступление зрителя
+      description: >-
+        Только ведущий. Сохраняет разрешение canPublish для целевого участника и опускает
+        его руку. Повтор идемпотентен. Участник получает новый Origin JWT собственным
+        POST join с role=speaker; токен участника ведущему не возвращается.
+      responses:
+        '204':
+          description: Разрешение сохранено
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/recording:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    get:
+      operationId: getRecording
+      summary: Получить временную ссылку на готовый recording.webm
+      description: >-
+        Доступность не зависит от транскрипта и анализа; 409, пока recording_state не ready.
+        Временная ссылка должна поддерживать HTTP Range для перемотки, HTTPS в эксплуатации.
+        API не раскрывает постоянные ключи S3 и не выдаёт URL внутреннего Docker DNS.
+      responses:
+        '200':
+          description: Короткоживущая ссылка
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/playback
+        '409':
+          $ref: '#/components/responses/NotReady'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/transcript:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    get:
+      operationId: getTranscript
+      summary: Получить транскрипт с таймкодами и русским поиском
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - name: q
+          in: query
+          description: Полнотекстовый запрос на русском; пустой параметр равнозначен отсутствию поиска
+          schema:
+            type: string
+            maxLength: 1024
+      responses:
+        '200':
+          description: Готовый транскрипт независимо от статуса анализа
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/transcript
+        '409':
+          $ref: '#/components/responses/NotReady'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/report:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    get:
+      operationId: getReport
+      summary: Получить валидированный сценарный отчёт
+      responses:
+        '200':
+          description: Отчёт соответствующей сценарию формы
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/report
+        '409':
+          $ref: '#/components/responses/NotReady'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/progress:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    get:
+      operationId: watchProgress
+      summary: Открыть WebSocket прогресса обработки
+      description: >-
+        Авторизация до upgrade, проверка Origin по разрешённому списку и права чтения встречи.
+        Для браузера допускается защищённая HttpOnly SameSite cookie API-сеанса;
+        долгоживущий JWT в query запрещён. Отсутствие валидного JWT/cookie — 401.
+        Только серверные JSON-кадры progress.schema.json, без подтверждений и replay.
+        После подключения/переподключения клиент делает GET встречи: Core NATS прогресс может теряться.
+      security:
+        - bearerAuth: []
+        - browserSession: []
+      responses:
+        '101':
+          description: WebSocket установлен; каждый текстовый кадр соответствует x-message-schema
+          x-message-schema:
+            $ref: ../../../contracts/schemas/progress.schema.json
+        default:
+          $ref: '#/components/responses/Error'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    browserSession:
+      type: apiKey
+      in: cookie
+      name: vks_session
+      description: HttpOnly Secure SameSite=Strict cookie, создаваемая доверенным шлюзом авторизации
+  parameters:
+    MeetingId:
+      name: meeting_id
+      in: path
+      required: true
+      schema:
+        $ref: ../../../contracts/schemas/common.schema.json#/$defs/id
+    Limit:
+      name: limit
+      in: query
+      schema:
+        type: integer
+        minimum: 1
+        maximum: 100
+        default: 50
+    Cursor:
+      name: cursor
+      in: query
+      schema:
+        type: string
+        minLength: 1
+  responses:
+    Meeting:
+      description: Текущее состояние встречи
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/meeting
+    Connection:
+      description: Реквизиты подключения текущего пользователя
+      headers:
+        Cache-Control:
+          schema:
+            const: no-store
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/connection
+    Error:
+      description: >-
+        400 invalid_request; 401 unauthenticated; 403 forbidden; 404 not_found;
+        409 invalid_state/resource_not_ready; 503 no_capacity/dependency_unavailable.
+        message на русском, без секретов и лишних ПДн; retryable описывает возможность повтора.
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
+    NoCapacity:
+      description: Нет свежего подходящего SFU/готового маршрута; error.code=no_capacity, retryable=true
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
+    NotReady:
+      description: Результат ещё не готов или соответствующая ветка завершилась ошибкой; error.code=resource_not_ready
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response

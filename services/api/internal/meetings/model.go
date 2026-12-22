@@ -1,0 +1,95 @@
+package meetings
+
+import (
+	"context"
+	"time"
+)
+
+// Principal — проверенная учётная запись API, а не идентификатор LiveKit.
+// MeetingID ограничивает приглашение одной встречей; роль организатора не даёт прав на чужие встречи.
+type Principal struct {
+	UserID    string
+	Organizer bool
+	MeetingID string
+}
+
+// Connection содержит краткоживущие параметры подключения пользователя к LiveKit.
+type Connection struct {
+	MeetingID string `json:"meeting_id"`
+	NodeID    string `json:"node_id"`
+	WSURL     string `json:"ws_url"`
+	RoomName  string `json:"room_name"`
+
+	Token      string    `json:"token"`
+	ExpiresAt  time.Time `json:"expires_at"`
+	CanPublish bool      `json:"can_publish"`
+}
+
+// Placement проверяет текущую ёмкость и готовность маршрута при каждой выдаче подключения.
+// Методы вызываются под блокировкой строки встречи и должны учитывать отмену контекста.
+type Placement interface {
+	Start(context.Context, string) error
+	Join(ctx context.Context, meetingID, userID string, speaker bool) (Connection, error)
+}
+
+type states struct {
+	Meeting       string `json:"meeting_state"`
+	Recording     string `json:"recording_state"`
+	Transcription string `json:"transcription_state"`
+	Analysis      string `json:"analysis_state"`
+}
+
+type meeting struct {
+	ID       string `json:"meeting_id"`
+	Title    string `json:"title"`
+	Scenario string `json:"scenario"`
+
+	CreatedAt  time.Time  `json:"created_at"`
+	StartedAt  *time.Time `json:"started_at"`
+	EndedAt    *time.Time `json:"ended_at"`
+	DurationMS *int64     `json:"duration_ms"`
+
+	States      states  `json:"states"`
+	ManifestKey *string `json:"manifest_key"`
+	MediaKey    *string `json:"media_key"`
+
+	owner *string
+}
+
+type pageCursor struct {
+	CreatedAt time.Time `json:"created_at"`
+	MeetingID string    `json:"meeting_id"`
+}
+
+func (m meeting) host(p Principal) bool {
+	return m.owner != nil && p.Organizer && *m.owner == p.UserID
+}
+
+// Старые встречи без владельца недоступны даже по приглашению.
+func (m meeting) readable(p Principal) bool {
+	return m.owner != nil && (m.host(p) || p.MeetingID == m.ID)
+}
+
+// Повтор уже выполненного перехода не должен заново запускать внешние операции.
+func transition(current, action string) (string, bool, error) {
+	var from, to string
+	switch action {
+	case "start":
+		from, to = "scheduled", "live"
+	case "end":
+		from, to = "live", "ended"
+	case "cancel":
+		from, to = "scheduled", "cancelled"
+	default:
+		return "", false, invalidRequest
+	}
+
+	if current == to {
+		return to, false, nil
+	}
+	if current != from {
+		return "", false, invalidState
+	}
+
+	return to, true, nil
+}

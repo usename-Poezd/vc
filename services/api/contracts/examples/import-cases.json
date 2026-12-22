@@ -1,0 +1,61 @@
+{
+  "x-owner": "api",
+  "description": "API-специфичные примеры поведения durable consumer api, не JSON Schema-тесты и не реализация. event_case ссылается по name на ../../../../contracts/examples/cases.json; event_patch — JSON Merge Patch RFC 7396 к instance. before задаёт сохранённую проекцию, seen_event_ids — уже закоммиченные event_id. s3 и commit моделируют наблюдаемый исход операции. expected задаёт обязательный результат обработки: ack означает Ack только после commit либо для уже закоммиченного event_id, unacked — отсутствие Ack/Term при ошибке; publish_dlq всегда false. Доступность повторной доставки ограничена хранением MEETINGS 7 суток.",
+  "cases": [
+    {
+      "name": "import-before-ack", "event_case": "transcribed-silence",
+      "before": {"transcript_revision": null, "transcription_state": "pending"}, "seen_event_ids": [], "s3": "valid", "commit": "success",
+      "expected": {"transcript_revision": 2, "transcription_state": "ready", "persist_event_id": true, "ack": true, "publish_dlq": false}
+    },
+    {
+      "name": "redelivery-after-commit-before-ack", "event_case": "transcribed-silence",
+      "before": {"transcript_revision": 2, "transcription_state": "ready"}, "seen_event_ids": ["0bb1128b-4430-479d-92d0-dee8ac8b5a06"],
+      "expected": {"unchanged": true, "read_s3": false, "ack": true, "publish_dlq": false}
+    },
+    {
+      "name": "old-transcript-does-not-overwrite", "event_case": "transcribed-silence",
+      "before": {"transcript_revision": 3, "transcription_state": "ready"}, "seen_event_ids": [], "s3": "valid", "commit": "success",
+      "expected": {"transcript_revision": 3, "transcription_state": "ready", "persist_event_id": true, "ack": true, "publish_dlq": false}
+    },
+    {
+      "name": "old-report-does-not-overwrite", "event_case": "analyzed-lecture",
+      "before": {"transcript_revision": 2, "report_revision": 3, "analysis_state": "ready"}, "seen_event_ids": [], "s3": "valid", "commit": "success",
+      "expected": {"transcript_revision": 2, "report_revision": 3, "analysis_state": "ready", "persist_event_id": true, "ack": true, "publish_dlq": false}
+    },
+    {
+      "name": "report-for-old-transcript-does-not-complete-new-analysis", "event_case": "analyzed-lecture",
+      "before": {"transcript_revision": 3, "report_revision": null, "analysis_state": "pending"}, "seen_event_ids": [], "s3": "valid", "commit": "success",
+      "expected": {"transcript_revision": 3, "analysis_state": "pending", "persist_event_id": true, "ack": true, "publish_dlq": false}
+    },
+    {
+      "name": "s3-unavailable-keeps-delivery", "event_case": "transcribed-silence",
+      "before": {"transcript_revision": null, "transcription_state": "pending"}, "seen_event_ids": [], "s3": "unavailable",
+      "expected": {"unchanged": true, "persist_event_id": false, "unacked": true, "publish_dlq": false}
+    },
+    {
+      "name": "invalid-s3-keeps-delivery", "event_case": "transcribed-silence",
+      "before": {"transcript_revision": null, "transcription_state": "pending"}, "seen_event_ids": [], "s3": "invalid",
+      "expected": {"unchanged": true, "persist_event_id": false, "unacked": true, "publish_dlq": false}
+    },
+    {
+      "name": "postgres-failure-keeps-delivery", "event_case": "transcribed-silence",
+      "before": {"transcript_revision": null, "transcription_state": "pending"}, "seen_event_ids": [], "s3": "valid", "commit": "failure",
+      "expected": {"unchanged": true, "persist_event_id": false, "unacked": true, "publish_dlq": false}
+    },
+    {
+      "name": "dlq-is-persisted-not-republished", "event_case": "dlq-ai",
+      "before": {"transcript_revision": 1, "analysis_state": "pending"}, "seen_event_ids": [], "commit": "success",
+      "expected": {"transcript_revision": 1, "analysis_state": "failed_ai", "persist_error": true, "persist_event_id": true, "ack": true, "publish_dlq": false}
+    },
+    {
+      "name": "dlq-import-failure-keeps-delivery", "event_case": "dlq-ai",
+      "before": {"transcript_revision": 1, "analysis_state": "pending"}, "seen_event_ids": [], "commit": "failure",
+      "expected": {"unchanged": true, "persist_event_id": false, "unacked": true, "publish_dlq": false}
+    },
+    {
+      "name": "old-dlq-preserves-new-success", "event_case": "dlq-ai",
+      "before": {"transcript_revision": 2, "report_revision": 2, "analysis_state": "ready"}, "seen_event_ids": [], "commit": "success",
+      "expected": {"transcript_revision": 2, "report_revision": 2, "analysis_state": "ready", "persist_error": true, "persist_event_id": true, "ack": true, "publish_dlq": false}
+    }
+  ]
+}

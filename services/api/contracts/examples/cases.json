@@ -1,0 +1,253 @@
+{
+  "x-owner": "api",
+  "description": "В каждом случае schema разрешается относительно этого файла, instance проверяется Draft 2020-12 с format checker; valid задаёт ожидаемый результат. Фиктивные токены не являются секретами и не принимаются LiveKit.",
+  "cases": [
+    {
+      "name": "recorded-without-recorder-notifications", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": true,
+      "instance": {"dimension": "recording_state", "from": "pending", "to": "recorded", "trigger": "meetings.recorded"}
+    },
+    {
+      "name": "media-ready-without-progress", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": true,
+      "instance": {"dimension": "recording_state", "from": "recorded", "to": "ready", "trigger": "meetings.media_ready"}
+    },
+    {
+      "name": "transcription-ready-without-progress", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": true,
+      "instance": {"dimension": "transcription_state", "from": "pending", "to": "ready", "trigger": "meetings.transcribed"}
+    },
+    {
+      "name": "analysis-ready-without-progress", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": true,
+      "instance": {"dimension": "analysis_state", "from": "pending", "to": "ready", "trigger": "meetings.analyzed"}
+    },
+    {
+      "name": "media-retry-success-without-progress", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": true,
+      "instance": {"dimension": "recording_state", "from": "failed", "to": "ready", "trigger": "meetings.media_ready"}
+    },
+    {
+      "name": "asr-retry-success-without-progress", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": true,
+      "instance": {"dimension": "transcription_state", "from": "failed", "to": "ready", "trigger": "meetings.transcribed"}
+    },
+    {
+      "name": "ai-retry-success-without-progress", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": true,
+      "instance": {"dimension": "analysis_state", "from": "failed_ai", "to": "ready", "trigger": "meetings.analyzed"}
+    },
+    {
+      "name": "reject-core-progress-as-state-trigger", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": false,
+      "instance": {"dimension": "analysis_state", "from": "pending", "to": "ready", "trigger": "progress.mtg_lecture"}
+    },
+    {
+      "name": "reject-rest-transcript-invalid-shared-segment", "schema": "../schemas/rest.schema.json#/$defs/transcript", "valid": false,
+      "instance": {"meeting_id": "mtg_lecture", "revision": 1, "segments": [{"segment_id": "seg_001", "user_id": "u_1", "display_name": "Анна", "start_ms": -1, "end_ms": 100, "text": "Текст"}], "next_cursor": null}
+    },
+    {
+      "name": "reject-rest-report-scenario-shape", "schema": "../schemas/rest.schema.json#/$defs/report", "valid": false,
+      "instance": {"meeting_id": "mtg_lecture", "scenario": "lecture", "revision": 1, "transcript_revision": 1, "content": {"competencies": [], "hard_skills": [], "soft_skills": [], "risks": [], "candidate_quotes": []}}
+    },
+    {
+      "name": "create-lecture",
+      "schema": "../schemas/rest.schema.json#/$defs/create_meeting",
+      "valid": true,
+      "instance": {
+        "title": "Лекция о WebRTC",
+        "scenario": "lecture"
+      }
+    },
+    {
+      "name": "create-interview",
+      "schema": "../schemas/rest.schema.json#/$defs/create_meeting",
+      "valid": true,
+      "instance": {
+        "title": "Собеседование Go-разработчика",
+        "scenario": "hr_interview"
+      }
+    },
+    {
+      "name": "initial-states",
+      "schema": "../schemas/states.schema.json#/$defs/initial",
+      "valid": true,
+      "instance": {
+        "meeting_state": "scheduled",
+        "recording_state": "pending",
+        "transcription_state": "pending",
+        "analysis_state": "pending"
+      }
+    },
+    {
+      "name": "independent-failed-ai",
+      "schema": "../schemas/states.schema.json",
+      "valid": true,
+      "instance": {
+        "meeting_state": "ended",
+        "recording_state": "ready",
+        "transcription_state": "ready",
+        "analysis_state": "failed_ai"
+      }
+    },
+    {
+      "name": "valid-recorded-transition",
+      "schema": "../schemas/states.schema.json#/$defs/transition",
+      "valid": true,
+      "instance": {
+        "dimension": "recording_state",
+        "from": "finalizing",
+        "to": "recorded",
+        "trigger": "meetings.recorded"
+      }
+    },
+    {
+      "name": "reject-skipped-recording",
+      "schema": "../schemas/states.schema.json#/$defs/transition",
+      "valid": false,
+      "instance": {
+        "dimension": "recording_state",
+        "from": "pending",
+        "to": "ready",
+        "trigger": "meetings.media_ready"
+      }
+    },
+    {
+      "name": "reject-analysis-rollback",
+      "schema": "../schemas/states.schema.json#/$defs/transition",
+      "valid": false,
+      "instance": {
+        "dimension": "analysis_state",
+        "from": "ready",
+        "to": "pending",
+        "trigger": "analysis_retry_requested"
+      }
+    },
+    {
+      "name": "rest-created-meeting",
+      "schema": "../schemas/rest.schema.json#/$defs/meeting",
+      "valid": true,
+      "instance": {
+        "meeting_id": "mtg_9f2a1c",
+        "title": "Собеседование Go-разработчика",
+        "scenario": "hr_interview",
+        "created_at": "2026-12-21T09:00:00Z",
+        "started_at": null,
+        "ended_at": null,
+        "duration_ms": null,
+        "states": {
+          "meeting_state": "scheduled",
+          "recording_state": "pending",
+          "transcription_state": "pending",
+          "analysis_state": "pending"
+        },
+        "manifest_key": null,
+        "media_key": null
+      }
+    },
+    {
+      "name": "rest-playback",
+      "schema": "../schemas/rest.schema.json#/$defs/playback",
+      "valid": true,
+      "instance": {
+        "url": "https://vks.local/media/mtg_9f2a1c/recording.webm?example=not-a-signature",
+        "expires_at": "2026-12-21T11:05:00Z",
+        "duration_ms": 2740000
+      }
+    },
+    {
+      "name": "rest-transcript",
+      "schema": "../schemas/rest.schema.json#/$defs/transcript",
+      "valid": true,
+      "instance": {
+        "meeting_id": "mtg_9f2a1c",
+        "revision": 1,
+        "segments": [
+          {
+            "segment_id": "seg_001",
+            "user_id": "u_cand_2",
+            "display_name": "Иван (Кандидат)",
+            "start_ms": 48500,
+            "end_ms": 51200,
+            "text": "Я использовал Go для обработки событий."
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    {
+      "name": "rest-report-lecture",
+      "schema": "../schemas/rest.schema.json#/$defs/report",
+      "valid": true,
+      "instance": {
+        "meeting_id": "mtg_lecture",
+        "scenario": "lecture",
+        "revision": 1,
+        "transcript_revision": 1,
+        "content": {
+          "topics": [
+            {
+              "title": "Передача медиа",
+              "summary": "Обсуждалась передача RTP через SFU.",
+              "start_ms": 0,
+              "end_ms": 60000
+            }
+          ],
+          "glossary": [
+            {
+              "term": "SFU",
+              "definition": "Сервер выборочной пересылки медиапотоков."
+            }
+          ],
+          "homework": [],
+          "questions": []
+        }
+      }
+    },
+    {
+      "name": "rest-report-interview",
+      "schema": "../schemas/rest.schema.json#/$defs/report",
+      "valid": true,
+      "instance": {
+        "meeting_id": "mtg_9f2a1c",
+        "scenario": "hr_interview",
+        "revision": 1,
+        "transcript_revision": 1,
+        "content": {
+          "competencies": [
+            {
+              "name": "Go",
+              "assessment": "Кандидат описал опыт обработки событий.",
+              "evidence": [
+                {
+                  "user_id": "u_cand_2",
+                  "start_ms": 48500,
+                  "end_ms": 51200,
+                  "text": "Я использовал Go для обработки событий."
+                }
+              ]
+            }
+          ],
+          "hard_skills": [
+            "Go"
+          ],
+          "soft_skills": [],
+          "risks": [],
+          "candidate_quotes": [
+            {
+              "user_id": "u_cand_2",
+              "start_ms": 48500,
+              "end_ms": 51200,
+              "text": "Я использовал Go для обработки событий."
+            }
+          ]
+        }
+      }
+    },
+    {
+      "name": "rest-no-capacity",
+      "schema": "../schemas/rest.schema.json#/$defs/error_response",
+      "valid": true,
+      "instance": {
+        "error": {
+          "code": "no_capacity",
+          "message": "Нет свежего готового маршрута с достаточной ёмкостью",
+          "retryable": true
+        },
+        "request_id": "req_001"
+      }
+    }
+  ]
+}

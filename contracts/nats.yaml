@@ -1,0 +1,225 @@
+asyncapi: 3.0.0
+x-owner: api
+info:
+  title: NATS-контракты автономной ВКС
+  version: 1.0.0
+  description: >-
+    JSON UTF-8. Этап 2 использует KV nodes и room_routes. Запуск Bridge и
+    обработка записей относятся к следующим этапам.
+    JetStream обеспечивает at-least-once, Core NATS не сохраняет сообщения.
+    Subject и идентификаторы payload сверяются потребителем. Межполевые ограничения,
+    сравнение времени и ревизий дополняют структурную JSON Schema-валидацию.
+    Только API владеет PostgreSQL и миграциями; воркеры не имеют подключения к БД.
+    ASR и AI сохраняют целые неизменяемые JSON-результаты в RustFS до публикации события.
+    API получает все пять subjects MEETINGS отдельным durable pull consumer api,
+    читает S3, валидирует и сохраняет результат с event_id транзакционно до Ack.
+defaultContentType: application/json
+channels:
+  recorded:
+    address: meetings.recorded
+    messages:
+      event:
+        $ref: '#/components/messages/Recorded'
+    x-transport: jetstream
+    x-publisher: recorder
+    x-consumers: [media, asr, api]
+  mediaReady:
+    address: meetings.media_ready
+    messages:
+      event:
+        $ref: '#/components/messages/MediaReady'
+    x-transport: jetstream
+    x-publisher: media
+    x-consumers: [api]
+  transcribed:
+    address: meetings.transcribed
+    messages:
+      event:
+        $ref: '#/components/messages/Transcribed'
+    x-transport: jetstream
+    x-publisher: asr
+    x-consumers: [ai, api]
+  analyzed:
+    address: meetings.analyzed
+    messages:
+      event:
+        $ref: '#/components/messages/Analyzed'
+    x-transport: jetstream
+    x-publisher: ai
+    x-consumers: [api]
+  dlq:
+    address: meetings.dlq
+    messages:
+      event:
+        $ref: '#/components/messages/Dlq'
+    x-transport: jetstream
+    x-publishers: [media, asr, ai]
+    x-consumers: [api]
+  bridgeCommand:
+    address: bridge.{node_id}.cmd
+    parameters:
+      node_id:
+        description: Один токен по common.schema.json#/$defs/id, ID целевого Edge
+    messages:
+      command:
+        $ref: '#/components/messages/BridgeCommand'
+    x-transport: core
+    x-publisher: api
+    x-consumer: bridge-{node_id}
+  bridgeStatus:
+    address: bridge.{node_id}.status
+    parameters:
+      node_id:
+        description: Один токен по common.schema.json#/$defs/id, ID отправившего Edge
+    messages:
+      status:
+        $ref: '#/components/messages/BridgeStatus'
+    x-transport: core
+    x-publisher: bridge-{node_id}
+    x-consumer: api
+  progress:
+    address: progress.{meeting_id}
+    parameters:
+      meeting_id:
+        description: Один токен по common.schema.json#/$defs/id
+    messages:
+      progress:
+        $ref: '#/components/messages/Progress'
+    x-transport: core
+    x-publishers: [media, asr, ai]
+    x-consumer: api
+components:
+  messages:
+    Recorded:
+      x-owner: recorder
+      payload:
+        $ref: schemas/events.schema.json#/$defs/recorded
+    MediaReady:
+      x-owner: media
+      payload:
+        $ref: schemas/events.schema.json#/$defs/media_ready
+    Transcribed:
+      x-owner: asr
+      payload:
+        $ref: schemas/events.schema.json#/$defs/transcribed
+    Analyzed:
+      x-owner: ai
+      payload:
+        $ref: schemas/events.schema.json#/$defs/analyzed
+    Dlq:
+      x-owners-by-stage: {media: media, asr: asr, ai: ai}
+      payload:
+        $ref: schemas/events.schema.json#/$defs/dlq
+    BridgeCommand:
+      x-owner: api
+      payload:
+        $ref: schemas/bridge.schema.json#/$defs/command
+    BridgeStatus:
+      x-owner: bridge-{node_id}
+      payload:
+        $ref: schemas/bridge.schema.json#/$defs/status
+    Progress:
+      x-owners-by-stage: {media: media, asr: asr, ai: ai}
+      payload:
+        $ref: schemas/progress.schema.json
+x-jetstream:
+  stream: MEETINGS
+  replicas:
+    single_host: 1
+    cluster: 3
+  delivery: at-least-once
+  subjects: [meetings.recorded, meetings.media_ready, meetings.transcribed, meetings.analyzed, meetings.dlq]
+  x-api-subscription: Отдельный durable pull consumer api, filter_subject=meetings.>; не живая Core-подписка и не очередь media/asr/ai.
+  deduplication_header: Nats-Msg-Id
+  deduplication_value: event_id
+  consumers:
+    api:
+      durable_name: api
+      delivery: pull
+      filter_subject: meetings.>
+      ack_policy: explicit
+      max_deliver: -1
+      max_ack_pending: 1
+      ack_wait_seconds: 60
+    media:
+      filter_subject: meetings.recorded
+      ack_policy: explicit
+      max_deliver: 3
+      max_ack_pending: 4
+      ack_wait_seconds: 120
+    asr:
+      filter_subject: meetings.recorded
+      ack_policy: explicit
+      max_deliver: 3
+      max_ack_pending: 2
+      ack_wait_seconds: 120
+    ai:
+      filter_subject: meetings.transcribed
+      ack_policy: explicit
+      max_deliver: 3
+      max_ack_pending: 1
+      ack_wait_seconds: 120
+  x-rules:
+    - Каждый воркер использует свой durable pull consumer; media и asr не состоят в одной очереди. API использует независимый durable pull consumer api для всех пяти subjects, включая DLQ.
+    - Воркеры продлевают AckWait через InProgress до истечения 120 с; API при долгом импорте S3 продлевает свой AckWait до истечения 60 с.
+    - Воркер сохраняет S3-объект до публикации следующего события, его PubAck — до Ack входного сообщения. ASR и AI не записывают PostgreSQL.
+    - Только воркеры после третьей ошибки сначала получают PubAck meetings.dlq, затем Term исходного сообщения; API DLQ не публикует и не перепубликует.
+    - API валидирует S3-объект и соответствие meeting_id, scenario, ревизий, ключа и segment_count; commit результата, состояния и event_id в PostgreSQL выполняется до Ack.
+    - Повтор event_id после commit подтверждается без повторных изменений; меньшие ревизии не перезаписывают новые, ошибочные или непрочитанные результаты не получают успешный Ack.
+    - API max_deliver=-1 не ограничивает число повторных доставок при сбоях S3/PostgreSQL только в пределах хранения MEETINGS (7 суток), а не бессрочно; DLQ также сохраняется транзакционно до Ack, не откатывает более новые готовые результаты.
+    - Core progress остаётся неперсистентным, может отсутствовать целиком и не является условием успешного завершения.
+    - MaxDeliver не создаёт DLQ автоматически; авария на последней доставке требует advisory/reconciliation.
+    - Общая модель GPU требует суммарной конкурентности AI=1, а не одного consumer на каждый процесс.
+x-s3:
+  bucket: recordings
+  key_mapping: Удалить ровно начальный recordings/ логического пути; имя бакета не входит в S3 Key.
+  artifacts:
+    manifest:
+      owner: recorder
+      key: recordings/<meeting_id>/manifest.json
+      schema:
+        $ref: schemas/manifest.schema.json
+    media:
+      owner: media
+      key: recordings/<meeting_id>/recording.webm
+      content_type: video/webm
+    transcript:
+      owner: asr
+      key: recordings/<meeting_id>/transcripts/<transcript_revision>.json
+      content_type: application/json
+      schema:
+        $ref: schemas/artifacts.schema.json#/$defs/transcript
+    report:
+      owner: ai
+      key: recordings/<meeting_id>/reports/<report_revision>.json
+      content_type: application/json
+      schema:
+        $ref: schemas/artifacts.schema.json#/$defs/report
+  x-rules:
+    - В JSON-объекте revision равен transcript_revision или report_revision соответствующего события и положительному числу в ключе.
+    - Ревизии монотонны в пределах встречи и вида артефакта; новая ревизия получает новый ключ. Опубликованные объекты неизменяемы.
+    - AI читает полный S3-транскрипт по transcript_key и scenario события, а не REST или PostgreSQL.
+    - API — единственный владелец PostgreSQL и миграций, импортирует результат после валидации из S3; воркеры не подключаются к БД.
+x-kv:
+  nodes:
+    key: nodes.{node_id}
+    schema:
+      $ref: schemas/node.schema.json
+    ttl_seconds: 10
+    history: 1
+    heartbeat_seconds: 2
+    writer: node-{node_id}
+    reader: api
+    watch: nodes.*
+  room_routes:
+    key: rooms.{meeting_id}
+    schema:
+      $ref: schemas/room-route.schema.json
+    ttl_seconds: 0
+    history: 1
+    writer: api
+    reader: api
+    write_policy: create-or-compare-and-set-kv-revision
+x-inbox:
+  prefix: _INBOX.{role}
+  description: Раздельные CustomInboxPrefix для api, recorder, media, asr, ai, node-origin-1, node-edge-1; права ответов не пересекаются. Bridge не использует inbox и подписан только на собственный bridge.<node_id>.cmd.

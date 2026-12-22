@@ -1,0 +1,28 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Deny",
+      "Action": ["admin:*"]
+    },
+    {
+      "Effect": "Deny",
+      "Action": ["s3:*"],
+      "Resource": ["arn:aws:s3:::recordings/*/*/*/*"]
+    },
+    {
+      "Effect": "Deny",
+      "Action": ["s3:GetObject"],
+      "Resource": ["arn:aws:s3:::recordings/*/*/recording.webm"]
+    },
+    {
+      "Effect": "Allow",
+      "Action": ["s3:GetObject"],
+      "Resource": [
+        "arn:aws:s3:::recordings/*/recording.webm",
+        "arn:aws:s3:::recordings/*/transcripts/*.json",
+        "arn:aws:s3:::recordings/*/reports/*.json"
+      ]
+    }
+  ]
+}

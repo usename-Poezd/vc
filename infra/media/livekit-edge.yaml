@@ -1,0 +1,26 @@
+port: 7980
+bind_addresses: [0.0.0.0]
+prometheus:
+  port: 6790
+rtc:
+  tcp_port: 7981
+  udp_port: 7982
+  port_range_start: 0
+  port_range_end: 0
+  use_external_ip: false
+  enable_loopback_candidate: true
+  advertise_internal_ip: true
+turn:
+  enabled: true
+  bind_addresses: [0.0.0.0]
+  udp_port: 3479
+  tls_port: 0
+  relay_range_start: 30500
+  relay_range_end: 30999
+  allow_restricted_peer_cidrs: [127.0.0.1/32]
+room:
+  enabled_codecs:
+    - mime: audio/opus
+    - mime: video/vp9
+logging:
+  level: info

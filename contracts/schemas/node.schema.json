@@ -1,0 +1,21 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Снимок Node Agent в KV nodes, ключ nodes.<node_id>",
+  "x-owner": "node-{node_id}",
+  "type": "object", "additionalProperties": false,
+  "required": ["node_id", "role", "public_ws_url", "status", "sfu_healthy", "nic_source", "uplink_cap_mbps", "uplink_used_mbps", "uplink_avail_mbps", "active_rooms", "active_participants", "published_tracks", "packet_loss_percent", "cpu_percent", "updated_at"],
+  "properties": {
+    "node_id": {"$ref": "common.schema.json#/$defs/id"}, "role": {"enum": ["origin", "edge"]}, "public_ws_url": {"$ref": "common.schema.json#/$defs/ws_url"},
+    "status": {"enum": ["online", "unhealthy", "draining"]}, "sfu_healthy": {"type": "boolean"}, "nic_source": {"enum": ["host", "livekit_metrics"]},
+    "uplink_cap_mbps": {"type": "number", "exclusiveMinimum": 0},
+    "uplink_used_mbps": {"type": ["number", "null"], "minimum": 0}, "uplink_avail_mbps": {"type": ["number", "null"], "minimum": 0},
+    "active_rooms": {"type": ["integer", "null"], "minimum": 0}, "active_participants": {"type": ["integer", "null"], "minimum": 0}, "published_tracks": {"type": ["integer", "null"], "minimum": 0},
+    "packet_loss_percent": {"type": ["number", "null"], "minimum": 0, "maximum": 100}, "cpu_percent": {"type": ["number", "null"], "minimum": 0, "maximum": 100}, "updated_at": {"$ref": "common.schema.json#/$defs/timestamp"}
+  },
+  "allOf": [
+    {"if": {"properties": {"status": {"const": "online"}}}, "then": {"properties": {"sfu_healthy": {"const": true}}}},
+    {"if": {"properties": {"status": {"const": "unhealthy"}}}, "then": {"properties": {"sfu_healthy": {"const": false}}}},
+    {"if": {"properties": {"uplink_used_mbps": {"type": "null"}}}, "then": {"properties": {"uplink_avail_mbps": {"type": "null"}}}, "else": {"properties": {"uplink_avail_mbps": {"type": "number"}}}}
+  ],
+  "description": "TTL 10 с, History 1, heartbeat 2 с и сразу при изменении статуса. Возраст проверяется по времени записи KV, не updated_at. uplink_avail_mbps=max(0, cap-used); used не ограничивается cap. Неизвестные показатели — null. Отсутствие свежести определяет API, агент не публикует stale. Состояние моста сюда не входит."
+}

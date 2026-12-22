@@ -1,0 +1,71 @@
+name: dipl-vks-local
+
+include:
+  - path: [compose.postgres.yaml, compose.nats.yaml, compose.storage.yaml, compose.api.yaml]
+  - compose.origin.yaml
+  - compose.edge.yaml
+
+x-agent: &agent
+  build: ./services/node-agent
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+  depends_on:
+    nats-init: {condition: service_completed_successfully}
+
+services:
+  node-agent-origin:
+    <<: *agent
+    networks: [origin-media, private]
+    environment:
+      NODE_ID: origin-1
+      NODE_ROLE: origin
+      PUBLIC_WS_URL: ${ORIGIN_PUBLIC_WS_URL:?run make init}
+      UPLINK_CAP_MBPS: ${ORIGIN_UPLINK_CAP_MBPS:?run make init}
+      NIC_SOURCE: livekit_metrics
+      LIVEKIT_HEALTH_URL: http://livekit-origin:7880/
+      LIVEKIT_METRICS_URL: http://livekit-origin:6789/metrics
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: ${NATS_NODE_ORIGIN_PASSWORD:?run make init}
+
+  node-agent-edge:
+    <<: *agent
+    networks: [edge-media, private]
+    environment:
+      NODE_ID: edge-1
+      NODE_ROLE: edge
+      PUBLIC_WS_URL: ${EDGE_PUBLIC_WS_URL:?run make init}
+      UPLINK_CAP_MBPS: ${EDGE_UPLINK_CAP_MBPS:?run make init}
+      NIC_SOURCE: livekit_metrics
+      LIVEKIT_HEALTH_URL: http://livekit-edge:7980/
+      LIVEKIT_METRICS_URL: http://livekit-edge:6790/metrics
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: ${NATS_NODE_EDGE_PASSWORD:?run make init}
+
+  # Отдельный вход для локальной разработки API. В сети воркеров SQL не слушает.
+  postgres-local:
+    image: nginx:1.30.9-alpine
+    restart: unless-stopped
+    networks: [local, database]
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
+    volumes:
+      - ./infra/postgres-local.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      api-migrate: {condition: service_completed_successfully}
+
+  gateway:
+    image: nginx:1.30.9-alpine
+    restart: unless-stopped
+    networks: [local, private]
+    ports:
+      - "127.0.0.1:${NATS_PORT:-4222}:4222"
+    volumes:
+      - ./infra/local.conf:/etc/nginx/nginx.conf:ro
+    depends_on:
+      nats-init: {condition: service_completed_successfully}
+      storage-init: {condition: service_completed_successfully}
+
+networks:
+  local: {}

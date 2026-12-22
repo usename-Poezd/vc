@@ -1,0 +1,78 @@
+# Только для отдельного Linux-медиа-хоста, поверх compose.edge.yaml.
+# Host network убирает Docker NAT встроенного TURN. Не подключайте к нему
+# общую сеть хранилищ. HTTP/метрики/UI остаются на loopback.
+# ICE TCP слушает wildcard: firewall для 7981/tcp обязателен, UDP-порты:
+# 7982,3479. Relay 30500–30999 не открывать снаружи.
+# NODE_IP — доступный клиентам IPv4 SFU, MEDIA_BIND_IP — IP хоста.
+name: dipl-vks-edge
+
+services:
+  node-agent-edge:
+    build: ./services/node-agent
+    network_mode: host
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    volumes:
+      - ./tls/ca.crt:/tls/ca.crt:ro
+    environment:
+      NODE_ID: edge-1
+      NODE_ROLE: edge
+      PUBLIC_WS_URL: ${EDGE_PUBLIC_WS_URL:?set public wss URL}
+      UPLINK_CAP_MBPS: ${EDGE_UPLINK_CAP_MBPS:?set uplink capacity}
+      NIC_SOURCE: host
+      NIC_INTERFACE: ${NIC_INTERFACE:?set external interface}
+      LIVEKIT_HEALTH_URL: http://127.0.0.1:7980/
+      LIVEKIT_METRICS_URL: http://127.0.0.1:6790/metrics
+      NATS_URL: tls://${AGENT_NATS_HOST:?set NATS VPN host}:${NATS_PORT:-4222}
+      NATS_CA_FILE: /tls/ca.crt
+      NATS_PASSWORD: ${NATS_NODE_EDGE_PASSWORD:?set agent password}
+
+  livekit-edge:
+    network_mode: host
+    networks: !reset []
+    ports: !reset []
+    volumes: !reset []
+    command: []
+    environment:
+      NODE_IP: ${EDGE_NODE_IP:?run make init}
+      LIVEKIT_CONFIG: |
+        port: 7980
+        bind_addresses: [127.0.0.1]
+        prometheus:
+          port: 6790
+        rtc:
+          tcp_port: 7981
+          udp_port: 7982
+          port_range_start: 0
+          port_range_end: 0
+          use_external_ip: false
+          enable_loopback_candidate: true
+          advertise_internal_ip: true
+        turn:
+          enabled: true
+          bind_addresses: ["${EDGE_MEDIA_BIND_IP:-127.0.0.1}"]
+          udp_port: 3479
+          tls_port: 0
+          relay_range_start: 30500
+          relay_range_end: 30999
+          allow_restricted_peer_cidrs: [127.0.0.1/32, "${EDGE_NODE_IP:?run make init}/32"]
+        room:
+          enabled_codecs:
+            - mime: audio/opus
+            - mime: video/vp9
+        logging:
+          level: info
+
+  prometheus-edge:
+    network_mode: host
+    networks: !reset []
+    command:
+      - --config.file=/etc/prometheus/prometheus.yaml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+      - --web.listen-address=127.0.0.1:19091
+    volumes:
+      - ./infra/media/prometheus-edge-host.yaml:/etc/prometheus/prometheus.yaml:ro

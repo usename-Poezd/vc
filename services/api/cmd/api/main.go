@@ -1,0 +1,108 @@
+// Команда api запускает HTTP-сервис или выпускает пропуск по запросу оператора.
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
+	"time"
+
+	"dipl/api/internal/meetings"
+	"dipl/api/internal/routing"
+	"dipl/api/internal/tokens"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+func main() {
+	if err := run(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func run() error {
+	key := tokens.AccessKey(os.Getenv("API_JWT_SECRET"))
+	if len(key) < 32 {
+		return errors.New("API_JWT_SECRET must contain at least 32 bytes")
+	}
+
+	if len(os.Args) > 1 {
+		if os.Args[1] != "issue-token" {
+			return errors.New("usage: api [issue-token -user ID (-organizer | -meeting ID)]")
+		}
+
+		return issueToken(key, os.Args[2:])
+	}
+
+	// Выпуск пропуска не зависит от доступности БД, брокера и медиа-хостов.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	return serve(ctx, key)
+}
+
+func serve(ctx context.Context, key tokens.AccessKey) error {
+	roles, keys, err := nodes()
+	if err != nil {
+		return err
+	}
+
+	db, err := pgxpool.New(ctx, "user=api connect_timeout=3 timezone=UTC")
+	if err != nil {
+		return errors.New("invalid PostgreSQL configuration")
+	}
+	defer db.Close()
+
+	if err := db.Ping(ctx); err != nil {
+		return errors.New("cannot connect to PostgreSQL as api")
+	}
+
+	nc, err := broker()
+	if err != nil {
+		return err
+	}
+	defer nc.Close()
+
+	router, err := routing.New(ctx, nc, roles)
+	if err != nil {
+		return fmt.Errorf("initialize routing: %w", err)
+	}
+
+	placement := tokens.Placement{Router: router, Keys: keys}
+	mux := http.NewServeMux()
+
+	// Доступность API не означает, что есть свободный SFU для нового участника.
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
+	mux.Handle("/", meetings.New(db, placement, key.Authenticate))
+
+	return listen(ctx, mux)
+}
+
+func listen(ctx context.Context, handler http.Handler) error {
+	server := &http.Server{
+		Addr:              ":8080",
+		Handler:           handler,
+		ReadHeaderTimeout: 3 * time.Second,
+		ReadTimeout:       5 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       time.Minute,
+	}
+
+	result := make(chan error, 1)
+	go func() { result <- server.ListenAndServe() }()
+
+	select {
+	case err := <-result:
+		return err
+
+	case <-ctx.Done():
+		// Сигнал уже отменил ctx. Для завершения принятых запросов нужен отдельный срок.
+		stop, done := context.WithTimeout(context.Background(), 8*time.Second)
+		defer done()
+		return server.Shutdown(stop)
+	}
+}

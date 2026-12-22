@@ -1,0 +1,60 @@
+services:
+  nats:
+    # Изменение ACL меняет образ: Compose перезапускает брокер до nats-init.
+    build:
+      context: ./infra/nats
+      dockerfile_inline: |
+        FROM nats:2.11.17-alpine
+        COPY nats.conf tls.conf /etc/nats/
+    command: ["--config", "/etc/nats/nats.conf"]
+    restart: unless-stopped
+    environment:
+      NATS_USER: ${NATS_USER:?run make init}
+      NATS_PASSWORD: ${NATS_PASSWORD:?run make init}
+      NATS_NODE_ORIGIN_PASSWORD: ${NATS_NODE_ORIGIN_PASSWORD:?run make init}
+      NATS_NODE_EDGE_PASSWORD: ${NATS_NODE_EDGE_PASSWORD:?run make init}
+      NATS_BRIDGE_EDGE_PASSWORD: ${NATS_BRIDGE_EDGE_PASSWORD:?run make init}
+      NATS_API_PASSWORD: ${NATS_API_PASSWORD:?run make init}
+      NATS_RECORDER_PASSWORD: ${NATS_RECORDER_PASSWORD:?run make init}
+      NATS_MEDIA_PASSWORD: ${NATS_MEDIA_PASSWORD:?run make init}
+      NATS_ASR_PASSWORD: ${NATS_ASR_PASSWORD:?run make init}
+      NATS_AI_PASSWORD: ${NATS_AI_PASSWORD:?run make init}
+    volumes:
+      - nats_data:/data
+    networks: [private]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 5s
+
+  nats-init:
+    image: natsio/nats-box:0.18.1
+    entrypoint: ["/bin/sh", "/etc/nats/init.sh"]
+    restart: "no"
+    user: "1000:1000"
+    working_dir: /tmp
+    environment:
+      NATS_URL: nats://nats:4222
+      NATS_USER: ${NATS_USER:?run make init}
+      NATS_PASSWORD: ${NATS_PASSWORD:?run make init}
+      NATS_TIMEOUT: 5s
+    volumes:
+      - ./infra/nats/init.sh:/etc/nats/init.sh:ro
+      - ./infra/nats/topology.json:/etc/nats/topology.json:ro
+    depends_on:
+      nats:
+        condition: service_healthy
+    networks: [private]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  nats_data:

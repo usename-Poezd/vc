@@ -1,0 +1,62 @@
+services:
+  livekit-origin:
+    image: livekit/livekit-server:v1.14.1
+    command: [--config, /etc/livekit.yaml]
+    environment:
+      NODE_IP: ${ORIGIN_NODE_IP:-127.0.0.1}
+      LIVEKIT_KEYS: |
+        "${ORIGIN_LIVEKIT_API_KEY:?run make init}": "${ORIGIN_LIVEKIT_API_SECRET:?run make init}"
+    volumes:
+      - ./infra/media/livekit-origin.yaml:/etc/livekit.yaml:ro
+    ports:
+      # Сигналинг доступен только локальному внешнему TLS-терминатору.
+      - "127.0.0.1:7880:7880/tcp"
+      # Метрики — только локальному Node Agent, не внешним клиентам.
+      - "127.0.0.1:6789:6789/tcp"
+      - "${ORIGIN_MEDIA_BIND_IP:-127.0.0.1}:7881:7881/tcp"
+      - "${ORIGIN_MEDIA_BIND_IP:-127.0.0.1}:7882:7882/udp"
+      - "${ORIGIN_MEDIA_BIND_IP:-127.0.0.1}:3478:3478/udp"
+      # Relay 30000–30499 используется только между TURN и своим SFU
+      # в одном netns; публиковать диапазон через Docker NAT не требуется.
+    networks: [origin-media]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -T, "2", -O, /dev/null, http://127.0.0.1:7880/]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  prometheus-origin:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yaml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+      - --web.listen-address=0.0.0.0:9090
+    volumes:
+      - ./infra/media/prometheus-origin.yaml:/etc/prometheus/prometheus.yaml:ro
+      - prometheus-origin-data:/prometheus
+    # Ни Prometheus, ни его UI не публикуются на хост.
+    networks: [origin-media]
+    depends_on:
+      livekit-origin:
+        condition: service_healthy
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+networks:
+  # Не internal: true: SFU должен отправлять WebRTC-пакеты внешним клиентам.
+  # SFU не подключается к общей приватной сети хранилищ и NATS.
+  origin-media:
+    driver: bridge
+
+volumes:
+  prometheus-origin-data:

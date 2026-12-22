@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Оперативный прогресс для WebSocket-хаба",
+  "x-owner": "api",
+  "x-publishers-by-stage": {"media": "media", "asr": "asr", "ai": "ai"},
+  "type": "object", "additionalProperties": false,
+  "required": ["version", "meeting_id", "stage", "state", "percent", "updated_at"],
+  "properties": {"version": {"const": 1}, "meeting_id": {"$ref": "common.schema.json#/$defs/id"}, "stage": {"enum": ["media", "asr", "ai"]}, "state": {"enum": ["processing", "ready", "failed", "failed_ai"]}, "percent": {"type": ["number", "null"], "minimum": 0, "maximum": 100}, "updated_at": {"$ref": "common.schema.json#/$defs/timestamp"}, "error": {"$ref": "common.schema.json#/$defs/error"}},
+  "allOf": [
+    {"if": {"properties": {"stage": {"const": "ai"}}}, "then": {"properties": {"state": {"enum": ["processing", "ready", "failed_ai"]}}}, "else": {"properties": {"state": {"enum": ["processing", "ready", "failed"]}}}},
+    {"if": {"properties": {"state": {"const": "ready"}}}, "then": {"properties": {"percent": {"const": 100}}}},
+    {"if": {"properties": {"state": {"enum": ["failed", "failed_ai"]}}}, "then": {"required": ["error"]}, "else": {"not": {"required": ["error"]}}}
+  ],
+  "description": "Core NATS progress.<meeting_id>, тот же JSON отправляется по WebSocket после авторизации. meeting_id обязан совпадать с subject. Потеря/перестановка сообщения допустима: это не источник истины, не изменяет постоянное состояние; после переподключения клиент делает GET встречи. percent=null означает неизвестную долю, не ноль."
+}

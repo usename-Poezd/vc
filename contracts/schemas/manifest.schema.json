@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Итоговый манифест поканальной записи",
+  "x-owner": "recorder",
+  "type": "object", "additionalProperties": false,
+  "required": ["meeting_id", "scenario", "started_at", "duration_ms", "tracks"],
+  "properties": {
+    "meeting_id": {"$ref": "common.schema.json#/$defs/id"},
+    "scenario": {"$ref": "common.schema.json#/$defs/scenario"},
+    "started_at": {"$ref": "common.schema.json#/$defs/timestamp"},
+    "duration_ms": {"type": "integer", "minimum": 0},
+    "tracks": {"type": "array", "items": {"$ref": "#/$defs/track"}, "description": "Каждое переподключение создаёт отдельный сегмент. Разрешены два логических видеоканала: экран и камера; одновременно не более одного каждого вида. Число сегментов после переподключений не ограничивается двумя. Пустая встреча допустима; временное перекрытие каналов контролирует рекордер."}
+  },
+  "$defs": {
+    "track": {
+      "type": "object", "additionalProperties": false,
+      "required": ["user_id", "kind", "codec", "s3_key", "offset_ms"],
+      "properties": {"user_id": {"$ref": "common.schema.json#/$defs/id"}, "display_name": {"type": "string", "minLength": 1, "maxLength": 256}, "kind": {"enum": ["audio", "video_screen", "video_camera"]}, "codec": {"enum": ["opus", "vp9"]}, "s3_key": {"$ref": "common.schema.json#/$defs/raw_key"}, "offset_ms": {"type": "integer", "minimum": 0}},
+      "oneOf": [
+        {"properties": {"kind": {"const": "audio"}, "codec": {"const": "opus"}, "s3_key": {"pattern": "\\.ogg$"}}, "required": ["display_name"]},
+        {"properties": {"kind": {"enum": ["video_screen", "video_camera"]}, "codec": {"const": "vp9"}, "s3_key": {"pattern": "\\.(ivf|webm)$"}}}
+      ]
+    }
+  },
+  "description": "Загружается последним в recordings/<meeting_id>/manifest.json, только после завершения всех Multipart Upload. meetings.recorded публикуется после успешного PutObject манифеста. Все s3_key должны принадлежать meeting_id, быть уникальны, offset_ms <= duration_ms; межполевые проверки выполняет потребитель, стандартный JSON Schema сравнение полей не поддерживает. S3 Bucket=recordings, Key — логический путь без ровно начального recordings/. Очистка raw допускается лишь после готовности media и transcription; возраст сам по себе недостаточен."
+}

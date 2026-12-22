@@ -1,0 +1,29 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Общие типы контрактов ВКС, версия 1",
+  "x-owner": "api",
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$", "description": "Один безопасный токен NATS, KV и пути S3; точки и wildcard запрещены."},
+    "uuid": {"type": "string", "format": "uuid"},
+    "timestamp": {"type": "string", "format": "date-time", "pattern": "Z$", "description": "RFC 3339, только UTC."},
+    "scenario": {"type": "string", "enum": ["lecture", "hr_interview"]},
+    "revision": {"type": "integer", "minimum": 1, "description": "Положительная монотонная ревизия в пределах meeting_id и вида артефакта."},
+    "transcript_key": {"type": "string", "pattern": "^recordings/[A-Za-z0-9_-]{1,128}/transcripts/[1-9][0-9]*\\.json$", "description": "Логический путь recordings/<meeting_id>/transcripts/<transcript_revision>.json. Bucket=recordings; Key=<meeting_id>/transcripts/<transcript_revision>.json, без начального recordings/. Идентификатор встречи и ревизия сверяются с событием и JSON-объектом."},
+    "report_key": {"type": "string", "pattern": "^recordings/[A-Za-z0-9_-]{1,128}/reports/[1-9][0-9]*\\.json$", "description": "Логический путь recordings/<meeting_id>/reports/<report_revision>.json. Bucket=recordings; Key=<meeting_id>/reports/<report_revision>.json, без начального recordings/. Новый отчёт — новый ключ, опубликованный объект неизменяем."},
+    "ws_url": {"type": "string", "format": "uri", "pattern": "^wss?://", "description": "wss в эксплуатации; ws только на изолированном локальном стенде."},
+    "jwt": {"type": "string", "minLength": 1, "writeOnly": true, "description": "Короткоживущий LiveKit JWT; не журналировать и не сохранять в KV или JetStream."},
+    "manifest_key": {"type": "string", "pattern": "^recordings/[A-Za-z0-9_-]{1,128}/manifest\\.json$", "description": "Логический путь. S3 Bucket=recordings, Key=<meeting_id>/manifest.json: удалить ровно начальный recordings/."},
+    "media_key": {"type": "string", "pattern": "^recordings/[A-Za-z0-9_-]{1,128}/recording\\.webm$", "description": "Логический путь. S3 Bucket=recordings, Key=<meeting_id>/recording.webm."},
+    "raw_key": {"type": "string", "pattern": "^recordings/[A-Za-z0-9_-]{1,128}/raw/[A-Za-z0-9_-]+\\.(ogg|ivf|webm)$", "description": "Логический путь. При S3-запросе удалить ровно начальный recordings/, не добавлять имя бакета в Key."},
+    "error": {
+      "type": "object", "additionalProperties": false,
+      "required": ["code", "message", "retryable"],
+      "properties": {"code": {"type": "string", "pattern": "^[a-z][a-z0-9_]*$"}, "message": {"type": "string", "minLength": 1, "description": "Без JWT, паролей, содержимого транскрипта и иных лишних ПДн."}, "retryable": {"type": "boolean"}}
+    },
+    "event_meta": {
+      "type": "object", "required": ["version", "event_id", "meeting_id", "occurred_at"],
+      "properties": {"version": {"const": 1}, "event_id": {"$ref": "#/$defs/uuid"}, "meeting_id": {"$ref": "#/$defs/id"}, "occurred_at": {"$ref": "#/$defs/timestamp"}},
+      "description": "event_id стабилен при повторной публикации одного события; Nats-Msg-Id равен event_id. Доставка JetStream at-least-once, обработчики идемпотентны. Дедупликация JetStream ограничена окном и не заменяет постоянную дедупликацию event_id в PostgreSQL у API."
+    }
+  }
+}

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Ресурсы REST API версии 1",
+  "x-owner": "api",
+  "$defs": {
+    "create_meeting": {
+      "type": "object", "additionalProperties": false, "required": ["title", "scenario"],
+      "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 256}, "scenario": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/scenario"}}
+    },
+    "meeting": {
+      "type": "object", "additionalProperties": false,
+      "required": ["meeting_id", "title", "scenario", "created_at", "started_at", "ended_at", "duration_ms", "states", "manifest_key", "media_key"],
+      "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "title": {"type": "string", "minLength": 1, "maxLength": 256}, "scenario": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/scenario"}, "created_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "started_at": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, {"type": "null"}]}, "ended_at": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, {"type": "null"}]}, "duration_ms": {"type": ["integer", "null"], "minimum": 0}, "states": {"$ref": "states.schema.json"}, "manifest_key": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/manifest_key"}, {"type": "null"}]}, "media_key": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/media_key"}, {"type": "null"}]}}
+    },
+    "meeting_list": {
+      "type": "object", "additionalProperties": false, "required": ["items", "next_cursor"],
+      "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/meeting"}}, "next_cursor": {"type": ["string", "null"], "minLength": 1}}
+    },
+    "join_request": {"type": "object", "additionalProperties": false, "required": ["role"], "properties": {"role": {"enum": ["speaker", "viewer"]}}, "description": "Запрос не выдаёт права: speaker допустим только при серверном разрешении ведущего; user_id извлекается из API JWT, не передаётся клиентом."},
+    "connection": {
+      "type": "object", "additionalProperties": false,
+      "required": ["meeting_id", "node_id", "ws_url", "room_name", "token", "expires_at", "can_publish"],
+      "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "node_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "ws_url": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/ws_url"}, "room_name": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "token": {"type": "string", "minLength": 1, "description": "Короткоживущий LiveKit JWT; не кэшировать и не журналировать."}, "expires_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "can_publish": {"type": "boolean"}},
+      "description": "Спикеры и одобренные зрители всегда направляются на Origin; зрители могут попасть на готовый Edge. can_publish отражает grants JWT. Cache-Control: no-store."
+    },
+    "playback": {
+      "type": "object", "additionalProperties": false, "required": ["url", "expires_at", "duration_ms"],
+      "properties": {"url": {"type": "string", "format": "uri", "pattern": "^https?://", "description": "Короткоживущий presigned URL через доступный браузеру S3-прокси/API, не внутреннее Docker DNS-имя."}, "expires_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "duration_ms": {"type": "integer", "minimum": 0}}
+    },
+    "transcript": {
+      "type": "object", "additionalProperties": false, "required": ["meeting_id", "revision", "segments", "next_cursor"],
+      "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "revision": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/revision"}, "segments": {"type": "array", "items": {"$ref": "../../../../contracts/schemas/artifacts.schema.json#/$defs/segment"}}, "next_cursor": {"type": ["string", "null"], "minLength": 1}},
+      "description": "Хронологический порядок (start_ms, segment_id); курсор привязан к revision и параметру поиска. API выдаёт сохранённую в PostgreSQL ревизию, не частично прочитанный S3-объект."
+    },
+    "report": {"$ref": "../../../../contracts/schemas/artifacts.schema.json#/$defs/report"},
+    "hand": {"type": "object", "additionalProperties": false, "required": ["meeting_id", "user_id", "raised"], "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "user_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "raised": {"type": "boolean"}}},
+    "error_response": {"type": "object", "additionalProperties": false, "required": ["error", "request_id"], "properties": {"error": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/error"}, "request_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}}}
+  }
+}
