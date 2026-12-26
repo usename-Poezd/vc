@@ -2,11 +2,19 @@
 
 [Архитектура и этапы](self_hosted.md) · [Контракты](contracts.md) · [Разработка](development.md) · [Node Agent](node_agent.md)
 
-Локальный стенд запускает две независимые SFU LiveKit с TURN и мониторингом, два [Node Agent](node_agent.md), [Go API](api.md), PostgreSQL, NATS JetStream, RustFS, шлюзы и одноразовые задачи инициализации. Bridge, Recorder, обработчики записей, модели и UI ещё не запускаются. Ответ LiveKit на `/` — проверка сервера, а не страница конференции.
+Локальный стенд запускает [браузерный клиент](web.md), две независимые SFU LiveKit с TURN и мониторингом, два [Node Agent](node_agent.md), [Go API](api.md), [Bridge](compose.bridge.yaml), отдельные процессы `audio-origin` и `audio-edge` из образа Bridge, [Recorder](recorder.md), PostgreSQL, NATS JetStream, RustFS, шлюзы и одноразовые задачи инициализации. Обработчики записей и модели ещё не запускаются. Ответ LiveKit на `/` — проверка сервера, а не страница конференции. Изменения LiveKit Server для конференции не нужны.
+
+`bridge` подключён к `origin-media`, `edge-media` и `private`. Сигналинг идёт по `ws://livekit-origin:7880` и `ws://livekit-edge:7980`, а не по клиентским адресам. На обеих SFU он видим как `bridge:<edge-id>` и имеет publish+subscribe, без publishData/hidden. Каскад двунаправленный: локальные источники Edge передаются на Origin и оттуда на другие Edge без возврата в исходную ветвь; `trackName` сохраняет исходный `user_id`. Контейнер получает только пароль NATS `bridge-edge-1`; у него нет ключей подписи, тома записей, доступа к SQL или прав записи в KV. Не масштабируйте число экземпляров для одного Edge.
+
+На **каждой ноде** отдельно работает `audio-origin` либо `audio-edge` из того же образа Bridge с `AUDIO_ONLY=true`. Он подключён только к своей SFU и `private`, использует локальный адрес сигналинга и пароль `NATS_AUDIO_ORIGIN_PASSWORD` либо `NATS_AUDIO_EDGE_PASSWORD`. Логин — `audio-<node_id>` (`audio-origin-1`, `audio-edge-1`); разрешена подписка `audio.<node_id>.cmd` и `audio-levels.*.*`, публикация только `audio-levels.<node_id>.*`. Публиковать эти Core-команды может API; у аудиопроцесса нет NATS inbox, KV, JetStream, S3, SQL или ключей SFU. Минутные JWT получает из команды, не из секрета LiveKit.
+
+Личная комната `audio:<meeting_id>:<user_id>` размещается на той же SFU, что и последний `join`; отдельные LiveKit, TURN и публичные порты для неё не нужны. REST `/audio` раз в 5 с обновляет 15-секундный lease. Основная комната браузера подписывается только на видео, поэтому отсутствие аудиопроцесса нельзя компенсировать незаметной подпиской на все микрофоны. [Контракт, grants и слоты](contracts.md#личные-аудиослоты).
+
+После миграции 4 API управляет записью новых встреч. Обновляйте через `make up` с пересборкой брокера: нужны актуальные ACL, включая `allow_responses` для проверки Bridge перед входом. `recorder` использует `origin-media` и `private`, но не `database`. Защитите именованный том `recorder-data` и зарезервируйте место под незавершённые сегменты (`RECORDER_SPOOL_MIB`, по умолчанию 8192 МиБ) и журналы. [Проверка записи и диагностика](services/recorder/README.md).
 
 ## 1. Быстрый старт на одном ПК
 
-Из корня репозитория на Linux нужны Docker Engine 28+, Docker Compose с поддержкой `include`, `!reset` и `dockerfile_inline`, Make и OpenSSL. Для первой сборки нужен доступ к реестрам образов, модулям Go и PyPI. После сборки зависимости при старте контейнеров не скачиваются.
+Из корня репозитория на Linux нужны Docker Engine 28+, Docker Compose с поддержкой `include`, `!reset` и `dockerfile_inline`, Make и OpenSSL. Для первой сборки нужен доступ к реестрам образов, модулям Go, npm и PyPI. После сборки зависимости при старте контейнеров не скачиваются.
 
 ```sh
 make config               # создать или дополнить .env, проверить четыре варианта Compose
@@ -45,6 +53,7 @@ make down                 # остановить локальный проект
 
 | Сервис | С хоста разработчика | Из контейнера в соответствующей сети |
 |---|---|---|
+| [Эфир](services/web/README.md) | `http://127.0.0.1:18082` (`WEB_PORT`) | `web:8080` только в `api-ingress`, `/v1/` проксируется на `api:8080` |
 | [Go API](api.md) | `http://127.0.0.1:18081/v1` (`API_PORT`) | `api:8080` в `api-ingress`, `private` и `database` |
 | PostgreSQL | `127.0.0.1:15432` (`POSTGRES_PORT`) | `postgres:5432` в `database` |
 | NATS | `127.0.0.1:4222` (`NATS_PORT`) | `nats://nats:4222` в `private` |
@@ -77,7 +86,7 @@ docker compose run --rm api-migrate status  # сверить применённ�
 
 - В KV `nodes` агент пишет только ключ `nodes.<node_id>`. TTL 10 секунд, история 1. Пустой бакет до запуска агентов ожидаем. В `room_routes` API обновляет `rooms.<meeting_id>` по ревизии без TTL.
 - Поток `MEETINGS` хранит события до 7 суток. При заполнении 1 ГиБ новые публикации отклоняются. Настроены отдельные долговечные pull-потребители `media`, `asr`, `ai`, `api`. Созданный потребитель не означает, что приложение уже читает сообщения.
-- `NATS_USER` используется только для инициализации. Каждый клиент получает собственные права и префикс ответов `_INBOX.<логин>`, для инициализации — `_INBOX.bootstrap`. Перед добавлением ноды создайте отдельный логин и ограничьте его права конкретным ключом и ролью. JWT мостов не записываются в JetStream или KV.
+- `NATS_USER` используется только для инициализации. Клиентам JetStream нужны собственные права и префикс ответов `_INBOX.<логин>`, для инициализации — `_INBOX.bootstrap`. Bridge и аудиоселектор не используют собственные inbox. Перед добавлением ноды создайте отдельные логины и ограничьте права конкретным ключом/subject и ролью. Для `audio-<node_id>` разрешено читать `audio.<node_id>.cmd` и обмениваться уровнями `audio-levels`; API — публикация команд. JWT мостов и селекторов не записываются в JetStream или KV.
 
 ### RustFS
 
@@ -101,9 +110,13 @@ docker compose run --rm api-migrate status  # сверить применённ�
 docker compose -f compose.control.yaml up --build --wait
 ```
 
-**Control:** API подключается к NATS с TLS и получает ключи обеих SFU для подписи JWT. HTTP API слушает за публикацией на loopback: для внешнего доступа нужен HTTPS-прокси. Не передавайте `API_JWT_SECRET` на медиа-хосты.
+**Control:** API подключается к NATS с TLS и получает ключи обеих SFU для подписи JWT. Для внешнего доступа настройте HTTPS-прокси на loopback-порт `WEB_PORT` с сохранением `/v1/`. Публиковать `API_PORT` отдельно для браузера не нужно. [Web](compose.web.yaml) не получает ключей подписи. Не передавайте `API_JWT_SECRET` на медиа-хосты.
 
-**Origin и Edge.** На каждый медиа-хост передавайте только его переменные `ORIGIN_*` или `EDGE_*`, пароль `NATS_NODE_ORIGIN_PASSWORD` либо `NATS_NODE_EDGE_PASSWORD`, публичный сертификат `tls/ca.crt` и следующие настройки, не весь `.env`:
+**Origin и Edge.** На Origin передайте `NATS_AUDIO_ORIGIN_PASSWORD`, на Edge — `NATS_AUDIO_EDGE_PASSWORD` для отдельного процесса с `AUDIO_ONLY=true`; оба получают только свои NATS credentials, локальный URL SFU и CA. Только на Origin дополнительно передайте `NATS_RECORDER_PASSWORD` и `S3_RECORDER_SECRET_ACCESS_KEY`. Адрес `AGENT_NATS_HOST` используется и для HTTPS S3 на 9443. Recorder и аудиоселектор получают JWT комнаты от API, не секрет LiveKit. Не запускайте второй Recorder для того же Origin или второй аудиоселектор для одной ноды.
+
+Только на Edge дополнительно передайте `NATS_BRIDGE_EDGE_PASSWORD`. На Control задайте `ORIGIN_BRIDGE_WS_URL` — доступный с Edge адрес `wss://` с доверенным сертификатом (по умолчанию `ORIGIN_PUBLIC_WS_URL`). Нужен двунаправленный медиамаршрут Edge ↔ Origin по ICE. В профиле `compose.edge-host.yaml` мост подключается к локальному Edge по `ws://127.0.0.1:7980` в сети хоста; этот же локальный SFU использует `audio-edge`. Не подменяйте этим адресом публичный URL участников.
+
+На каждый медиа-хост передавайте его переменные `ORIGIN_*` или `EDGE_*`, пароль `NATS_NODE_ORIGIN_PASSWORD` либо `NATS_NODE_EDGE_PASSWORD`, публичный сертификат `tls/ca.crt` и следующие настройки, не весь `.env`:
 
 - `AGENT_NATS_HOST` — DNS-имя или IP Control в VPN из SAN сертификата, без схемы и порта; `NATS_PORT` по умолчанию 4222. Файл CA должен быть доступен UID 65532.
 - `NIC_INTERFACE` — внешний интерфейс Linux, `*_UPLINK_CAP_MBPS` — его лимит, `*_PUBLIC_WS_URL` — клиентский `wss://` адрес, не локальный `ws://127.0.0.1`.
@@ -125,7 +138,8 @@ docker compose -f compose.edge.yaml -f compose.edge-host.yaml up --build --wait
 ```sh
 docker compose ps -a
 docker compose logs --tail 30 postgres-init api-migrate nats-init storage-init
-docker compose logs --tail 30 node-agent-origin node-agent-edge api
+docker compose logs --tail 30 node-agent-origin node-agent-edge api bridge audio-origin audio-edge recorder
+curl -fsS "http://127.0.0.1:${WEB_PORT:-18082}/healthz"
 curl -fsS "http://127.0.0.1:${API_PORT:-18081}/healthz"
 curl -fsS http://127.0.0.1:7880/
 curl -fsS http://127.0.0.1:7980/
@@ -151,11 +165,14 @@ docker compose run --rm storage-init check
 | `postgres` здоров, но `api-migrate` не завершился | Логи `postgres-init` и `api-migrate`, соответствие пароля существующей роли и тома. Готовность сервера не равна готовности схемы. |
 | `Permissions Violation` в NATS | Логин, префикс ответов, разрешённый subject, совпадение ACL с топологией и пересборку брокера. Не выдавайте приложению пароль инициализации. |
 | S3 отвечает `403` | Access Key ID, права на операцию, префикс и отсутствие второго `recordings/` в Key. Для подписанного URL нельзя менять Host, URI и query. |
-| HTTP работает, но видео нет | HTTP не проверяет ICE. Проверьте адрес ноды, UDP/TCP, NAT и TURN; отдельно нужен звонок через браузер. |
+| HTTP работает, но видео нет | HTTP не проверяет ICE. Проверьте адрес ноды, UDP/TCP, NAT и TURN; проведите [звонок через браузер](services/web/README.md#первая-встреча). |
+| Видео есть, личного звука нет | Проверьте `audio-origin`/`audio-edge`, свой NATS subject, Bearer auth и последнюю ноду запросов `/audio`, две LiveKit-сессии селектора и lease. JWT не публикуйте. |
+
+Переход с одностороннего Bridge требует согласованного обновления API и Bridge: прежние grants upstream/Edge несовместимы с двунаправленной сессией. Завершите старые звонки, остановите старые Bridge, обновите API, Bridge, web и ACL с пересборкой брокера, примените миграции и запустите аудиопроцессы до открытия новых входов. Не смешивайте старые и новые обработчики команд под одним NATS-логином. Старые REST-клиенты без `mode` остаются в `webinar`; `scenario`, сохранённые события записи и S3-форматы не переименовываются.
 
 ## 6. Что проверено на этапе 1
 
-Результаты ниже относятся к проверкам этапа 1. `make config` проверяет только конфигурации Compose, а не работу сервисов.
+Результаты ниже относятся только к историческим проверкам этапа 1, **не подтверждают конференцию, двунаправленный каскад или личные аудиослоты**. `make config` проверяет только конфигурации Compose, а не работу сервисов.
 
 | Область | Проверенный результат |
 |---|---|

@@ -4,20 +4,21 @@
 
 ## Что уже есть
 
-[Node Agent](node_agent.md) и [Go API](api.md) — независимые Go-модули. Реализованы телеметрия, управление встречами и подключениями. В `services/api/` также находятся локальные контракты, SQL-миграции Goose и `adopt.sql` для перехода со старого стенда. Bridge, Recorder, импорт результатов и воркеры пока не реализованы.
+[Node Agent](node_agent.md), [Go API](api.md), [Bridge](services/bridge/) и [Recorder](recorder.md) — независимые Go-модули. Реализованы телеметрия, управление встречами, подключениями, каскадом и записью. В `services/api/` также находятся локальные контракты, SQL-миграции Goose и `adopt.sql` для перехода со старого стенда. Импорт результатов воркеров и сами воркеры пока не реализованы.
 
 Структура исходников и выбор библиотек ниже — **рекомендации для будущих сервисов**. Требования к обмену и границам доступа уже заданы контрактами и инфраструктурой.
 
 ## Целевая структура
 
-Каждый сервис — отдельный каталог в `services/`, процесс и жизненный цикл. Не объединять агент с Bridge, а воркеры — с API. У Go-сервиса свой `go.mod`/`go.sum`, точка входа в `cmd/` и реализация в `internal/`. Общего `go.work` нет. Для нового сервиса добавляйте отдельную спецификацию и ссылку в [главный документ](self_hosted.md).
+Каждый самостоятельный сервис имеет процесс и жизненный цикл; Node Agent не объединяется с Bridge, воркеры — с API. У Go-сервиса свой `go.mod`/`go.sum`, точка входа в `cmd/` и реализация в `internal/`. `audio-origin`/`audio-edge` — отдельные процессы **того же образа и модуля Bridge**, включаемые `AUDIO_ONLY=true`, а не новый модуль с копией RTP-кода. Общего `go.work` нет. Для нового сервиса добавляйте отдельную спецификацию и ссылку в [главный документ](self_hosted.md).
 
 | Каталог | Точка входа и рекомендуемые части | Ответственность и зависимости |
 |---|---|---|
-| [services/api/](services/api/README.md) | `cmd/api/`, `internal/meetings/`, `internal/routing/`, `internal/tokens/`, `internal/identifier/`, `contracts/`, `migrations/`, `adopt.sql` | Авторизация, встречи, выбор SFU, маршруты и JWT. PostgreSQL и NATS. Позже — команды мостам, импорт из S3, поиск и WebSocket. |
+| [services/web/](services/web/README.md) | `src/`, `public/`, `nginx.conf`, `package-lock.json` | [Браузерный клиент](web.md) на TypeScript и LiveKit JS SDK. REST через nginx, WebRTC напрямую с SFU. Нет доступа к NATS, SQL и S3. |
+| [services/api/](services/api/README.md) | `cmd/api/`, `internal/meetings/`, `internal/routing/`, `internal/tokens/`, `internal/identifier/`, `contracts/`, `migrations/`, `adopt.sql` | Авторизация, встречи, выбор SFU, маршруты, команды мостам и JWT. PostgreSQL и NATS. Позже — импорт из S3, поиск и WebSocket. |
 | [services/node-agent/](services/node-agent/README.md) | `cmd/node-agent/`, `internal/agent/` | Наблюдение за своим хостом и SFU, heartbeat и `draining`. NATS и локальный LiveKit; без SQL и S3. |
-| `services/bridge/` | Будущие `cmd/bridge/`, `internal/` для команд, сессий каскада и RTP/RTCP | Выполнение команд API, передача медиа Origin → Edge и подтверждение готовности комнаты. NATS и два LiveKit; без SQL и выбора маршрутов. |
-| `services/recorder/` | Будущие `cmd/recorder/`, `internal/` для захвата дорожек, манифеста, S3 и событий | Запись только на Origin, завершение загрузок и публикация `meetings.recorded`. LiveKit, S3, NATS; без SQL и ИИ. |
+| [services/bridge/](services/bridge/) | `cmd/bridge/`, `internal/control/` для команд и сессий, `internal/media/` для WebRTC и RTP/RTCP; отдельный режим `AUDIO_ONLY=true` | Двунаправленный каскад Origin ↔ Edge без петель и подтверждение готовности. В аудиорежиме — локальные Top-5 Opus-слоты, lease и reliable `audio.slots`. NATS и LiveKit; без SQL, ключей SFU и выбора маршрутов. |
+| [services/recorder/](services/recorder/README.md) | `cmd/recorder/`, `internal/capture/`, `internal/mux/`, `internal/recording/`, `internal/storage/` | Запись только на Origin, завершение загрузок и публикация `meetings.recorded`. LiveKit, S3, NATS; без SQL и ИИ. |
 | `services/media-worker/` | Будущие `cmd/media-worker/`, `internal/` для обработки задания, запуска FFmpeg, S3 и событий | Сборка WebM по манифесту. FFmpeg, S3, NATS; без распознавания речи и SQL. |
 | `services/asr-worker/` | Пакет приложения с точкой входа, обработкой дорожек, VAD/ASR и клиентами S3/NATS. Тесты рядом с сервисом. | Транскрипт с таймкодами и учётом `offset_ms`. Silero VAD, GigaAM/ONNX, S3, NATS. Язык и менеджер зависимостей пока не выбраны. |
 | `services/ai-orchestrator/` | Будущие `cmd/ai-orchestrator/`, `internal/` для заданий, сценариев, Map-Reduce, проверки отчётов и клиентов S3/NATS/LLM | Читает транскрипт, получает и проверяет отчёт, публикует результат. Локальный OpenAI-совместимый HTTP API, S3, NATS; без SQL. |
@@ -28,7 +29,7 @@ LiveKit, NATS, PostgreSQL, RustFS и Strata/`llama.cpp` — внешние ко�
 
 ## Зависимости и конфигурация
 
-- Сначала использовать стандартную библиотеку. API и агент используют `nats.go`, API — `pgx` и `golang-jwt`, агент — парсер Prometheus. Версии закреплены в модулях. Для медиасервисов рассматриваются LiveKit `server-sdk-go` и Pion. Проверяйте лицензии: без Redis, JVM и AGPL-компонентов.
+- Сначала использовать стандартную библиотеку. Go-сервисы используют `nats.go`, API — `pgx` и `golang-jwt`, агент — парсер Prometheus, Recorder — LiveKit `server-sdk-go`, Pion и AWS SDK for Go v2 для S3. Версии закреплены в модулях. Проверяйте лицензии: без Redis, JVM и AGPL-компонентов.
 - Образы инфраструктуры уже закреплены тегами и digest в Compose, Python-зависимости настройки S3 — версиями и хешами в `infra/storage/requirements.txt`. Обновлять соответствующую фиксацию осознанно; зависимости ASR хранить отдельно от инфраструктурных скриптов.
 - Для нового сервиса рекомендуется единая загрузка конфигурации при старте: проверить обязательные адреса, идентификаторы, пределы ресурсов и тайм-ауты до начала работы. Названия переменных агента уже заданы в `node_agent.md`; остальные прикладные настройки пока не стандартизованы.
 - `.env.example` — шаблон параметров стенда, `.env` — локальные секреты. Генерация, передача на отдельные хосты, TLS и подключение описаны в [инфраструктуре](infrastructure.md). Не коммитить секреты, не включать их в примеры, ошибки и логи; не передавать медиа-хостам весь `.env`.
@@ -59,6 +60,8 @@ LiveKit, NATS, PostgreSQL, RustFS и Strata/`llama.cpp` — внешние ко�
 - Повторная доставка — нормальный случай. Для будущих обработчиков нужны устойчивый идентификатор операции, защита от параллельного выполнения и проверка уже завершённого результата. Отдельно проверить сбой после загрузки файла, после публикации события и после commit до `Ack`: повтор не должен дублировать данные или терять результат.
 - Не подменять свежий результат запоздавшей ревизией; отчёт связывать с конкретной ревизией транскрипта. Ветки записи, транскрипции и анализа независимы: ошибка ИИ не удаляет готовое видео.
 - KV использовать для состояния нод и маршрутов, JetStream — для долговечных событий. Core NATS-команды, подтверждения и прогресс могут потеряться: готовность моста нельзя выводить из heartbeat агента или факта отправки команды. Конкретные правила подтверждения и повторов — в контрактах.
+- `mode=conference|webinar` управляет правами и размещением, не подменяет `scenario=lecture|hr_interview` записи/анализа. REST create без `mode` сохраняет вебинар, web указывает конференцию явно. В конференции спикер не закреплён за Origin; в вебинаре сохраняется прежнее одобрение и переход на Origin.
+- Аудиокоманда имеет ровно восемь полей общей схемы и передаёт только минутные JWT, не ключи SFU. API проверяет последнюю ноду `join`, процесс — subject, grants, комнаты и 15-секундный lease. Браузер основной комнаты использует `autoSubscribe=false` и только видео; Top-5 исключает свой голос, сохраняет пять стабильных слотов и публикует reliable карту каждые 2 с/при изменении. Не заменять реальные замеры фиктивными значениями или фактом HTTP-успеха.
 
 ## Ошибки и остановка будущих сервисов
 
@@ -75,7 +78,13 @@ LiveKit, NATS, PostgreSQL, RustFS и Strata/`llama.cpp` — внешние ко�
 ```sh
 (cd services/node-agent && go test -race ./... && go vet ./...)
 (cd services/api && go test -race ./... && go vet ./...)
+(cd services/recorder && go test -race ./... && go vet ./...)
+(cd services/bridge && ./sdk-go.sh test -race ./... && ./sdk-go.sh vet ./...)
 ```
+
+Для сборки Bridge используйте Dockerfile или `cd services/bridge && ./sdk-go.sh build ./cmd/bridge` (нужен Git). Обычный `go build` с исходным `server-sdk-go` не объявляет слои SVC и расширение Dependency Descriptor. [Скрипт](services/bridge/sdk-go.sh) применяет [патч](services/bridge/livekit.patch) только к временной копии закреплённого клиентского SDK. Кэш Go, LiveKit Server и SDK Recorder не меняются.
+
+Веб-клиент: `(cd services/web && npm ci && npm run build)` с Node.js 22. После изменений медиасессии дополнительно проверьте [звонок двух участников](services/web/README.md#первая-встреча). Проверка TypeScript не доказывает передачу медиа.
 
 Проверки конфигурации, доступа к S3 и миграций перечислены в [infrastructure.md](infrastructure.md). Проверка S3 создаёт и удаляет временные объекты: выполнять её на выделенном стенде, а не считать статической проверкой.
 
