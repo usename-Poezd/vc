@@ -1,8 +1,14 @@
 services:
   livekit-edge:
-    image: livekit/livekit-server:v1.14.1
+    image: dipl-livekit:v1.14.1-top5
+    build:
+      context: .
+      dockerfile: services/livekit/Dockerfile
     command: [--config, /etc/livekit.yaml]
     environment:
+      NODE_ID: edge-1
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: ${NATS_AUDIO_EDGE_PASSWORD:?run make init}
       NODE_IP: ${EDGE_NODE_IP:-127.0.0.1}
       LIVEKIT_KEYS: |
         "${EDGE_LIVEKIT_API_KEY:?run make init}": "${EDGE_LIVEKIT_API_SECRET:?run make init}"
@@ -15,7 +21,7 @@ services:
       - "${EDGE_MEDIA_BIND_IP:-127.0.0.1}:7982:7982/udp"
       - "${EDGE_MEDIA_BIND_IP:-127.0.0.1}:3479:3479/udp"
       # Relay 30500–30999 остаётся внутри сетевого namespace SFU.
-    networks: [edge-media]
+    networks: [edge-media, audio-control]
     restart: unless-stopped
     stop_grace_period: 60s
     read_only: true
@@ -51,6 +57,8 @@ services:
 networks:
   edge-media:
     driver: bridge
+  audio-control:
+    internal: true
 
 volumes:
   prometheus-edge-data:

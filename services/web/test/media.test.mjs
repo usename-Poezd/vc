@@ -1,22 +1,24 @@
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
-import { RoomEvent, ConnectionState, Track, LogLevel } from 'livekit-client';
+import { RoomEvent, ConnectionState, DataPacket_Kind, Track, LogLevel } from 'livekit-client';
 import { browser, Element, load } from './helpers.mjs';
 
 const stage = await load('stage');
-async function setup({ failProcessor = false, deferProcessor = false } = {}) {
+async function setup({ failProcessor = false, deferProcessor = false, offered = [] } = {}) {
   browser();
   const rooms = [];
   const captured = [];
   class Room extends EventEmitter {
     state = ConnectionState.Disconnected;
     remoteParticipants = new Map();
+    disposed = 0;
+    canPlaybackAudio = true;
     constructor(options) {
       super(); this.options = options; rooms.push(this);
       const publications = new Map();
       this.localParticipant = {
-        identity: 'me', isLocal: true, trackPublications: publications,
+        identity: 'me', sid: 'PA_main', isLocal: true, trackPublications: publications,
         getTrackPublication: source => [...publications.values()].find(p => p.source === source),
         createTracks: async () => {
           const track = { mediaStreamTrack: { readyState: 'live' }, stopped: 0,
@@ -36,21 +38,27 @@ async function setup({ failProcessor = false, deferProcessor = false } = {}) {
         unpublishTrack: async () => publications.clear(),
       };
     }
-    async connect(_url, _token, options) { this.connection = options; this.state = ConnectionState.Connected; this.emit(RoomEvent.Connected); }
-    async dispose() { this.state = ConnectionState.Disconnected; }
+    async connect(_url, _token, options) {
+      this.connection = options;
+      for (const participant of offered) this.remoteParticipants.set(participant.identity, participant);
+      this.state = ConnectionState.Connected;
+      this.emit(RoomEvent.Connected);
+    }
+    async dispose() { this.disposed++; this.state = ConnectionState.Disconnected; }
+    async startAudio() { this.started = true; }
   }
-  class PersonalAudio {
-    blocked = false;
-    async connect() {} async disconnect() {} async start() {}
-  }
+  const { PersonalAudio } = await load('audio', {
+    'livekit-client': { Room, RoomEvent, ConnectionState, DataPacket_Kind, Track }, './stage': stage,
+  });
   class VoiceGate { async destroy() {} }
   const { Call } = await load('media', {
     'livekit-client': { Room, RoomEvent, ConnectionState, Track, LogLevel, setLogLevel() {}, supportsVP9: () => true },
     './stage': stage, './audio': { PersonalAudio }, './vad': { VoiceGate },
   });
-  const call = new Call(new Element(), () => {}, () => {}, () => {});
+  const root = new Element();
+  const call = new Call(root, () => {}, () => {}, () => {}, () => {});
   await call.connect('wss://edge', 'main');
-  return { call, room: rooms[0], captured };
+  return { call, room: rooms[0], rooms, root, captured };
 }
 function publication(kind, name) {
   return { kind, trackName: name, isDesired: false, setSubscribed(value) { this.isDesired = value; } };
@@ -108,4 +116,34 @@ test('leave during processor setup stops already acquired microphone immediately
   mic.finish();
   await toggling;
   assert.equal(app.room.localParticipant.trackPublications.size, 0);
+});
+
+test('native first room description explicitly subscribes all five slots without RTP or a second room', async () => {
+  const slots = Array.from({ length: 5 }, (_, i) => {
+    const p = publication(Track.Kind.Audio, `slot:${i}`);
+    p.isDesired = true;
+    p.requests = [];
+    p.setSubscribed = function(value) { this.isDesired = value; this.requests.push(value); };
+    return p;
+  });
+  const virtual = { identity: 'audio:slots', trackPublications: new Map(slots.map((p, i) => [i, p])) };
+  const app = await setup({ offered: [virtual] });
+  assert.equal(app.rooms.length, 1);
+  assert.deepEqual(slots.map(p => p.requests), [[true], [true], [true], [true], [true]]);
+  assert.equal(app.call.count, 1, 'the virtual publisher is not a person');
+  assert.equal(app.call.participantSID, 'PA_main');
+  const camera = publication(Track.Kind.Video, 'camera');
+  const microphone = publication(Track.Kind.Audio, 'microphone');
+  microphone.isDesired = true;
+  app.room.remoteParticipants.set('alice', { identity: 'alice', trackPublications: new Map([['cam', camera], ['mic', microphone]]) });
+  app.room.emit(RoomEvent.TrackPublished);
+  assert.equal(camera.isDesired, true);
+  assert.equal(microphone.isDesired, false);
+  assert.equal(slots.every(p => p.isDesired), true, 'video refresh must not cancel slots');
+  app.call.authorizeAudio(new Date(Date.now() + 15_000).toISOString());
+  assert.equal(app.rooms.length, 1);
+  await app.call.startAudio();
+  assert.equal(app.room.started, true);
+  await app.call.disconnect();
+  assert.equal(app.room.disposed, 1);
 });

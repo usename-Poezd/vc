@@ -2,12 +2,12 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import { RoomEvent, ConnectionState, DataPacket_Kind, Track } from 'livekit-client';
-import { browser, Element, flush, load } from './helpers.mjs';
+import { browser, Element, load } from './helpers.mjs';
 
 const stage = await load('stage');
 
-async function setup({ defer = false } = {}) {
-  browser();
+async function setup() {
+  const dom = browser();
   const rooms = [];
   const maps = [];
   const root = new Element();
@@ -19,7 +19,6 @@ async function setup({ defer = false } = {}) {
     constructor() { super(); rooms.push(this); }
     async connect(url, token, options) {
       this.connection = { url, token, options };
-      if (defer) await new Promise(resolve => { this.finish = resolve; });
       this.state = ConnectionState.Connected;
       this.emit(RoomEvent.Connected);
     }
@@ -29,8 +28,10 @@ async function setup({ defer = false } = {}) {
   const { PersonalAudio } = await load('audio', {
     'livekit-client': { Room, RoomEvent, ConnectionState, DataPacket_Kind, Track }, './stage': stage,
   });
-  const audio = new PersonalAudio(root, () => 'me', sources => maps.push([...sources]), () => {});
-  return { audio, rooms, maps, root };
+  const main = new Room();
+  const audio = new PersonalAudio(root, () => 'me', sources => maps.push([...sources]), () => {}, main);
+  await main.connect('wss://edge', 'main', { autoSubscribe: false });
+  return { audio, rooms, maps, root, ...dom };
 }
 
 function slot(name = 'slot:0', kind = Track.Kind.Audio) {
@@ -49,12 +50,13 @@ function publisher(room, publications, identity = 'audio:slots') {
   return participant;
 }
 function snapshot(room, sources, identity = 'audio:slots', topic = 'audio.slots') {
-  room.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({ sources })), { identity }, 0, topic);
+  room.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({ sources })),
+    room.remoteParticipants.get(identity) ?? { identity }, 0, topic);
 }
 
 test('five permanent slots play before maps, through silent assignments, with no element churn', async () => {
   const app = await setup();
-  await app.audio.connect('wss://edge', 'private');
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   const room = app.rooms[0];
   assert.deepEqual(room.connection.options, { autoSubscribe: false });
   const slots = Array.from({ length: 5 }, (_, i) => slot(`slot:${i}`));
@@ -68,7 +70,7 @@ test('five permanent slots play before maps, through silent assignments, with no
   assert.deepEqual(slots.map(p => p.subscriptions), [[true], [true], [true], [true], [true]]);
   assert.equal(app.maps.at(-1)[0], 'bob');
   snapshot(room, ['me', '', '', '', '']);
-  assert.equal(app.maps.at(-1)[0], 'bob');
+  assert.deepEqual(app.maps.at(-1), ['', '', '', '', '']);
   assert.equal(elements[0].muted, true, 'explicit local source is never echoed');
   snapshot(room, ['alice', '', '', '', '']);
   assert.equal(elements[0].muted, false);
@@ -79,7 +81,7 @@ test('five permanent slots play before maps, through silent assignments, with no
 
 test('only server slots subscribe and only authenticated exact topic maps affect highlighting', async () => {
   const app = await setup();
-  await app.audio.connect('wss://origin', 'private');
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   const room = app.rooms[0];
   const valid = slot();
   const rogue = slot();
@@ -109,38 +111,124 @@ test('only server slots subscribe and only authenticated exact topic maps affect
   await app.audio.disconnect();
 });
 
-test('token renewal does not duplicate rooms; disconnected retry disposes old playback before reconnect', async () => {
+test('grant renewal preserves playback elements and disconnect clears playback without owning the room', async () => {
   const app = await setup();
-  await app.audio.connect('wss://edge', 'one');
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   const room = app.rooms[0];
   const track = slot();
   publisher(room, [track]);
   snapshot(room, ['alice', '', '', '', '']);
-  await app.audio.connect('wss://edge', 'two');
+  const elements = [...app.root.children];
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
+  room.emit(RoomEvent.TrackSubscribed);
+  assert.deepEqual(app.root.children, elements);
+  assert.equal(track.track.attached.size, 1);
   assert.equal(app.rooms.length, 1);
   room.state = ConnectionState.Disconnected;
   room.emit(RoomEvent.Disconnected);
   assert.equal(track.track.attached.size, 0);
   assert.deepEqual(app.maps.at(-1), ['', '', '', '', '']);
-  await app.audio.connect('wss://edge', 'three');
-  assert.equal(app.rooms.length, 2);
-  assert.equal(room.disposed, 1);
-  assert.equal(app.rooms[1].connection.token, 'three');
   await app.audio.disconnect();
+  assert.equal(room.disposed, 0);
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
+  room.emit(RoomEvent.TrackSubscribed);
+  snapshot(room, ['alice', '', '', '', '']);
+  assert.equal(app.root.children.length, 0);
+  assert.equal(app.timers.size, 0);
 });
 
-test('leave during private room connect never resurrects playback from the late completion', async () => {
-  const app = await setup({ defer: true });
-  const connecting = app.audio.connect('wss://edge', 'private');
-  await flush();
+test('native subscriptions are explicit before RTP, audio never changes video, and expiry silences a borrowed room', async () => {
+  const app = await setup();
   const room = app.rooms[0];
-  const closing = app.audio.disconnect();
-  publisher(room, [slot()]);
+  const slots = Array.from({ length: 5 }, (_, i) => slot(`slot:${i}`));
+  for (const publication of slots) {
+    publication.isDesired = true;
+    publication.savedTrack = publication.track;
+    publication.track = undefined;
+  }
+  const video = slot('alice', Track.Kind.Video);
+  video.isDesired = true;
+  publisher(room, [...slots, video]);
+  const original = slot('microphone');
+  original.isDesired = true;
+  publisher(room, [original], 'alice');
+  assert.deepEqual(slots.map(p => p.subscriptions), [[true], [true], [true], [true], [true]]);
+  assert.equal(original.isDesired, false);
+  assert.deepEqual(video.subscriptions, []);
+  assert.equal(app.root.children.length, 0);
+  const expires = new Date(Date.now() + 15_000).toISOString();
+  app.audio.authorize(expires);
+  for (const publication of slots) publication.track = publication.savedTrack;
+  room.emit(RoomEvent.TrackSubscribed);
+  assert.equal(app.root.children.length, 5);
   snapshot(room, ['alice', '', '', '', '']);
-  room.finish();
-  await Promise.all([connecting, closing]);
+  assert.equal(app.maps.at(-1)[0], 'alice');
+  const [expiryID, expiry] = [...app.timers][0];
+  app.timers.delete(expiryID);
+  expiry();
   assert.equal(app.root.children.length, 0);
   assert.deepEqual(app.maps.at(-1), ['', '', '', '', '']);
-  await app.audio.connect('wss://edge', 'late');
+  snapshot(room, ['bob', '', '', '', '']);
+  room.emit(RoomEvent.TrackSubscribed);
+  assert.equal(app.root.children.length, 0, 'late RTP cannot restore expired playback');
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
+  assert.equal(app.root.children.length, 5);
   assert.equal(app.rooms.length, 1);
+  await app.audio.disconnect();
+  assert.equal(room.disposed, 0, 'the audio owner must not dispose the main room');
+  assert.equal(app.timers.size, 0);
+  assert.equal(room.listenerCount(RoomEvent.TrackSubscribed), 0);
+});
+
+test('native reconnect discards grants and maps, restores slots on renewal without another room', async () => {
+  const app = await setup();
+  const room = app.rooms[0];
+  publisher(room, [slot()]);
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
+  snapshot(room, ['alice', '', '', '', '']);
+  room.emit(RoomEvent.SignalReconnecting);
+  assert.equal(app.root.children.length, 0);
+  assert.deepEqual(app.maps.at(-1), ['', '', '', '', '']);
+  assert.equal(app.timers.size, 0);
+  room.emit(RoomEvent.Reconnected);
+  assert.equal(app.root.children.length, 0);
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
+  snapshot(room, ['bob', '', '', '', '']);
+  assert.equal(app.root.children.length, 1);
+  assert.equal(app.maps.at(-1)[0], 'bob');
+  assert.equal(app.rooms.length, 1);
+  await app.audio.disconnect();
+  assert.equal(app.timers.size, 0);
+});
+
+test('slot maps expire despite malformed, stale-sender or unreliable snapshots', async () => {
+  const app = await setup();
+  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
+  const room = app.rooms[0];
+  const participant = publisher(room, [slot()]);
+  snapshot(room, ['alice', '', '', '', '']);
+  const [id, expire] = [...app.timers].at(-1);
+  const payload = new TextEncoder().encode(JSON.stringify({ sources: ['bob', '', '', '', ''] }));
+  room.emit(RoomEvent.DataReceived, payload, { ...participant }, DataPacket_Kind.RELIABLE, 'audio.slots');
+  room.emit(RoomEvent.DataReceived, payload, participant, DataPacket_Kind.LOSSY, 'audio.slots');
+  room.emit(RoomEvent.DataReceived, new TextEncoder().encode('null'), participant, DataPacket_Kind.RELIABLE, 'audio.slots');
+  room.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({ sources: ['bob', '', '', '', ''], extra: true })),
+    participant, DataPacket_Kind.RELIABLE, 'audio.slots');
+  assert.equal(app.timers.size, 2);
+  assert.equal(app.maps.at(-1)[0], 'alice');
+  app.timers.delete(id);
+  expire();
+  assert.deepEqual(app.maps.at(-1), ['', '', '', '', '']);
+  assert.equal(app.root.children.length, 1, 'map age must not gate RTP playback');
+  await app.audio.disconnect();
+  assert.equal(app.timers.size, 0);
+});
+
+test('native grants reject malformed, expired or non-UTC deadlines', async () => {
+  const app = await setup();
+  for (const deadline of ['invalid', new Date(Date.now() - 1_000).toISOString(), '2099-01-01T00:00:00+00:00', '2099-02-31T00:00:00Z']) {
+    assert.throws(() => app.audio.authorize(deadline), /Invalid native/);
+  }
+  assert.equal(app.timers.size, 0);
+  await app.audio.disconnect();
 });

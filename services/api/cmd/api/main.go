@@ -90,7 +90,9 @@ func serve(ctx context.Context, key tokens.AccessKey) error {
 	}
 	defer bridge.Close()
 
-	placement := tokens.Placement{RoutePlanner: router, Keys: keys, AudioNATS: nc}
+	placement := tokens.Placement{
+		RoutePlanner: router, Keys: keys, AudioNATS: nc,
+	}
 	mux := http.NewServeMux()
 
 	// Доступность API не означает, что есть свободный SFU для нового участника.

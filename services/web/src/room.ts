@@ -143,9 +143,14 @@ export async function enterRoom(
     const target = call;
     const node = current;
     try {
-      const result = await api.audio(meeting, node.node_id, audioLifetime.signal);
-      if (closed || version !== audioVersion || !apiAvailable || target !== call) return;
-      await target.connectAudio(node.ws_url, result.token);
+      const sid = target.participantSID;
+      if (!sid) throw new Error('Participant session is not ready.');
+      const result = await api.audio(meeting, node.node_id, sid, audioLifetime.signal);
+      if (closed || version !== audioVersion || !apiAvailable || target !== call || sid !== target.participantSID) return;
+      if (result.audio_mode !== 'native' || 'token' in result) {
+        throw new Error('Unexpected native audio response.');
+      }
+      target.authorizeAudio(result.expires_at);
       if (closed || version !== audioVersion || !apiAvailable) return;
       audioMessage = '';
     } catch (error) {

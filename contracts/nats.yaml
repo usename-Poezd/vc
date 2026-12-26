@@ -6,8 +6,7 @@ info:
   description: >-
     JSON UTF-8. Этап 2 использует KV nodes и room_routes; этап 3 добавляет
     Core-команды и статусы Go Media Recorder на Origin и двунаправленного Bridge на Edge.
-    Личные Opus-слоты управляются отдельными Core-командами audio.<node_id>.cmd
-    для audio-origin/audio-edge из того же образа Bridge (AUDIO_ONLY=true).
+    Нативные Opus-слоты управляются Core request audio.<node_id>.grant на каждой SFU.
     Durable-импорт результатов относится к следующим этапам.
     JetStream обеспечивает at-least-once, Core NATS не сохраняет сообщения.
     Subject и идентификаторы payload сверяются потребителем. Межполевые ограничения,
@@ -102,25 +101,31 @@ channels:
       levels:
         $ref: '#/components/messages/AudioLevels'
     x-transport: core
-    x-publisher: audio-{node_id}
-    x-consumer: audio других узлов этой встречи
-  audioCommand:
-    address: audio.{node_id}.cmd
+    x-publisher: livekit-{node_id}
+    x-consumer: LiveKit других узлов этой встречи
+  audioGrant:
+    address: audio.{node_id}.grant
     description: >-
-      API публикует lease личных слотов после авторизованного
-      POST /v1/meetings/{meeting_id}/audio с node_id последнего успешного join.
-      Только Core, без reply, статуса, Ack, JetStream и KV.
-      Audio-процесс читает команды только своего узла; публикует только уровни.
-      JWT и межполевые ограничения проверяются по x-audio.
+      Core request после проверки live, доступа и последней ноды join пользователя.
+      participant_sid — SID текущего room.localParticipant в основной комнате.
+      API ждёт не более 1 с: точные байты ok означают принятие разрешения SFU;
+      denied — отказ (REST 403). Timeout, отсутствие получателя, ошибка NATS или
+      любой иной ответ — REST 503. JWT в запросе и ответе отсутствуют.
     parameters:
       node_id:
         description: Один токен по common.schema.json#/$defs/id, ID локальной SFU
     messages:
-      command:
-        $ref: '#/components/messages/AudioCommand'
+      grant:
+        $ref: '#/components/messages/AudioGrant'
     x-transport: core
     x-publisher: api
     x-consumer: audio-{node_id}
+    x-reply:
+      contentType: text/plain
+      schema:
+        type: string
+        enum: [ok, denied]
+      description: Ровно ASCII-байты ok или denied без кавычек, JSON и перевода строки.
   recorderCommand:
     address: recorder.{node_id}.cmd
     parameters:
@@ -188,10 +193,10 @@ components:
       x-owner: audio-{node_id}
       payload:
         $ref: schemas/audio.schema.json#/$defs/levels
-    AudioCommand:
+    AudioGrant:
       x-owner: api
       payload:
-        $ref: schemas/audio.schema.json#/$defs/command
+        $ref: schemas/audio.schema.json#/$defs/grant
     RecorderCommand:
       x-owner: api
       payload:
@@ -278,41 +283,36 @@ x-recorder:
     - API транзакционно сохраняет recorded на основании Core-подтверждения уже полученного PubAck и фиксирует recording_id в processed_events; уведомление клиента только после commit. Дубликат после commit не повторяет эффекты. Ошибка commit не делает статус сохранённым, повтор команды вызывает новое терминальное подтверждение.
     - API проверяет конкретное сообщение через $JS.API.STREAM.MSG.GET.MEETINGS по stream_seq, включая subject, Nats-Msg-Id и тело события. Чтение не сдвигает позицию будущего durable pull consumer api. Топология MEETINGS, KV и S3-права не меняются.
 x-audio:
-  image: bridge
-  processes: [audio-origin, audio-edge]
-  environment:
-    AUDIO_ONLY: 'true'
-    passwords: [NATS_AUDIO_ORIGIN_PASSWORD, NATS_AUDIO_EDGE_PASSWORD]
+  implementation: native-livekit
   nats_user: audio-<node_id>
-  subscribe: [audio.<node_id>.cmd, audio-levels.*.*]
+  subscribe: [audio.<node_id>.grant, audio-levels.*.*]
   publish_only: audio-levels.<node_id>.*
+  respond_only: {max: 1, expires: 1s}
+  request_subject: audio.<node_id>.grant
+  request_timeout_seconds: 1
+  response_bytes: [ok, denied]
   publisher: api
   request_interval_seconds: 5
   lease_seconds: 15
-  jwt_seconds: 60
   slots: ['slot:0', 'slot:1', 'slot:2', 'slot:3', 'slot:4']
   livekit_data:
     topic: audio.slots
     delivery: reliable
-    room: audio:<meeting_id>:<user_id>
+    room: meeting_id
     publisher: audio:slots
     interval_seconds: 2
     publish_on_change: true
     payload:
       $ref: schemas/audio.schema.json#/$defs/slots
   x-rules:
-    - На каждой SFU один отдельный audio-процесс; он не Bridge-сессия каскада, не Node Agent и не Recorder. NATS-пользователю audio-<node_id> разрешён обмен уровнями audio-levels и чтение своей команды audio.<node_id>.cmd, без inbox и доступа к KV/JetStream.
-    - После успешного join клиент раз в 5 с с Bearer auth вызывает POST /v1/meetings/{meeting_id}/audio, тело содержит только node_id из последнего успешного join. API проверяет live, доступ, факт join и совпадение последней ноды; произвольная или прежняя нода не принимается.
-    - REST возвращает ровно token для подписки пользователя на audio:<meeting_id>:<user_id> той же SFU; canSubscribe=true, canPublish=false, canPublishData=false. Адрес SFU берётся из join, не из аудиокоманды.
-    - Core payload содержит ровно version=1, node_id, meeting_id, user_id, issued_at, expires_at, source_token, slot_token. Время RFC3339 UTC; issued_at <= now < expires_at, expires_at = issued_at + 15 с и не позже exp обоих JWT. JWT выпускаются на 60 с.
-    - source_token имеет sub=audio:source, room=meeting_id, hidden=true, canSubscribe=true, canPublish=false, canPublishData=false. Один источник подключения основной комнаты на локальной SFU может обслуживать личные слоты нескольких слушателей.
-    - slot_token имеет sub=audio:slots, room=audio:<meeting_id>:<user_id>, canSubscribe=false, canPublish=true, canPublishData=true. Личная публикация не попадает в основную комнату или каскад.
-    - Селектор сверяет subject, локальную node_id, комнаты, идентичности, grants, сроки JWT и lease; подпись JWT проверяет SFU. Селектор не получает ключей SFU или API, а только свой NATS-пароль, локальный адрес SFU и JWT команд.
-    - Свежая команда идемпотентно продлевает lease; переставленная старая не уменьшает и не продлевает текущий срок. На expires_at личная публикация и data прекращаются независимо от ещё действующего JWT. Без новых REST-запросов нет бесконечного продления.
-    - Основная комната web подключается с autoSubscribe=false и вручную подписывается только на видео. Микрофоны используют Opus с VAD/DTX. Весь удалённый звук для прослушивания приходит только из личной комнаты.
-    - Селектор пересылает Top-5 активных исходных user_id без собственного голоса, без микширования и перекодирования в пять стабильных Opus-публикаций slot:0..4; сохранившиеся источники не меняют слот ради сортировки.
-    - Reliable LiveKit data с topic=audio.slots публикуется в личную комнату при смене назначения и каждые 2 с. Payload по audio.schema.json#/$defs/slots содержит только sources из пяти строк; пустая строка означает свободный слот. Непустые user_id уникальны и не равны владельцу.
-    - JWT остаются только в памяти и Core, без SQL, JetStream, KV, файлов и логов. Core может терять сообщения; следующий REST-запрос обновляет lease. Ответ token не подтверждает получение команды или декодирование аудио; готовность проверяется реальными клиентами, не выдуманными замерами.
+    - Join всегда содержит audio_mode=native; API сохраняет проверки speaker/viewer и webinar/conference.
+    - POST /audio содержит node_id последнего успешного join и participant_sid текущего room.localParticipant.sid. API проверяет live, доступ и факт join.
+    - 'API отправляет audio.<node_id>.grant с UTC-секундами и lease ровно 15 с. Только exact ok даёт REST {audio_mode: native, expires_at: RFC3339 UTC} без token; denied даёт 403, timeout/ошибка/неизвестный ответ — 503.'
+    - SFU принимает grant только для текущего участника с совпадением node_id, meeting_id, user_id и participant_sid. Просроченный, будущий или чужой SID отклоняется; повторы идемпотентны, старое разрешение не продлевает новое.
+    - На expires_at прекращаются RTP и карты, очищается очередь; новые разрешения не создают вторые выходы.
+    - Основная комната содержит пять адресных слотов и адресные reliable audio.slots. Обычным пользователям сервер запрещает прямые подписки на исходные микрофоны; Bridge и Recorder получают оригиналы, видео сохраняет прежние права.
+    - Top-5 не включает собственный голос; источники сохраняют слоты при изменении ранга. Пустая строка означает свободный слот, непустые user_id уникальны.
+    - На каждой SFU локальный обработчик grant использует audio-<node_id>: свои grant, уровни audio-levels и один ответ на request за 1 с; общего publish _INBOX, KV или JetStream нет.
 x-s3:
   bucket: recordings
   key_mapping: Удалить ровно начальный recordings/ логического пути; имя бакета не входит в S3 Key.
@@ -365,4 +365,4 @@ x-kv:
     write_policy: create-or-compare-and-set-kv-revision
 x-inbox:
   prefix: _INBOX.{role}
-  description: Раздельные CustomInboxPrefix для api, recorder, media, asr, ai, node-origin-1, node-edge-1; права ответов не пересекаются. Recorder сохраняет _INBOX.recorder для PubAck и подписан на recorder.origin-1.cmd; Bridge не использует inbox и подписан только на собственный bridge.<node_id>.cmd. Audio-процесс не использует inbox, публикует только уровни локальных микрофонов.
+  description: Раздельные CustomInboxPrefix для api, recorder, media, asr, ai, node-origin-1, node-edge-1; права ответов не пересекаются. Recorder сохраняет _INBOX.recorder для PubAck и подписан на recorder.origin-1.cmd; Bridge не использует inbox и подписан только на собственный bridge.<node_id>.cmd. Audio использует только свои grant и уровни; allow_responses разрешает один ответ в reply inbox за 1 с без общего publish _INBOX. API получает ответы grant в своём _INBOX.api.

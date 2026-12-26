@@ -62,17 +62,40 @@ test('create keeps mode separate from scenario and audio uses the API pass and j
   const requests = [];
   globalThis.fetch = async (url, options) => {
     requests.push({ url, method: options.method, body: JSON.parse(options.body), auth: options.headers.Authorization });
-    return Response.json({ token: 'subscriber-token' });
+    return Response.json({ audio_mode: 'native', expires_at: '2026-12-26T14:00:15Z' });
   };
   try {
     const api = new Api('api-pass');
     await api.create('Обсуждение', 'lecture', 'conference');
     await api.create('Лекция', 'lecture', 'webinar');
-    assert.deepEqual(await api.audio(meeting, 'edge-2'), { token: 'subscriber-token' });
+    assert.deepEqual(await api.audio(meeting, 'edge-2', 'PA_edge'), {
+      audio_mode: 'native', expires_at: '2026-12-26T14:00:15Z',
+    });
     assert.deepEqual(requests, [
       { url: '/v1/meetings', method: 'POST', body: { title: 'Обсуждение', scenario: 'lecture', mode: 'conference' }, auth: 'Bearer api-pass' },
       { url: '/v1/meetings', method: 'POST', body: { title: 'Лекция', scenario: 'lecture', mode: 'webinar' }, auth: 'Bearer api-pass' },
-      { url: '/v1/meetings/lecture/audio', method: 'POST', body: { node_id: 'edge-2' }, auth: 'Bearer api-pass' },
+      { url: '/v1/meetings/lecture/audio', method: 'POST', body: { node_id: 'edge-2', participant_sid: 'PA_edge' }, auth: 'Bearer api-pass' },
     ]);
+  } finally { globalThis.fetch = previous; }
+});
+
+test('native audio sends the current participant session and accepts a grant without a JWT', async () => {
+  const previous = globalThis.fetch;
+  const requests = [];
+  const permission = { audio_mode: 'native', expires_at: '2026-12-26T14:00:15Z' };
+  const lifetime = new AbortController();
+  globalThis.fetch = async (url, options) => {
+    requests.push({ url, body: JSON.parse(options.body), signal: options.signal });
+    return Response.json(permission);
+  };
+  try {
+    assert.deepEqual(await new Api('pass').audio(meeting, 'origin-1', 'PA_current', lifetime.signal), permission);
+    assert.equal(requests.length, 1);
+    const [{ url, body, signal }] = requests;
+    assert.equal(url, '/v1/meetings/lecture/audio');
+    assert.deepEqual(body, { node_id: 'origin-1', participant_sid: 'PA_current' });
+    assert.equal(signal.aborted, false);
+    lifetime.abort();
+    assert.equal(signal.aborted, true);
   } finally { globalThis.fetch = previous; }
 });

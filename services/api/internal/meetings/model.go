@@ -23,6 +23,13 @@ type Connection struct {
 	Token      string    `json:"token"`
 	ExpiresAt  time.Time `json:"expires_at"`
 	CanPublish bool      `json:"can_publish"`
+	AudioMode  string    `json:"audio_mode"`
+}
+
+// AudioPermission is an acknowledged session-bound native audio lease.
+type AudioPermission struct {
+	AudioMode string `json:"audio_mode,omitempty"`
+	ExpiresAt string `json:"expires_at"`
 }
 
 // Placement проверяет текущую ёмкость и готовность маршрута при каждой выдаче подключения.
@@ -30,7 +37,7 @@ type Connection struct {
 type Placement interface {
 	Start(context.Context, string) (string, error)
 	Join(ctx context.Context, meetingID, userID string, speaker bool, mode string) (Connection, error)
-	Audio(ctx context.Context, nodeID, meetingID, userID string) (string, error)
+	Audio(ctx context.Context, nodeID, meetingID, userID, participantSID string) (AudioPermission, error)
 }
 
 type states struct {

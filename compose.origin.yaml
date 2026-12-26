@@ -1,8 +1,14 @@
 services:
   livekit-origin:
-    image: livekit/livekit-server:v1.14.1
+    image: dipl-livekit:v1.14.1-top5
+    build:
+      context: .
+      dockerfile: services/livekit/Dockerfile
     command: [--config, /etc/livekit.yaml]
     environment:
+      NODE_ID: origin-1
+      NATS_URL: nats://nats:4222
+      NATS_PASSWORD: ${NATS_AUDIO_ORIGIN_PASSWORD:?run make init}
       NODE_IP: ${ORIGIN_NODE_IP:-127.0.0.1}
       LIVEKIT_KEYS: |
         "${ORIGIN_LIVEKIT_API_KEY:?run make init}": "${ORIGIN_LIVEKIT_API_SECRET:?run make init}"
@@ -18,7 +24,7 @@ services:
       - "${ORIGIN_MEDIA_BIND_IP:-127.0.0.1}:3478:3478/udp"
       # Relay 30000–30499 используется только между TURN и своим SFU
       # в одном netns; публиковать диапазон через Docker NAT не требуется.
-    networks: [origin-media]
+    networks: [origin-media, audio-control]
     restart: unless-stopped
     stop_grace_period: 60s
     read_only: true
@@ -54,9 +60,11 @@ services:
 
 networks:
   # Не internal: true: SFU должен отправлять WebRTC-пакеты внешним клиентам.
-  # SFU не подключается к общей приватной сети хранилищ и NATS.
+  # NATS доступен SFU только через отдельную сеть audio-control.
   origin-media:
     driver: bridge
+  audio-control:
+    internal: true
 
 volumes:
   prometheus-origin-data:

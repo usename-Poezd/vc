@@ -42,7 +42,7 @@ class Tile {
   remove() { this.track?.detach(this.video); this.element.remove(); }
 }
 
-// The main room is video-only, including when a stale audio subscription arrives.
+// Stage handles video only; PersonalAudio owns any audio in this room.
 export class Stage {
   private readonly tiles = new Map<string, Tile>();
   private active = new Set<string>();

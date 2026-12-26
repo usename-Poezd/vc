@@ -1,28 +1,27 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Личные аудиослоты: Core-команда и LiveKit data",
+  "title": "Нативные аудиослоты: Core grant и LiveKit data",
   "x-owner": "api",
-  "$ref": "#/$defs/command",
+  "$ref": "#/$defs/grant",
   "$defs": {
-    "command": {
+    "grant": {
       "x-owner": "api",
       "type": "object",
       "additionalProperties": false,
-      "required": ["version", "node_id", "meeting_id", "user_id", "issued_at", "expires_at", "source_token", "slot_token"],
+      "required": ["version", "node_id", "meeting_id", "user_id", "participant_sid", "issued_at", "expires_at"],
       "properties": {
         "version": {"const": 1},
         "node_id": {"$ref": "common.schema.json#/$defs/id"},
         "meeting_id": {"$ref": "common.schema.json#/$defs/id"},
         "user_id": {"$ref": "common.schema.json#/$defs/id"},
-        "issued_at": {"$ref": "common.schema.json#/$defs/timestamp"},
-        "expires_at": {"$ref": "common.schema.json#/$defs/timestamp"},
-        "source_token": {"$ref": "common.schema.json#/$defs/jwt"},
-        "slot_token": {"$ref": "common.schema.json#/$defs/jwt"}
+        "participant_sid": {"type": "string", "pattern": "^PA_[A-Za-z0-9]+$", "maxLength": 128},
+        "issued_at": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
+        "expires_at": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}
       },
-      "description": "API публикует только в Core audio.<node_id>.cmd; audio-<node_id> читает команды только своего узла. node_id совпадает с subject и локальной нодой, user_id — с авторизованным REST-пользователем, нода — с его последним успешным join. Время RFC3339 UTC; issued_at <= now < expires_at, expires_at = issued_at + 15 с. Оба JWT на 60 с, expires_at не позже exp каждого. source_token: sub=audio:source, room=meeting_id, hidden=true, canSubscribe=true, canPublish=false, canPublishData=false. slot_token: sub=audio:slots, room=audio:<meeting_id>:<user_id>, canSubscribe=false, canPublish=true, canPublishData=true. SFU проверяет подпись; селектор проверяет grants, комнаты и сроки, не имеет ключей подписи. Повторы продлевают lease без второй сессии, более старый issued_at не сокращает и не продлевает текущий lease. После expires_at личная публикация и её data прекращаются; истечение JWT не заменяет lease. JWT только в памяти и Core, без JetStream, KV, SQL, файлов и логов. Никаких action, URL, ключей SFU или дополнительных полей. Сравнение времени, JWT и истории — семантическая проверка."
+      "description": "Core request audio.<node_id>.grant, таймаут API 1 с, без JWT. Узел сверяет subject/node_id, встречу, user_id и текущий participant_sid реального участника; служебные identity не принимаются. issued_at <= now < expires_at, expires_at = issued_at + 15 с, UTC с точностью до секунды. Ответ — ровно байты ok после принятия или denied при отказе, без JSON и перевода строки. Повторы идемпотентны; старое разрешение не продлевает новое. Неизвестные/повторяющиеся поля, иной SID, истёкшее или будущее разрешение отклоняются. API возвращает успех только после ok; по истечении прекращаются RTP и карты, очищается очередь."
     },
     "levels": {
-      "x-owner": "audio-{node_id}",
+      "x-owner": "livekit-{node_id}",
       "type": "object",
       "additionalProperties": false,
       "required": ["at", "active"],
@@ -49,7 +48,7 @@
           "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]{0,128}$"}
         }
       },
-      "description": "Не NATS: reliable LiveKit data, topic=audio.slots, только личная комната audio:<meeting_id>:<user_id> на той же SFU. sources[i] — исходный user_id в стабильной Opus-публикации slot:i (i=0..4), пустая строка означает свободный слот. Непустые user_id уникальны и не равны владельцу комнаты; пустые строки могут повторяться. Top-5 активных источников не включает собственный голос. Сохранившийся источник не переставляется ради сортировки. Публиковать при изменении назначения и каждые 2 с, даже при пяти пустых слотах; браузер проверяет отправителя audio:slots, topic, структуру и принадлежность личной комнате. Пакеты data не являются измерением нагрузки или доказательством получения аудио."
+      "description": "Не NATS: reliable LiveKit data, topic=audio.slots. Адресная доставка слушателю в основной комнате от виртуального audio:slots. sources[i] — исходный user_id в стабильной Opus-публикации slot:i (i=0..4), пустая строка означает свободный слот. Непустые user_id уникальны и не равны слушателю; пустые строки могут повторяться. Top-5 активных источников не включает собственный голос. Сохранившийся источник не переставляется ради сортировки. Публиковать при изменении назначения, восстановлении и каждые 2 с, даже при пяти пустых слотах; браузер проверяет отправителя audio:slots, topic, структуру и текущую комнату. Пакеты data не являются защитой доступа или доказательством получения аудио."
     }
   }
 }

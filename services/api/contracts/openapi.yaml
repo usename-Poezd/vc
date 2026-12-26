@@ -134,6 +134,9 @@ paths:
         или готовый Edge. В webinar speaker доступен только владельцу или одобренному
         участнику и всегда направляется на Origin; зритель — Origin или готовый Edge.
         Каждый успешный join сохраняет последнюю ноду пользователя для выдачи audio.
+        Используется собственная сборка обеих SFU: ответ всегда содержит audio_mode=native,
+        пять стабильных Opus-слотов доступны в основной комнате через одно клиентское
+        соединение. Внешнего Audio, второй комнаты и переключателя режима нет.
         Перед каждой выдачей проверяются возраст KV nodes (<10 с по времени KV), online,
         sfu_healthy, известная достаточная ёмкость и непросроченная готовность всей цепочки.
         При отсутствии маршрута 503, не выдавать JWT на неподходящую ноду.
@@ -158,13 +161,15 @@ paths:
       - $ref: '#/components/parameters/MeetingId'
     post:
       operationId: provisionAudio
-      summary: Обновить персональную аудиокомнату на последней ноде join
+      summary: Обновить разрешение аудиослотов на последней ноде join
       description: >-
         Только live, с API Bearer JWT и доступом к встрече. node_id должен совпадать
         с последним успешным join вызывающего пользователя; отсутствие join или другая
-        нода — 403. Запрашивается после join и каждые 5 с в обоих режимах.
-        API отправляет Core NATS audio.<node_id>.cmd и после flush возвращает JWT
-        подписчика комнаты audio:<meeting_id>:<user_id> на 60 с, без публикаций и данных.
+        нода — 403. Запрашивается после join и каждые 5 с.
+        Обязателен participant_sid текущего room.localParticipant.sid основной комнаты.
+        API делает Core request audio.<node_id>.grant с таймаутом 1 с;
+        только точные байты ok дают ответ audio_mode=native и expires_at UTC на 15 с,
+        без token. denied означает 403; иной ответ, timeout или отсутствие получателя — 503.
         Адрес SFU берётся из join; NATS не передаёт URL. Ответ Cache-Control: no-store,
         токены не журналируются. Недоступность NATS — 503 dependency_unavailable.
       requestBody:
@@ -175,7 +180,7 @@ paths:
               $ref: schemas/rest.schema.json#/$defs/audio_request
       responses:
         '200':
-          description: Персональный JWT подписчика
+          description: Подтверждённое нативное разрешение без JWT
           content:
             application/json:
               schema:

@@ -18,19 +18,44 @@
     },
     "join_request": {"type": "object", "additionalProperties": false, "required": ["role"], "properties": {"role": {"enum": ["speaker", "viewer"]}}, "description": "В conference speaker доступен любому участнику; в webinar — владельцу или одобренному участнику. user_id извлекается из API JWT."},
     "audio_request": {
-      "type": "object", "additionalProperties": false, "required": ["node_id"],
-      "properties": {"node_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}}
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "participant_sid"
+      ],
+      "properties": {
+        "node_id": {
+          "$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"
+        },
+        "participant_sid": {
+          "$ref": "../../../../contracts/schemas/audio.schema.json#/$defs/grant/properties/participant_sid"
+        }
+      },
+      "description": "Обязателен participant_sid текущего room.localParticipant.sid основной комнаты."
     },
     "audio_response": {
-      "type": "object", "additionalProperties": false, "required": ["token"],
-      "properties": {"token": {"type": "string", "minLength": 1}},
-      "description": "LiveKit JWT на 60 с: sub=user_id, room=audio:<meeting_id>:<user_id>, только подписка. Не кэшировать и не журналировать."
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "audio_mode",
+        "expires_at"
+      ],
+      "properties": {
+        "audio_mode": {
+          "const": "native"
+        },
+        "expires_at": {
+          "$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"
+        }
+      },
+      "description": "Только audio_mode=native и expires_at подтверждённого SFU разрешения на 15 с, без JWT. Cache-Control: no-store."
     },
     "connection": {
       "type": "object", "additionalProperties": false,
-      "required": ["meeting_id", "node_id", "ws_url", "room_name", "token", "expires_at", "can_publish"],
-      "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "node_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "ws_url": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/ws_url"}, "room_name": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "token": {"type": "string", "minLength": 1, "description": "Короткоживущий LiveKit JWT; не кэшировать и не журналировать."}, "expires_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "can_publish": {"type": "boolean"}},
-      "description": "В conference любая роль может попасть на готовый Edge или Origin; в webinar спикеры всегда на Origin. can_publish отражает grants JWT; canPublishData=false для всех пользователей. Cache-Control: no-store."
+      "required": ["meeting_id", "node_id", "ws_url", "room_name", "token", "expires_at", "can_publish", "audio_mode"],
+      "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "node_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "ws_url": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/ws_url"}, "room_name": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "token": {"type": "string", "minLength": 1, "description": "Короткоживущий LiveKit JWT; не кэшировать и не журналировать."}, "expires_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "can_publish": {"type": "boolean"}, "audio_mode": {"const": "native"}},
+      "description": "В conference любая роль может попасть на готовый Edge или Origin; в webinar спикеры всегда на Origin. can_publish отражает grants JWT; canPublishData=false для всех пользователей. Всегда присутствует audio_mode=native. Cache-Control: no-store."
     },
     "participation": {
       "type": "object", "additionalProperties": false, "required": ["is_host", "self"],

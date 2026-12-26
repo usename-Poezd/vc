@@ -277,6 +277,16 @@ func (s *session) reconcile() (bool, error) {
 	for i := range s.directions {
 		d := &s.directions[i]
 		publishing := false
+		// LiveKit v1.14.1 допускает 20 pending tracks на издателя.
+		// Bind может опередить ICE/DTLS: до подключения SFU ещё не сняла
+		// pending. Оставляем место и для предыдущей партии во время смены SDP.
+		const publicationWindow = 10
+		available := publicationWindow
+		for key, r := range s.tracks {
+			if key.fromEdge == d.fromEdge && (!r.local.bound.Load() || !r.local.connected()) {
+				available--
+			}
+		}
 		for _, participant := range d.source.GetRemoteParticipants() {
 			for _, publication := range participant.TrackPublications() {
 				pub, ok := publication.(*lksdk.RemoteTrackPublication)
@@ -315,6 +325,11 @@ func (s *session) reconcile() (bool, error) {
 					r = nil
 				}
 				if r == nil {
+					if available <= 0 {
+						forwarding = false
+						continue
+					}
+					available--
 					var err error
 					r, err = s.start(d, identity, pub, participant, remote)
 					if err != nil {

@@ -19,7 +19,10 @@ export interface Connection {
   ws_url: string;
   token: string;
   can_publish: boolean;
+  audio_mode: 'native';
 }
+
+export type AudioPermission = { audio_mode: 'native'; expires_at: string };
 
 export interface Participation {
   is_host: boolean;
@@ -80,8 +83,9 @@ export class Api {
     return this.request('', 'POST', { title, scenario, mode });
   }
 
-  audio(meeting: Meeting, nodeID: string, signal?: AbortSignal): Promise<{ token: string }> {
-    return this.request(`/${meeting.meeting_id}/audio`, 'POST', { node_id: nodeID }, signal);
+  audio(meeting: Meeting, nodeID: string, participantSID: string, signal?: AbortSignal): Promise<AudioPermission> {
+    return this.request(`/${meeting.meeting_id}/audio`, 'POST',
+      { node_id: nodeID, participant_sid: participantSID }, signal);
   }
 
   transition(meeting: Meeting, action: 'start' | 'end'): Promise<Meeting> {

@@ -10,7 +10,6 @@ import (
 	"syscall"
 	"time"
 
-	"dipl/bridge/internal/audio"
 	"dipl/bridge/internal/control"
 	"github.com/nats-io/nats.go"
 )
@@ -32,15 +31,6 @@ func run(ctx context.Context) error {
 		return errors.New("неверные настройки NATS")
 	}
 	user := "bridge-" + node
-	serve := control.Run
-	switch os.Getenv("AUDIO_ONLY") {
-	case "true":
-		user = "audio-" + node
-		serve = audio.Run
-	case "", "false":
-	default:
-		return errors.New("неверный режим сервиса")
-	}
 	opts := []nats.Option{
 		nats.Name(user), nats.UserInfo(user, password), nats.MaxReconnects(-1),
 		nats.NoEcho(),
@@ -60,5 +50,5 @@ func run(ctx context.Context) error {
 		return err
 	}
 	defer nc.Close()
-	return serve(ctx, nc, node, endpoint)
+	return control.Run(ctx, nc, node, endpoint)
 }

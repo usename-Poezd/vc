@@ -25,8 +25,8 @@ type RoutePlanner interface {
 // Список доверенных нод и их ключи задаёт оператор, а не телеметрия агента.
 type Placement struct {
 	RoutePlanner
-	Keys      map[string]LiveKitKey
-	AudioNATS CorePublisher
+	Keys        map[string]LiveKitKey
+	AudioNATS   CorePublisher
 }
 
 // Join повторно проверяет маршрут при каждом входе, в том числе после смены роли.
@@ -36,7 +36,11 @@ func (p Placement) Join(ctx context.Context, meetingID, userID string, speaker b
 		return meetings.Connection{}, err
 	}
 
-	return p.Keys[node.ID].connection(node, meetingID, userID, speaker)
+	connection, err := p.Keys[node.ID].connection(node, meetingID, userID, speaker)
+	if err == nil {
+		connection.AudioMode = "native"
+	}
+	return connection, err
 }
 
 // RecorderToken разрешает служебному участнику только скрытую подписку на одну комнату.

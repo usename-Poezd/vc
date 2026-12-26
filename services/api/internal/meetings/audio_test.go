@@ -102,15 +102,15 @@ type workflowPlacement struct {
 
 func (p *workflowPlacement) Join(_ context.Context, meetingID, _ string, speaker bool, _ string) (Connection, error) {
 	p.joinCalls++
-	return Connection{MeetingID: meetingID, NodeID: p.joinNode, CanPublish: speaker}, p.joinErr
+	return Connection{MeetingID: meetingID, NodeID: p.joinNode, CanPublish: speaker, AudioMode: "native"}, p.joinErr
 }
-func (p *workflowPlacement) Audio(_ context.Context, node, meetingID, user string) (string, error) {
+func (p *workflowPlacement) Audio(_ context.Context, node, meetingID, user, sid string) (AudioPermission, error) {
 	p.audioCalls++
-	p.audioArgs = []string{node, meetingID, user}
+	p.audioArgs = []string{node, meetingID, user, sid}
 	if p.audioErr != nil {
-		return "", p.audioErr
+		return AudioPermission{}, p.audioErr
 	}
-	return "subscriber-test-capability", nil
+	return AudioPermission{AudioMode: "native", ExpiresAt: "2030-01-01T00:00:15Z"}, nil
 }
 
 func workflowHandler(mode, state string) (*handler, *workflowTx, *workflowPlacement) {
@@ -192,7 +192,7 @@ func TestAudioRequiresLiveAccessibleMeetingAndOwnLastJoin(t *testing.T) {
 	for _, mode := range []string{"conference", "webinar"} {
 		for _, tc := range []struct {
 			name, state, scope string
-			joined, legacy     bool
+			joined, unknownNode bool
 			node               string
 			brokerErr          error
 			want               int
@@ -200,7 +200,7 @@ func TestAudioRequiresLiveAccessibleMeetingAndOwnLastJoin(t *testing.T) {
 			{"current node", "live", "meeting", true, false, "edge", nil, 200},
 			{"different node", "live", "meeting", true, false, "origin", nil, 403},
 			{"no own join", "live", "meeting", false, false, "edge", nil, 403},
-			{"legacy unknown node", "live", "meeting", true, true, "edge", nil, 403},
+			{"unknown assigned node", "live", "meeting", true, true, "edge", nil, 403},
 			{"scheduled", "scheduled", "meeting", true, false, "edge", nil, 409},
 			{"ended", "ended", "meeting", true, false, "edge", nil, 409},
 			{"revoked access", "live", "other", true, false, "edge", nil, 404},
@@ -212,12 +212,12 @@ func TestAudioRequiresLiveAccessibleMeetingAndOwnLastJoin(t *testing.T) {
 				tx.nodes["other-user"] = &edge
 				if tc.joined {
 					tx.nodes["guest"] = &edge
-					if tc.legacy {
+					if tc.unknownNode {
 						tx.nodes["guest"] = nil
 					}
 				}
 				placement.audioErr = tc.brokerErr
-				w := workflowRequest(h, h.audio, `{"node_id":"`+tc.node+`"}`, Principal{UserID: "guest", MeetingID: tc.scope})
+				w := workflowRequest(h, h.audio, `{"node_id":"`+tc.node+`","participant_sid":"PA_Current123"}`, Principal{UserID: "guest", MeetingID: tc.scope})
 				if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" {
 					t.Fatalf("status=%d, want=%d, Cache-Control=%q", w.Code, tc.want, w.Header().Get("Cache-Control"))
 				}
@@ -226,8 +226,8 @@ func TestAudioRequiresLiveAccessibleMeetingAndOwnLastJoin(t *testing.T) {
 					if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
 						t.Fatal(err)
 					}
-					if len(result) != 1 || result["token"] != "subscriber-test-capability" ||
-						!reflect.DeepEqual(placement.audioArgs, []string{"edge", "meeting", "guest"}) {
+					if !reflect.DeepEqual(result, map[string]string{"audio_mode": "native", "expires_at": "2030-01-01T00:00:15Z"}) ||
+						!reflect.DeepEqual(placement.audioArgs, []string{"edge", "meeting", "guest", "PA_Current123"}) {
 						t.Fatal("response or command was not private to the calling user")
 					}
 				} else if strings.Contains(w.Body.String(), "capability") || strings.Contains(w.Body.String(), "private broker") {
@@ -267,17 +267,17 @@ func TestSuccessfulRejoinInvalidatesOldAudioNodeButFailedJoinDoesNot(t *testing.
 	if *tx.nodes["guest"] != "origin" {
 		t.Fatal("failed placement replaced the last successful join node")
 	}
-	if w := workflowRequest(h, h.audio, `{"node_id":"origin"}`, principal); w.Code != 200 {
+	if w := workflowRequest(h, h.audio, `{"node_id":"origin","participant_sid":"PA_Current123"}`, principal); w.Code != 200 {
 		t.Fatalf("old connection lost audio after failed join: %d", w.Code)
 	}
 	placement.joinErr = nil
 	if w := workflowRequest(h, h.join, `{"role":"speaker"}`, principal); w.Code != 200 {
 		t.Fatalf("successful rejoin status=%d", w.Code)
 	}
-	if w := workflowRequest(h, h.audio, `{"node_id":"origin"}`, principal); w.Code != 403 {
+	if w := workflowRequest(h, h.audio, `{"node_id":"origin","participant_sid":"PA_Current123"}`, principal); w.Code != 403 {
 		t.Fatalf("old node still authorized after successful rejoin: %d", w.Code)
 	}
-	if w := workflowRequest(h, h.audio, `{"node_id":"edge"}`, principal); w.Code != 200 {
+	if w := workflowRequest(h, h.audio, `{"node_id":"edge","participant_sid":"PA_Current123"}`, principal); w.Code != 200 {
 		t.Fatalf("new node lacks audio: %d", w.Code)
 	}
 }

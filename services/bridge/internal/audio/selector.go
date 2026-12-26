@@ -114,6 +114,19 @@ func (c candidate) ahead(other candidate) bool {
 	return c.user < other.user
 }
 
+// candidate compares levels at RFC 6464 resolution and applies the same
+// incumbent/onset policy to the primary selection and permission reserves.
+func (v *voice) candidate(user string) candidate {
+	c := candidate{user: user, score: int(v.score + 0.5), priority: v.priority}
+	if v.priority == 0 {
+		// A lone late packet cannot earn priority just by sitting in the map.
+		const bonus = 6
+		wait := max(time.Duration(0), min(v.lastVoice.Sub(v.waitSince), onsetDelay))
+		c.score -= bonus - int(wait/(onsetDelay/bonus))
+	}
+	return c
+}
+
 func (s *selector) top(now time.Time) []string {
 	var best [slotCount + 1]candidate
 	n := 0
@@ -127,17 +140,10 @@ func (s *selector) top(now time.Time) []string {
 		if age < 0 {
 			continue
 		}
-		// Compare at the resolution of RFC 6464, not the floating-point
-		// residue of smoothing equal levels with different packet intervals.
-		c := candidate{user: user, score: int(v.score + 0.5), priority: v.priority}
+		c := v.candidate(user)
 		if v.priority != 0 {
 			v.priority = 0
 			v.waitSince = now
-		} else {
-			// A lone late packet cannot earn priority just by sitting in the map.
-			const bonus = 6
-			wait := max(time.Duration(0), min(v.lastVoice.Sub(v.waitSince), onsetDelay))
-			c.score -= bonus - int(wait/(onsetDelay/bonus))
 		}
 		at := n
 		for at > 0 && c.ahead(best[at-1]) {

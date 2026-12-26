@@ -1,98 +1,108 @@
-import { ConnectionState, DataPacket_Kind, Room, RoomEvent, Track, type RemoteParticipant } from 'livekit-client';
+import { DataPacket_Kind, type Room, RoomEvent, Track, type RemoteParticipant, type RoomEventCallbacks } from 'livekit-client';
 import { isUser } from './stage';
 
-// Only the server publisher and the five named slots are ever subscribed/played.
+const emptySources = () => ['', '', '', '', ''];
+const mapLifetime = 5_000;
+
+// Owns audio subscriptions and playback, never the main room's connection.
 export class PersonalAudio {
-  private room?: Room;
-  private pending?: Promise<void>;
   private closed = false;
-  private sources: string[] = ['', '', '', '', ''];
+  private sources = emptySources();
+  private mapTimer?: number;
+  private grantTimer?: number;
+  private authorizedUntil = 0;
   private readonly elements = new Map<Track, HTMLAudioElement>();
+  private readonly requested = new Set<object>();
+  private readonly listeners: (() => void)[] = [];
 
   constructor(
     private readonly root: HTMLElement,
     private readonly self: () => string,
     private readonly onSources: (sources: string[]) => void,
     private readonly onChange: () => void,
-  ) {}
-
-  get blocked() { return !!this.room && !this.room.canPlaybackAudio; }
-
-  async connect(url: string, token: string) {
-    if (this.closed) return;
-    if (this.pending) return this.pending;
-    if (this.room && this.room.state !== ConnectionState.Disconnected) return;
-    const operation = this.open(url, token);
-    this.pending = operation;
-    try { await operation; } finally { if (this.pending === operation) this.pending = undefined; }
-  }
-
-  private async open(url: string, token: string) {
-    const previous = this.room;
-    this.room = undefined;
-    this.clear();
-    await previous?.dispose();
-    if (this.closed) return;
-    const room = new Room({ adaptiveStream: false });
-    this.room = room;
-    const refresh = () => { if (!this.closed && this.room === room) this.refresh(room); };
+    private readonly room: Room,
+  ) {
+    const on = <E extends keyof RoomEventCallbacks>(event: E, handler: RoomEventCallbacks[E]) => {
+      room.on(event, handler);
+      this.listeners.push(() => room.off(event, handler));
+    };
+    const refresh = () => { if (!this.closed) this.refresh(); };
     for (const event of [RoomEvent.Connected, RoomEvent.Reconnected, RoomEvent.ParticipantConnected,
       RoomEvent.ParticipantDisconnected, RoomEvent.TrackPublished, RoomEvent.TrackUnpublished,
       RoomEvent.TrackSubscribed, RoomEvent.TrackUnsubscribed, RoomEvent.TrackMuted, RoomEvent.TrackUnmuted]) {
-      room.on(event, refresh);
+      on(event, refresh);
     }
-    room.on(RoomEvent.AudioPlaybackStatusChanged, this.onChange);
-    room.on(RoomEvent.Reconnecting, () => {
-      if (this.room === room) this.clear();
-    });
-    room.on(RoomEvent.TrackSubscriptionFailed, () => {
-      if (this.room === room) {
-        this.sources = ['', '', '', '', ''];
-        this.onSources(this.sources);
-      }
-    });
-    room.on(RoomEvent.DataReceived, (payload, participant, kind, topic) => {
-      if (this.closed || this.room !== room || kind !== DataPacket_Kind.RELIABLE || participant?.identity !== 'audio:slots'
+    on(RoomEvent.AudioPlaybackStatusChanged, () => { if (!this.closed) this.onChange(); });
+    const reset = () => {
+      if (this.closed) return;
+      window.clearTimeout(this.grantTimer);
+      this.authorizedUntil = 0;
+      this.requested.clear();
+      this.clear();
+      this.onChange();
+    };
+    on(RoomEvent.Reconnecting, reset);
+    on(RoomEvent.SignalReconnecting, reset);
+    on(RoomEvent.Disconnected, reset);
+    on(RoomEvent.TrackSubscriptionFailed, () => { if (!this.closed) this.clearSources(); });
+    on(RoomEvent.DataReceived, (payload: Uint8Array, participant: RemoteParticipant | undefined,
+      kind: DataPacket_Kind | undefined, topic: string | undefined) => {
+      if (this.closed || this.authorizedUntil <= Date.now()
+        || kind !== DataPacket_Kind.RELIABLE || participant?.identity !== 'audio:slots'
+        || room.remoteParticipants.get('audio:slots') !== participant
         || topic !== 'audio.slots' || payload.byteLength > 4096) return;
       try {
-        const data = JSON.parse(new TextDecoder().decode(payload));
-        if (!Array.isArray(data.sources) || data.sources.length !== 5 || Object.keys(data).length !== 1
-          || !data.sources.every((id: unknown, i: number) => typeof id === 'string'
-            && (id === '' || (isUser(id) && data.sources.indexOf(id) === i)))) return;
-        this.sources = data.sources;
-        // A self assignment is invalid. Silence the affected track, but do
-        // not present the erroneous snapshot as a list of remote speakers.
-        if (!this.sources.includes(this.self())) this.onSources(this.sources);
+        const data: unknown = JSON.parse(new TextDecoder().decode(payload));
+        if (!data || typeof data !== 'object' || !('sources' in data) || Object.keys(data).length !== 1) return;
+        const sources = data.sources;
+        if (!Array.isArray(sources) || sources.length !== 5
+          || !sources.every((id: unknown, i: number) => typeof id === 'string'
+            && (id === '' || (isUser(id) && sources.indexOf(id) === i)))) return;
+        window.clearTimeout(this.mapTimer);
+        this.sources = sources;
+        this.onSources(this.sources.includes(this.self()) ? emptySources() : this.sources);
+        this.mapTimer = window.setTimeout(() => this.clearSources(), mapLifetime);
         refresh();
-      } catch { /* Ignore malformed/untrusted data, retain the last valid snapshot. */ }
+      } catch { /* Ignore malformed/untrusted data without extending its lifetime. */ }
     });
-    room.on(RoomEvent.Disconnected, () => {
-      if (this.room === room) { this.clear(); this.onChange(); }
-    });
-    try {
-      await room.connect(url, token, { autoSubscribe: false });
-      if (this.closed || this.room !== room) { await room.dispose(); return; }
-      refresh();
-    } catch (error) {
-      if (this.room === room) { this.room = undefined; this.clear(); }
-      await room.dispose();
-      throw error;
-    }
   }
 
-  private refresh(room: Room) {
-    const keep = new Set<Track>();
-    if (!room.remoteParticipants.has('audio:slots')) {
-      this.sources = ['', '', '', '', ''];
-      this.onSources(this.sources);
+  get blocked() { return !this.room.canPlaybackAudio; }
+
+  authorize(expiresAt: string) {
+    if (this.closed) return;
+    const expires = Date.parse(expiresAt);
+    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(expiresAt)
+      || !Number.isFinite(expires) || expires <= Date.now()
+      || new Date(expires).toISOString().slice(0, 19) !== expiresAt.slice(0, 19)) {
+      throw new Error('Invalid native audio permission.');
     }
-    room.remoteParticipants.forEach((participant: RemoteParticipant) => {
+    window.clearTimeout(this.grantTimer);
+    this.authorizedUntil = expires;
+    this.grantTimer = window.setTimeout(() => {
+      this.authorizedUntil = 0;
+      this.clear();
+      this.onChange();
+    }, expires - Date.now());
+    this.refresh();
+  }
+
+  private refresh() {
+    const keep = new Set<Track>();
+    const publications = new Set<object>();
+    if (!this.room.remoteParticipants.has('audio:slots')) this.clearSources();
+    this.room.remoteParticipants.forEach((participant: RemoteParticipant) => {
       for (const publication of participant.trackPublications.values()) {
-        const valid = participant.identity === 'audio:slots' && publication.kind === Track.Kind.Audio
-          && /^slot:[0-4]$/.test(publication.trackName);
-        if (publication.isDesired !== valid) publication.setSubscribed(valid);
-        const source = valid ? this.sources[Number(publication.trackName.slice(5))] : '';
-        if (!valid || publication.isMuted || !publication.track) continue;
+        if (publication.kind !== Track.Kind.Audio) continue;
+        publications.add(publication);
+        const valid = participant.identity === 'audio:slots' && /^slot:[0-4]$/.test(publication.trackName);
+        // SDK's initial isDesired can already be true with autoSubscribe=false.
+        // Explicitly request every slot before waiting for TrackSubscribed/RTP.
+        if (publication.isDesired !== valid || (valid && !this.requested.has(publication))) {
+          this.requested.add(publication);
+          publication.setSubscribed(valid);
+        }
+        if (!valid || publication.isMuted || !publication.track || this.authorizedUntil <= Date.now()) continue;
         const track = publication.track;
         keep.add(track);
         if (!this.elements.has(track)) {
@@ -103,33 +113,41 @@ export class PersonalAudio {
           this.root.append(element);
           track.attach(element);
         }
-        // Slot maps are for highlighting, not a playback gate: audio can precede
-        // reliable data. Keep elements through silent slots and speaker changes.
-        this.elements.get(track)!.muted = source === this.self();
+        this.elements.get(track)!.muted = this.sources[Number(publication.trackName.slice(5))] === this.self();
       }
     });
+    for (const publication of this.requested) {
+      if (!publications.has(publication)) this.requested.delete(publication);
+    }
     for (const [track, element] of this.elements) {
       if (!keep.has(track)) { track.detach(element); element.remove(); this.elements.delete(track); }
     }
     this.onChange();
   }
 
-  private clear() {
-    for (const [track, element] of this.elements) { track.detach(element); element.remove(); }
-    this.elements.clear();
-    this.sources = ['', '', '', '', ''];
+  private clearSources() {
+    window.clearTimeout(this.mapTimer);
+    this.mapTimer = undefined;
+    this.sources = emptySources();
     this.onSources(this.sources);
   }
 
-  async start() { await this.room?.startAudio(); this.onChange(); }
+  private clear() {
+    for (const [track, element] of this.elements) { track.detach(element); element.remove(); }
+    this.elements.clear();
+    this.clearSources();
+  }
+
+  async start() { await this.room.startAudio(); this.onChange(); }
 
   async disconnect() {
     if (this.closed) return;
     this.closed = true;
+    window.clearTimeout(this.grantTimer);
+    this.authorizedUntil = 0;
     this.clear();
-    await this.room?.dispose();
-    // A connect already in flight must settle and release its room too.
-    await this.pending?.catch(() => undefined);
-    this.room = undefined;
+    for (const remove of this.listeners) remove();
+    this.listeners.length = 0;
+    this.requested.clear();
   }
 }

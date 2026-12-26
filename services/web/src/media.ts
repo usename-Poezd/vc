@@ -66,7 +66,7 @@ export class Call {
   ) {
     this.stage = new Stage(root);
     this.audio = new PersonalAudio(root, () => this.room.localParticipant.identity,
-      sources => this.stage.speakersChanged(sources), onChange);
+      sources => this.stage.speakersChanged(sources), onChange, this.room);
     const refresh = () => this.refresh();
 
     // Состояние берём из SDK, а не из последней нажатой кнопки: публикация
@@ -103,8 +103,9 @@ export class Call {
     for (const participant of this.room.remoteParticipants.values()) {
       const bridge = participant.identity.startsWith('bridge:');
       for (const publication of participant.trackPublications.values()) {
+        if (publication.kind !== Track.Kind.Video) continue;
         const identity = bridge ? publication.trackName : participant.identity;
-        const wanted = publication.kind === Track.Kind.Video && isUser(identity)
+        const wanted = isUser(identity)
           && (!bridge || identity !== this.room.localParticipant.identity);
         if (publication.isDesired !== wanted) publication.setSubscribed(wanted);
       }
@@ -119,8 +120,10 @@ export class Call {
     this.refresh();
   }
 
-  async connectAudio(url: string, token: string) {
-    await this.audio.connect(url, token);
+  get participantSID() { return this.room.localParticipant.sid; }
+
+  authorizeAudio(expiresAt: string) {
+    this.audio.authorize(expiresAt);
   }
 
   async disconnect() {

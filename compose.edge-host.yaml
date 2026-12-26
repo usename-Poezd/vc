@@ -7,18 +7,6 @@
 name: dipl-vks-edge
 
 services:
-  audio-edge:
-    extends:
-      file: compose.bridge.yaml
-      service: audio-edge
-    network_mode: host
-    volumes:
-      - ./tls/ca.crt:/tls/ca.crt:ro
-    environment:
-      LIVEKIT_URL: ws://127.0.0.1:7980
-      NATS_URL: tls://${AGENT_NATS_HOST:?set NATS VPN host}:${NATS_PORT:-4222}
-      NATS_CA_FILE: /tls/ca.crt
-
   bridge:
     extends:
       file: compose.bridge.yaml
@@ -57,9 +45,12 @@ services:
     network_mode: host
     networks: !reset []
     ports: !reset []
-    volumes: !reset []
+    volumes: !override
+      - ./tls/ca.crt:/tls/ca.crt:ro
     command: []
     environment:
+      NATS_URL: tls://${AGENT_NATS_HOST:?set NATS VPN host}:${NATS_PORT:-4222}
+      NATS_CA_FILE: /tls/ca.crt
       NODE_IP: ${EDGE_NODE_IP:?run make init}
       LIVEKIT_CONFIG: |
         port: 7980

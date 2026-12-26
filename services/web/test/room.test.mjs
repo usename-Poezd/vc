@@ -4,8 +4,9 @@ import { browser, flush, load } from './helpers.mjs';
 
 const apiModule = await load('api');
 const meeting = { meeting_id: 'lecture', title: 'Лекция', states: { meeting_state: 'live' } };
-const edge = { node_id: 'edge-1', ws_url: 'wss://edge', token: 'viewer', can_publish: false };
-const origin = { node_id: 'origin-1', ws_url: 'wss://origin', token: 'speaker', can_publish: true };
+const edge = { node_id: 'edge-1', ws_url: 'wss://edge', token: 'viewer', can_publish: false, audio_mode: 'native' };
+const origin = { node_id: 'origin-1', ws_url: 'wss://origin', token: 'speaker', can_publish: true, audio_mode: 'native' };
+const permission = () => ({ audio_mode: 'native', expires_at: new Date(Date.now() + 15_000).toISOString() });
 const ownState = (approved = false) => ({ is_host: false, self: { user_id: 'student', hand_raised: false, can_publish: approved } });
 
 async function setup({ state = ownState(), connection = edge, overrides = {}, failOrigin = false, mode } = {}) {
@@ -21,7 +22,8 @@ async function setup({ state = ownState(), connection = edge, overrides = {}, fa
     count = 2;
     disconnects = 0;
     toggles = 0;
-    audioConnections = [];
+    grants = [];
+    participantSID = `PA_${calls.length}`;
     constructor(root, _change, _disconnect, _error, reconnect) {
       this.root = root; this.reconnect = reconnect; calls.push(this);
     }
@@ -33,10 +35,10 @@ async function setup({ state = ownState(), connection = edge, overrides = {}, fa
     async disconnect() { this.disconnects++; events.push(['disconnect']); }
     async toggle() { this.toggles++; }
     async startAudio() {}
-    async connectAudio(url, token) { this.audioConnections.push([url, token]); }
+    authorizeAudio(expires) { this.grants.push(expires); }
   }
   const api = {
-    audio: async () => ({ token: 'private-audio' }),
+    audio: async () => permission(),
     participation: async () => structuredClone(state),
     hand: async (_meeting, raised) => { events.push(['hand', raised]); state.self.hand_raised = raised; },
     approve: async (_meeting, id) => { events.push(['approve', id]); },
@@ -200,7 +202,7 @@ test('conference Edge speaker needs no approval and never starts devices automat
   assert.equal(app.get('#requests').hidden, true);
   assert.equal(app.get('#promote').hidden, true);
   assert.equal(app.calls[0].toggles, 0);
-  assert.deepEqual(app.calls[0].audioConnections, [[edge.ws_url, 'private-audio']]);
+  assert.equal(app.calls[0].grants.length, 1);
   assert.equal(app.get('#room').devices.every(button => !button.hidden), true);
   await app.close();
 });
@@ -214,19 +216,20 @@ test('conference viewer explicitly obtains speaker join without raised hand or c
   await flush();
   assert.equal(app.calls.length, 2);
   assert.equal(app.calls[1].toggles, 0);
-  assert.deepEqual(app.calls[1].audioConnections, [[origin.ws_url, 'private-audio']]);
+  assert.equal(app.calls[1].grants.length, 1);
   await app.close();
 });
 
-test('private audio heartbeat repeats with joined node and aborts late response on leave', async () => {
+test('audio heartbeat repeats with joined node and session and aborts late response on leave', async () => {
   const nodes = [];
+  const first = permission();
   let resolve;
   let signal;
   const app = await setup({ mode: 'conference', overrides: {
-    audio: async (_meeting, node, requestSignal) => {
-      nodes.push(node);
+    audio: async (_meeting, node, sid, requestSignal) => {
+      nodes.push([node, sid]);
       signal = requestSignal;
-      if (nodes.length === 1) return { token: 'first' };
+      if (nodes.length === 1) return first;
       return new Promise(done => { resolve = done; });
     },
   } });
@@ -234,12 +237,12 @@ test('private audio heartbeat repeats with joined node and aborts late response 
   app.timers.delete(id);
   timer();
   await flush();
-  assert.deepEqual(nodes, [edge.node_id, edge.node_id]);
+  assert.deepEqual(nodes, [[edge.node_id, 'PA_0'], [edge.node_id, 'PA_0']]);
   await app.close();
   assert.equal(signal.aborted, true);
-  resolve({ token: 'late' });
+  resolve(permission());
   await flush();
-  assert.deepEqual(app.calls[0].audioConnections, [[edge.ws_url, 'first']]);
+  assert.deepEqual(app.calls[0].grants, [first.expires_at]);
   assert.equal(app.timers.size, 0);
 });
 
@@ -264,35 +267,107 @@ test('audio expiry survives an already running participation response and device
 test('late Edge audio renewal cannot attach after explicit Origin handoff', async () => {
   let finishEdge;
   let oldSignal;
+  const grant = permission();
   const app = await setup({ state: ownState(true), overrides: {
-    audio: async (_meeting, node, signal) => {
+    audio: async (_meeting, node, _sid, signal) => {
       if (node === edge.node_id) {
         oldSignal = signal;
         return new Promise(resolve => { finishEdge = resolve; });
       }
-      return { token: 'origin-audio' };
+      return grant;
     },
   } });
   app.get('#promote').onclick();
   await flush();
   assert.equal(oldSignal.aborted, true);
-  assert.deepEqual(app.calls[1].audioConnections, [[origin.ws_url, 'origin-audio']]);
-  finishEdge({ token: 'stale-edge' });
+  assert.deepEqual(app.calls[1].grants, [grant.expires_at]);
+  finishEdge(permission());
   await flush();
-  assert.deepEqual(app.calls[0].audioConnections, []);
-  assert.deepEqual(app.calls[1].audioConnections, [[origin.ws_url, 'origin-audio']]);
+  assert.deepEqual(app.calls[0].grants, []);
+  assert.deepEqual(app.calls[1].grants, [grant.expires_at]);
   await app.close();
 });
 
 test('main reconnect immediately renews audio once without leaving stale scheduled renewals', async () => {
   let renewals = 0;
   const app = await setup({ mode: 'conference', overrides: {
-    audio: async () => ({ token: `audio-${++renewals}` }),
+    audio: async () => {
+      renewals++;
+      return { audio_mode: 'native', expires_at: `2099-01-01T00:00:0${renewals}Z` };
+    },
   } });
   app.calls[0].reconnect();
   await flush();
   assert.equal(renewals, 2);
   assert.equal(app.timers.size, 1);
-  assert.deepEqual(app.calls[0].audioConnections, [[edge.ws_url, 'audio-1'], [edge.ws_url, 'audio-2']]);
+  assert.deepEqual(app.calls[0].grants, ['2099-01-01T00:00:01Z', '2099-01-01T00:00:02Z']);
+  await app.close();
+});
+
+test('native reconnect renews the current participant SID with no private audio connection', async () => {
+  const requests = [];
+  const expires = new Date(Date.now() + 15_000).toISOString();
+  const app = await setup({ mode: 'conference', overrides: {
+    audio: async (_meeting, node, sid) => {
+      requests.push([node, sid]);
+      return { audio_mode: 'native', expires_at: expires };
+    },
+  } });
+  assert.deepEqual(requests, [[edge.node_id, 'PA_0']]);
+  assert.deepEqual(app.calls[0].grants, [expires]);
+  app.calls[0].participantSID = 'PA_reconnected';
+  app.calls[0].reconnect();
+  await flush();
+  assert.deepEqual(requests, [[edge.node_id, 'PA_0'], [edge.node_id, 'PA_reconnected']]);
+  assert.deepEqual(app.calls[0].grants, [expires, expires]);
+  assert.equal(app.timers.size, 1);
+  await app.close();
+  assert.equal(app.timers.size, 0);
+});
+
+test('native role handoff renews on the new node and session and ignores an old grant', async () => {
+  let finishEdge;
+  let oldSignal;
+  const requests = [];
+  const expires = new Date(Date.now() + 15_000).toISOString();
+  const app = await setup({ state: ownState(true), overrides: {
+    audio: async (_meeting, node, sid, signal) => {
+      requests.push([node, sid]);
+      if (node === edge.node_id) {
+        oldSignal = signal;
+        return new Promise(resolve => { finishEdge = resolve; });
+      }
+      return { audio_mode: 'native', expires_at: expires };
+    },
+  } });
+  app.get('#promote').onclick();
+  await flush();
+  assert.equal(oldSignal.aborted, true);
+  assert.deepEqual(requests, [[edge.node_id, 'PA_0'], [origin.node_id, 'PA_1']]);
+  finishEdge({ audio_mode: 'native', expires_at: expires });
+  await flush();
+  assert.deepEqual(app.calls.map(call => call.grants), [[], [expires]]);
+  await app.close();
+});
+
+test('native mode never falls back to private rooms on an unexpected legacy response', async () => {
+  const app = await setup({ mode: 'conference', overrides: {
+    audio: async () => ({ token: 'legacy-audio' }),
+  } });
+  assert.deepEqual(app.calls[0].grants, []);
+  assert.equal(app.calls.length, 1);
+  assert.match(app.get('#participation-status').textContent, /Не удалось восстановить персональный звук/);
+  await app.close();
+});
+
+test('native late response for a replaced SID cannot authorize the new session', async () => {
+  let finish;
+  const app = await setup({ mode: 'conference', overrides: {
+    audio: () => new Promise(resolve => { finish = resolve; }),
+  } });
+  app.calls[0].participantSID = 'PA_new';
+  finish({ audio_mode: 'native', expires_at: new Date(Date.now() + 15_000).toISOString() });
+  await flush();
+  assert.deepEqual(app.calls[0].grants, []);
   await app.close();
 });
