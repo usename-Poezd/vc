@@ -16,8 +16,9 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request, p Principal) er
 	}
 
 	var input struct {
-		Title    string `json:"title"`
-		Scenario string `json:"scenario"`
+		Title    string          `json:"title"`
+		Scenario string          `json:"scenario"`
+		Mode     json.RawMessage `json:"mode"`
 	}
 	if err := decodeJSON(w, r, &input); err != nil {
 		return err
@@ -26,7 +27,16 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request, p Principal) er
 		return invalidRequest
 	}
 
-	m, err := h.insertMeeting(r.Context(), input.Title, input.Scenario, p.UserID)
+	mode := "webinar"
+	if len(input.Mode) != 0 {
+		var supplied string
+		if err := json.Unmarshal(input.Mode, &supplied); err != nil || (supplied != "conference" && supplied != "webinar") {
+			return invalidRequest
+		}
+		mode = supplied
+	}
+
+	m, err := h.insertMeeting(r.Context(), input.Title, input.Scenario, mode, p.UserID)
 	if err != nil {
 		return err
 	}
@@ -87,13 +97,15 @@ func (h *handler) changeState(action string) operation {
 				return err
 			}
 
+			var origin string
 			if action == "start" {
-				if h.placement.Start(r.Context(), m.ID) != nil {
+				origin, err = h.placement.Start(r.Context(), m.ID)
+				if err != nil {
 					return noCapacity
 				}
 			}
 
-			updated, err := updateMeetingState(r.Context(), tx, m.ID, next)
+			updated, err := updateMeetingState(r.Context(), tx, m.ID, next, origin)
 			if err == nil {
 				*m = updated
 			}

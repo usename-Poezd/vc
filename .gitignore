@@ -2,3 +2,6 @@
 .env.*
 !.env.example
 /tls/
+/measurements/
+node_modules/
+dist/

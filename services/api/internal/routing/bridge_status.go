@@ -96,7 +96,7 @@ func (r *Router) invalidateConfirmation(s *bridgeStatus, epoch uint64, observed 
 	current, exists := r.statuses[key]
 	if exists && current.epoch == epoch && current.Command == s.Command && current.Generation == s.Generation {
 		previous, _ := timestamp(current.Observed)
-		if observed.After(previous) {
+		if observed.After(previous) && validStatusTransition(current.State, s.State) {
 			r.statuses[key] = statusRecord{bridgeStatus: *s, epoch: epoch}
 		}
 	}
@@ -116,7 +116,7 @@ func statusEdge(v *route, s *bridgeStatus, observed time.Time) (*edge, error) {
 	}
 
 	e := &v.Edges[index]
-	if e.Command != s.Command || e.Generation != s.Generation {
+	if e.Command != s.Command || e.Generation != s.Generation || !validStatusTransition(e.State, s.State) {
 		return nil, errUnavailable
 	}
 
@@ -129,6 +129,18 @@ func statusEdge(v *route, s *bridgeStatus, observed time.Time) (*edge, error) {
 	return e, nil
 }
 
+// failed/stopped завершают сессию этой генерации. Потерянный или запоздавший
+// ready не должен воскресить её: новый start получает следующую generation.
+func validStatusTransition(current, next string) bool {
+	if current == "failed" {
+		return next == "failed"
+	}
+	if current == "stopped" {
+		return next == "stopped" || next == "failed"
+	}
+	return true
+}
+
 func (r *Router) confirmStatus(s *bridgeStatus, epoch uint64, observed time.Time) bool {
 	key := statusKey(s.Meeting, s.Node)
 
@@ -137,7 +149,7 @@ func (r *Router) confirmStatus(s *bridgeStatus, epoch uint64, observed time.Time
 	if exists && current.epoch == epoch && current.Command == s.Command && current.Generation == s.Generation {
 		previous, _ := timestamp(current.Observed)
 		sameStatus := current.Instance == s.Instance && current.State == s.State && current.Until == s.Until
-		if observed.Before(previous) || observed.Equal(previous) && !sameStatus {
+		if !validStatusTransition(current.State, s.State) || observed.Before(previous) || observed.Equal(previous) && !sameStatus {
 			r.mu.Unlock()
 			return false
 		}

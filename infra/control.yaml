@@ -3,6 +3,9 @@ services:
     environment:
       NATS_URL: tls://nats:4222
       NATS_CA_FILE: /tls/ca.crt
+      # Адреса со стороны Bridge на хосте Edge, не со стороны браузера.
+      ORIGIN_BRIDGE_WS_URL: ${ORIGIN_BRIDGE_WS_URL:-${ORIGIN_PUBLIC_WS_URL:?set Origin wss URL}}
+      EDGE_BRIDGE_WS_URL: ws://127.0.0.1:7980
     volumes:
       - ./tls/ca.crt:/tls/ca.crt:ro
   nats:

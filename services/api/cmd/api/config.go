@@ -14,10 +14,11 @@ import (
 )
 
 // LIVEKIT_NODES связывает ID из реестра с ролью и префиксом переменных окружения.
-// Из одного списка строим два набора: маршрутизатору не нужны ключи подписи.
-func nodes() (map[string]string, map[string]tokens.LiveKitKey, error) {
+// Ключи подписи и внутренние адреса Bridge не поступают в реестр Node Agent.
+func nodes() (map[string]string, map[string]tokens.LiveKitKey, map[string]string, error) {
 	roles := make(map[string]string)
 	keys := make(map[string]tokens.LiveKitKey)
+	bridgeURLs := make(map[string]string)
 	used := map[string]bool{os.Getenv("API_JWT_SECRET"): true}
 
 	for entry := range strings.SplitSeq(os.Getenv("LIVEKIT_NODES"), ",") {
@@ -25,13 +26,21 @@ func nodes() (map[string]string, map[string]tokens.LiveKitKey, error) {
 		role, prefix, _ := strings.Cut(rest, ":")
 		validRole := role == "origin" || role == "edge"
 		if !identifier.Valid(node) || roles[node] != "" || !validRole || !identifier.Valid(prefix) {
-			return nil, nil, errors.New("invalid LIVEKIT_NODES: expected node_id:role:env_prefix")
+			return nil, nil, nil, errors.New("invalid LIVEKIT_NODES: expected node_id:role:env_prefix")
 		}
 
 		apiKey := os.Getenv(prefix + "_LIVEKIT_API_KEY")
 		secret := os.Getenv(prefix + "_LIVEKIT_API_SECRET")
 		if apiKey == "" || len(secret) < 32 || used[secret] {
-			return nil, nil, fmt.Errorf("missing, short or reused LiveKit credentials for %s", node)
+			return nil, nil, nil, fmt.Errorf("missing, short or reused LiveKit credentials for %s", node)
+		}
+
+		if address := os.Getenv(prefix + "_BRIDGE_WS_URL"); address != "" {
+			u, err := url.Parse(address)
+			if err != nil || u.Hostname() == "" || (u.Scheme != "ws" && u.Scheme != "wss") || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+				return nil, nil, nil, fmt.Errorf("invalid %s_BRIDGE_WS_URL", prefix)
+			}
+			bridgeURLs[node] = address
 		}
 
 		used[secret] = true
@@ -39,7 +48,7 @@ func nodes() (map[string]string, map[string]tokens.LiveKitKey, error) {
 		keys[node] = tokens.LiveKitKey{APIKey: apiKey, Secret: []byte(secret)}
 	}
 
-	return roles, keys, nil
+	return roles, keys, bridgeURLs, nil
 }
 
 func broker() (*nats.Conn, error) {

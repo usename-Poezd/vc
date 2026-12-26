@@ -7,7 +7,7 @@ info:
     На этапе 2 реализованы встречи, join, hand и approve. Результаты и WebSocket
     описаны для следующих этапов. Все операции требуют API Bearer JWT доверенного
     издателя и проверки доступа к встрече; LiveKit JWT не заменяет API JWT.
-    Недостаточно запросить role=speaker: право публикации проверяется сервером.
+    В webinar право speaker проверяется сервером; в conference оно доступно каждому участнику.
     Время UTC, таймкоды в миллисекундах от начала встречи. Независимые состояния
     не сворачиваются в один статус. Результаты media, ASR и AI доступны независимо.
     Только API владеет PostgreSQL и миграциями: импортирует JSON-результаты из RustFS
@@ -40,7 +40,8 @@ paths:
       summary: Создать встречу в начальных состояниях
       description: >-
         meeting_id назначает API. meeting_state=scheduled; остальные три состояния=pending.
-        title и scenario неизменны после начала записи. Создание требует права организатора.
+        title, scenario и mode неизменны. mode=conference или webinar независим от scenario;
+        отсутствие mode сохраняет webinar. Создание требует права организатора.
       requestBody:
         required: true
         content:
@@ -129,7 +130,10 @@ paths:
       operationId: joinMeeting
       summary: Выдать короткоживущий JWT и адрес выбранного SFU
       description: >-
-        Только live. Спикер — Origin; зритель — Origin или Edge после подтверждения Bridge.
+        Только live. В conference любой участник может запросить speaker и попасть на Origin
+        или готовый Edge. В webinar speaker доступен только владельцу или одобренному
+        участнику и всегда направляется на Origin; зритель — Origin или готовый Edge.
+        Каждый успешный join сохраняет последнюю ноду пользователя для выдачи audio.
         Перед каждой выдачей проверяются возраст KV nodes (<10 с по времени KV), online,
         sfu_healthy, известная достаточная ёмкость и непросроченная готовность всей цепочки.
         При отсутствии маршрута 503, не выдавать JWT на неподходящую ноду.
@@ -147,6 +151,78 @@ paths:
           $ref: '#/components/responses/Error'
         '503':
           $ref: '#/components/responses/NoCapacity'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/audio:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    post:
+      operationId: provisionAudio
+      summary: Обновить персональную аудиокомнату на последней ноде join
+      description: >-
+        Только live, с API Bearer JWT и доступом к встрече. node_id должен совпадать
+        с последним успешным join вызывающего пользователя; отсутствие join или другая
+        нода — 403. Запрашивается после join и каждые 5 с в обоих режимах.
+        API отправляет Core NATS audio.<node_id>.cmd и после flush возвращает JWT
+        подписчика комнаты audio:<meeting_id>:<user_id> на 60 с, без публикаций и данных.
+        Адрес SFU берётся из join; NATS не передаёт URL. Ответ Cache-Control: no-store,
+        токены не журналируются. Недоступность NATS — 503 dependency_unavailable.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: schemas/rest.schema.json#/$defs/audio_request
+      responses:
+        '200':
+          description: Персональный JWT подписчика
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/audio_response
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
+        '503':
+          $ref: '#/components/responses/Error'
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/participation:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    get:
+      operationId: getParticipation
+      summary: Получить собственное разрешение выступить и руки для ведущего
+      description: >-
+        Только live, с обычной проверкой доступа к встрече и наличием собственной
+        строки участника после успешного join. Отсутствие участия — 403.
+        is_host вычисляется по владельцу встречи, а не только по роли API JWT.
+        self содержит только состояние вызывающего пользователя; для ведущего
+        can_publish=true независимо от сохранённого разрешения участника.
+        В conference can_publish=true для всех присоединившихся, pending_hands отсутствует.
+        pending_hands возвращается только ведущему и содержит только поднятые,
+        ещё не одобренные руки других участников; у зрителей поле отсутствует.
+        Непустой user_id или иной query-параметр не меняет вызывающего пользователя.
+        Ответ не выдаёт LiveKit JWT: для выступления нужен новый POST join со
+        значением speaker. Клиент опрашивает REST только во время звонка;
+        одобрение не включает устройства и не разрывает соединение зрителя.
+        Ответ Cache-Control: no-store.
+      responses:
+        '200':
+          description: Собственное состояние и, только для ведущего, ожидающие руки
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/participation
+        '403':
+          $ref: '#/components/responses/Error'
+        '409':
+          $ref: '#/components/responses/Error'
         default:
           $ref: '#/components/responses/Error'
   /meetings/{meeting_id}/hand:

@@ -5,23 +5,51 @@
   "$defs": {
     "create_meeting": {
       "type": "object", "additionalProperties": false, "required": ["title", "scenario"],
-      "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 256}, "scenario": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/scenario"}}
+      "properties": {"title": {"type": "string", "minLength": 1, "maxLength": 256}, "scenario": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/scenario"}, "mode": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/mode", "default": "webinar", "description": "Независим от scenario; пропущенное поле сохраняет legacy webinar."}}
     },
     "meeting": {
       "type": "object", "additionalProperties": false,
-      "required": ["meeting_id", "title", "scenario", "created_at", "started_at", "ended_at", "duration_ms", "states", "manifest_key", "media_key"],
-      "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "title": {"type": "string", "minLength": 1, "maxLength": 256}, "scenario": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/scenario"}, "created_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "started_at": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, {"type": "null"}]}, "ended_at": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, {"type": "null"}]}, "duration_ms": {"type": ["integer", "null"], "minimum": 0}, "states": {"$ref": "states.schema.json"}, "manifest_key": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/manifest_key"}, {"type": "null"}]}, "media_key": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/media_key"}, {"type": "null"}]}}
+      "required": ["meeting_id", "title", "scenario", "mode", "created_at", "started_at", "ended_at", "duration_ms", "states", "manifest_key", "media_key"],
+      "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "title": {"type": "string", "minLength": 1, "maxLength": 256}, "scenario": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/scenario"}, "mode": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/mode"}, "created_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "started_at": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, {"type": "null"}]}, "ended_at": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, {"type": "null"}]}, "duration_ms": {"type": ["integer", "null"], "minimum": 0}, "states": {"$ref": "states.schema.json"}, "manifest_key": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/manifest_key"}, {"type": "null"}]}, "media_key": {"anyOf": [{"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/media_key"}, {"type": "null"}]}}
     },
     "meeting_list": {
       "type": "object", "additionalProperties": false, "required": ["items", "next_cursor"],
       "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/meeting"}}, "next_cursor": {"type": ["string", "null"], "minLength": 1}}
     },
-    "join_request": {"type": "object", "additionalProperties": false, "required": ["role"], "properties": {"role": {"enum": ["speaker", "viewer"]}}, "description": "Запрос не выдаёт права: speaker допустим только при серверном разрешении ведущего; user_id извлекается из API JWT, не передаётся клиентом."},
+    "join_request": {"type": "object", "additionalProperties": false, "required": ["role"], "properties": {"role": {"enum": ["speaker", "viewer"]}}, "description": "В conference speaker доступен любому участнику; в webinar — владельцу или одобренному участнику. user_id извлекается из API JWT."},
+    "audio_request": {
+      "type": "object", "additionalProperties": false, "required": ["node_id"],
+      "properties": {"node_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}}
+    },
+    "audio_response": {
+      "type": "object", "additionalProperties": false, "required": ["token"],
+      "properties": {"token": {"type": "string", "minLength": 1}},
+      "description": "LiveKit JWT на 60 с: sub=user_id, room=audio:<meeting_id>:<user_id>, только подписка. Не кэшировать и не журналировать."
+    },
     "connection": {
       "type": "object", "additionalProperties": false,
       "required": ["meeting_id", "node_id", "ws_url", "room_name", "token", "expires_at", "can_publish"],
       "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "node_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "ws_url": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/ws_url"}, "room_name": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "token": {"type": "string", "minLength": 1, "description": "Короткоживущий LiveKit JWT; не кэшировать и не журналировать."}, "expires_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "can_publish": {"type": "boolean"}},
-      "description": "Спикеры и одобренные зрители всегда направляются на Origin; зрители могут попасть на готовый Edge. can_publish отражает grants JWT. Cache-Control: no-store."
+      "description": "В conference любая роль может попасть на готовый Edge или Origin; в webinar спикеры всегда на Origin. can_publish отражает grants JWT; canPublishData=false для всех пользователей. Cache-Control: no-store."
+    },
+    "participation": {
+      "type": "object", "additionalProperties": false, "required": ["is_host", "self"],
+      "properties": {
+        "is_host": {"type": "boolean"},
+        "self": {
+          "type": "object", "additionalProperties": false, "required": ["user_id", "hand_raised", "can_publish"],
+          "properties": {"user_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "hand_raised": {"type": "boolean"}, "can_publish": {"type": "boolean"}}
+        },
+        "pending_hands": {
+          "type": "array", "uniqueItems": true,
+          "items": {"type": "object", "additionalProperties": false, "required": ["user_id"], "properties": {"user_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}}}
+        }
+      },
+      "allOf": [
+        {"if": {"properties": {"is_host": {"const": false}}}, "then": {"not": {"required": ["pending_hands"]}}},
+        {"if": {"properties": {"is_host": {"const": true}}}, "then": {"properties": {"self": {"properties": {"can_publish": {"const": true}}}}}}
+      ],
+      "description": "Только активная встреча после join. self — исключительно вызывающий пользователь; is_host проверяется по владельцу. В conference self.can_publish=true для каждого участника, pending_hands отсутствует. В webinar только ведущий получает pending_hands (сортировка user_id), без уже одобренных участников и себя; пустой список может отсутствовать. Разрешение не меняет действующий LiveKit JWT: для выступления нужен fresh join speaker. Cache-Control: no-store."
     },
     "playback": {
       "type": "object", "additionalProperties": false, "required": ["url", "expires_at", "duration_ms"],

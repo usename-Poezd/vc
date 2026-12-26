@@ -44,6 +44,8 @@ type Router struct {
 	nodes     map[string]nodeRecord
 	revisions map[string]uint64
 	statuses  map[string]statusRecord
+	attempts  map[string]bridgeAttempt
+	probe     func(context.Context, route, edge) (bridgeStatus, error)
 	epoch     uint64
 	synced    bool
 }
@@ -93,18 +95,35 @@ func New(ctx context.Context, nc *nats.Conn, roles map[string]string) (*Router, 
 		nodes:     make(map[string]nodeRecord),
 		revisions: make(map[string]uint64),
 		statuses:  make(map[string]statusRecord),
+		// До подключения подписывающего controller назначения на Edge закрыты.
+		probe: func(context.Context, route, edge) (bridgeStatus, error) {
+			return bridgeStatus{}, errUnavailable
+		},
 	}
 
 	events := nc.StatusChanged(nats.CONNECTED, nats.RECONNECTING, nats.DISCONNECTED, nats.CLOSED)
-	subscription, err := nc.Subscribe("bridge.*.status", r.handleStatus)
-	if err != nil {
-		nc.RemoveStatusListener(events)
-		stop()
-		return nil, errUnavailable
+	var subscriptions []*nats.Subscription
+	unsubscribe := func() {
+		for _, sub := range subscriptions {
+			_ = sub.Unsubscribe()
+		}
+	}
+	for id, role := range copied {
+		if role != "edge" {
+			continue
+		}
+		sub, err := nc.Subscribe("bridge."+id+".status", r.handleStatus)
+		if err != nil {
+			unsubscribe()
+			nc.RemoveStatusListener(events)
+			stop()
+			return nil, errUnavailable
+		}
+		subscriptions = append(subscriptions, sub)
 	}
 
 	if nc.FlushWithContext(setupCtx) != nil {
-		_ = subscription.Unsubscribe()
+		unsubscribe()
 		nc.RemoveStatusListener(events)
 		stop()
 		return nil, errUnavailable
@@ -112,7 +131,7 @@ func New(ctx context.Context, nc *nats.Conn, roles map[string]string) (*Router, 
 
 	watcher, err := nodes.Watch(lifetime, "nodes.*")
 	if err != nil {
-		_ = subscription.Unsubscribe()
+		unsubscribe()
 		nc.RemoveStatusListener(events)
 		stop()
 		return nil, errUnavailable
@@ -121,7 +140,7 @@ func New(ctx context.Context, nc *nats.Conn, roles map[string]string) (*Router, 
 	ready := make(chan struct{})
 	go func() {
 		defer stop()
-		defer subscription.Unsubscribe()
+		defer unsubscribe()
 		defer nc.RemoveStatusListener(events)
 		r.watch(watcher, events, ready)
 	}()

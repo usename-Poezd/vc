@@ -28,8 +28,9 @@ type Connection struct {
 // Placement проверяет текущую ёмкость и готовность маршрута при каждой выдаче подключения.
 // Методы вызываются под блокировкой строки встречи и должны учитывать отмену контекста.
 type Placement interface {
-	Start(context.Context, string) error
-	Join(ctx context.Context, meetingID, userID string, speaker bool) (Connection, error)
+	Start(context.Context, string) (string, error)
+	Join(ctx context.Context, meetingID, userID string, speaker bool, mode string) (Connection, error)
+	Audio(ctx context.Context, nodeID, meetingID, userID string) (string, error)
 }
 
 type states struct {
@@ -43,6 +44,7 @@ type meeting struct {
 	ID       string `json:"meeting_id"`
 	Title    string `json:"title"`
 	Scenario string `json:"scenario"`
+	Mode     string `json:"mode"`
 
 	CreatedAt  time.Time  `json:"created_at"`
 	StartedAt  *time.Time `json:"started_at"`

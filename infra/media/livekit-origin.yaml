@@ -25,6 +25,8 @@ turn:
   # Не открывать TURN доступ ко всем RFC1918-сетям контура.
   # Встроенный relay policy дополнительно ограничивает локальные UDP-порты RTC.
   allow_restricted_peer_cidrs: [127.0.0.1/32]
+audio:
+  update_interval: 100
 room:
   enabled_codecs:
     - mime: audio/opus

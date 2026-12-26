@@ -9,16 +9,18 @@ services:
     command: ["--config", "/etc/nats/nats.conf"]
     restart: unless-stopped
     environment:
-      NATS_USER: ${NATS_USER:?run make init}
-      NATS_PASSWORD: ${NATS_PASSWORD:?run make init}
-      NATS_NODE_ORIGIN_PASSWORD: ${NATS_NODE_ORIGIN_PASSWORD:?run make init}
-      NATS_NODE_EDGE_PASSWORD: ${NATS_NODE_EDGE_PASSWORD:?run make init}
-      NATS_BRIDGE_EDGE_PASSWORD: ${NATS_BRIDGE_EDGE_PASSWORD:?run make init}
-      NATS_API_PASSWORD: ${NATS_API_PASSWORD:?run make init}
-      NATS_RECORDER_PASSWORD: ${NATS_RECORDER_PASSWORD:?run make init}
-      NATS_MEDIA_PASSWORD: ${NATS_MEDIA_PASSWORD:?run make init}
-      NATS_ASR_PASSWORD: ${NATS_ASR_PASSWORD:?run make init}
-      NATS_AI_PASSWORD: ${NATS_AI_PASSWORD:?run make init}
+      NATS_USER: '"${NATS_USER:?run make init}"'
+      NATS_PASSWORD: '"${NATS_PASSWORD:?run make init}"'
+      NATS_NODE_ORIGIN_PASSWORD: '"${NATS_NODE_ORIGIN_PASSWORD:?run make init}"'
+      NATS_NODE_EDGE_PASSWORD: '"${NATS_NODE_EDGE_PASSWORD:?run make init}"'
+      NATS_BRIDGE_EDGE_PASSWORD: '"${NATS_BRIDGE_EDGE_PASSWORD:?run make init}"'
+      NATS_AUDIO_ORIGIN_PASSWORD: '"${NATS_AUDIO_ORIGIN_PASSWORD:?run make init}"'
+      NATS_AUDIO_EDGE_PASSWORD: '"${NATS_AUDIO_EDGE_PASSWORD:?run make init}"'
+      NATS_API_PASSWORD: '"${NATS_API_PASSWORD:?run make init}"'
+      NATS_RECORDER_PASSWORD: '"${NATS_RECORDER_PASSWORD:?run make init}"'
+      NATS_MEDIA_PASSWORD: '"${NATS_MEDIA_PASSWORD:?run make init}"'
+      NATS_ASR_PASSWORD: '"${NATS_ASR_PASSWORD:?run make init}"'
+      NATS_AI_PASSWORD: '"${NATS_AI_PASSWORD:?run make init}"'
     volumes:
       - nats_data:/data
     networks: [private]
@@ -27,7 +29,15 @@ services:
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
     healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8222/healthz?js-enabled-only=true"]
+      test:
+        [
+          "CMD",
+          "wget",
+          "-q",
+          "-O",
+          "/dev/null",
+          "http://127.0.0.1:8222/healthz?js-enabled-only=true",
+        ]
       interval: 5s
       timeout: 3s
       retries: 12

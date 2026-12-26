@@ -15,7 +15,7 @@
     "track": {
       "type": "object", "additionalProperties": false,
       "required": ["user_id", "kind", "codec", "s3_key", "offset_ms"],
-      "properties": {"user_id": {"$ref": "common.schema.json#/$defs/id"}, "display_name": {"type": "string", "minLength": 1, "maxLength": 256}, "kind": {"enum": ["audio", "video_screen", "video_camera"]}, "codec": {"enum": ["opus", "vp9"]}, "s3_key": {"$ref": "common.schema.json#/$defs/raw_key"}, "offset_ms": {"type": "integer", "minimum": 0}},
+      "properties": {"user_id": {"$ref": "common.schema.json#/$defs/id", "description": "Исходный пользователь основной комнаты. Для публикации bridge:<edge-id> Recorder берёт исходный user_id из trackName; ID общего моста и slot:0..4 сюда не записываются."}, "display_name": {"type": "string", "minLength": 1, "maxLength": 256}, "kind": {"enum": ["audio", "video_screen", "video_camera"]}, "codec": {"enum": ["opus", "vp9"]}, "s3_key": {"$ref": "common.schema.json#/$defs/raw_key"}, "offset_ms": {"type": "integer", "minimum": 0}},
       "oneOf": [
         {"properties": {"kind": {"const": "audio"}, "codec": {"const": "opus"}, "s3_key": {"pattern": "\\.ogg$"}}, "required": ["display_name"]},
         {"properties": {"kind": {"enum": ["video_screen", "video_camera"]}, "codec": {"const": "vp9"}, "s3_key": {"pattern": "\\.(ivf|webm)$"}}}

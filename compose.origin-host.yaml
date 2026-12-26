@@ -7,7 +7,35 @@
 # Relay 30000–30499 — локальные сокеты SFU, не открывайте их в firewall.
 name: dipl-vks-origin
 
+volumes:
+  recorder-data:
+
 services:
+  audio-origin:
+    extends:
+      file: compose.bridge.yaml
+      service: audio-origin
+    network_mode: host
+    volumes:
+      - ./tls/ca.crt:/tls/ca.crt:ro
+    environment:
+      LIVEKIT_URL: ws://127.0.0.1:7880
+      NATS_URL: tls://${AGENT_NATS_HOST:?set NATS VPN host}:${NATS_PORT:-4222}
+      NATS_CA_FILE: /tls/ca.crt
+
+  recorder:
+    extends:
+      file: compose.recorder.yaml
+      service: recorder
+    network_mode: host
+    volumes:
+      - ./tls/ca.crt:/tls/ca.crt:ro
+    environment:
+      LIVEKIT_URL: ws://127.0.0.1:7880
+      NATS_URL: tls://${AGENT_NATS_HOST:?set NATS VPN host}:${NATS_PORT:-4222}
+      S3_ENDPOINT: https://${AGENT_NATS_HOST:?set Control VPN host}:9443
+      CA_FILE: /tls/ca.crt
+
   node-agent-origin:
     build: ./services/node-agent
     network_mode: host

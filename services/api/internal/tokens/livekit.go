@@ -15,21 +15,74 @@ type LiveKitKey struct {
 	Secret []byte
 }
 
+// RoutePlanner проверяет доступность маршрута перед выдачей подключения.
+type RoutePlanner interface {
+	Start(context.Context, string) (string, error)
+	Select(context.Context, string, bool) (routing.Node, error)
+}
+
 // Placement связывает выбор маршрута с выдачей токена для конкретной ноды.
 // Список доверенных нод и их ключи задаёт оператор, а не телеметрия агента.
 type Placement struct {
-	*routing.Router
-	Keys map[string]LiveKitKey
+	RoutePlanner
+	Keys      map[string]LiveKitKey
+	AudioNATS CorePublisher
 }
 
 // Join повторно проверяет маршрут при каждом входе, в том числе после смены роли.
-func (p Placement) Join(ctx context.Context, meetingID, userID string, speaker bool) (meetings.Connection, error) {
-	node, err := p.Select(ctx, meetingID, speaker)
+func (p Placement) Join(ctx context.Context, meetingID, userID string, speaker bool, mode string) (meetings.Connection, error) {
+	node, err := p.Select(ctx, meetingID, speaker && mode != "conference")
 	if err != nil {
 		return meetings.Connection{}, err
 	}
 
 	return p.Keys[node.ID].connection(node, meetingID, userID, speaker)
+}
+
+// RecorderToken разрешает служебному участнику только скрытую подписку на одну комнату.
+// Двоеточие в sub недоступно API-пользователям; токен существует только в памяти и Core NATS.
+func (k LiveKitKey) RecorderToken(room, recordingID string, now time.Time) (string, error) {
+	now = now.UTC().Truncate(time.Second)
+
+	claims := jwt.MapClaims{
+		"iss": k.APIKey,
+		"sub": "recorder:" + recordingID,
+		"nbf": now.Unix(),
+		"exp": now.Add(time.Minute).Unix(),
+		"video": jwt.MapClaims{
+			"room":         room,
+			"roomJoin":     true,
+			"canSubscribe": true,
+
+			"canPublish":     false,
+			"canPublishData": false,
+			"hidden":         true,
+			"recorder":       true,
+		},
+	}
+
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(k.Secret)
+}
+
+// BridgeToken разрешает двунаправленное медиареле на обеих SFU.
+// Служебная identity видима участникам, но не может публиковать данные.
+func (k LiveKitKey) BridgeToken(room, edgeID string, now time.Time) (string, error) {
+	now = now.UTC().Truncate(time.Second)
+	claims := jwt.MapClaims{
+		"iss": k.APIKey,
+		"sub": "bridge:" + edgeID,
+		"nbf": now.Unix(),
+		"exp": now.Add(time.Minute).Unix(),
+		"video": jwt.MapClaims{
+			"room":           room,
+			"roomJoin":       true,
+			"canSubscribe":   true,
+			"canPublish":     true,
+			"canPublishData": false,
+			"hidden":         false,
+		},
+	}
+	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(k.Secret)
 }
 
 func (k LiveKitKey) connection(node routing.Node, room, user string, publish bool) (meetings.Connection, error) {

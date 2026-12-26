@@ -1,7 +1,7 @@
 name: dipl-vks-local
 
 include:
-  - path: [compose.postgres.yaml, compose.nats.yaml, compose.storage.yaml, compose.api.yaml]
+  - path: [compose.postgres.yaml, compose.nats.yaml, compose.storage.yaml, compose.api.yaml, compose.web.yaml]
   - compose.origin.yaml
   - compose.edge.yaml
 
@@ -15,6 +15,52 @@ x-agent: &agent
     nats-init: {condition: service_completed_successfully}
 
 services:
+  audio-origin:
+    extends:
+      file: compose.bridge.yaml
+      service: audio-origin
+    networks: [origin-media, private]
+    depends_on:
+      nats-init: {condition: service_completed_successfully}
+    environment:
+      LIVEKIT_URL: ws://livekit-origin:7880
+      NATS_URL: nats://nats:4222
+
+  audio-edge:
+    extends:
+      file: compose.bridge.yaml
+      service: audio-edge
+    networks: [edge-media, private]
+    depends_on:
+      nats-init: {condition: service_completed_successfully}
+    environment:
+      LIVEKIT_URL: ws://livekit-edge:7980
+      NATS_URL: nats://nats:4222
+
+  bridge:
+    extends:
+      file: compose.bridge.yaml
+      service: bridge
+    networks: [origin-media, edge-media, private]
+    depends_on:
+      nats-init: {condition: service_completed_successfully}
+    environment:
+      LIVEKIT_URL: ws://livekit-edge:7980
+      NATS_URL: nats://nats:4222
+
+  recorder:
+    extends:
+      file: compose.recorder.yaml
+      service: recorder
+    networks: [origin-media, private]
+    depends_on:
+      nats-init: {condition: service_completed_successfully}
+      storage-init: {condition: service_completed_successfully}
+    environment:
+      LIVEKIT_URL: ws://livekit-origin:7880
+      NATS_URL: nats://nats:4222
+      S3_ENDPOINT: http://rustfs:9000
+
   node-agent-origin:
     <<: *agent
     networks: [origin-media, private]
@@ -69,3 +115,6 @@ services:
 
 networks:
   local: {}
+
+volumes:
+  recorder-data:

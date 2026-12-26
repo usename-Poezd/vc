@@ -1,0 +1,55 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Личные аудиослоты: Core-команда и LiveKit data",
+  "x-owner": "api",
+  "$ref": "#/$defs/command",
+  "$defs": {
+    "command": {
+      "x-owner": "api",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["version", "node_id", "meeting_id", "user_id", "issued_at", "expires_at", "source_token", "slot_token"],
+      "properties": {
+        "version": {"const": 1},
+        "node_id": {"$ref": "common.schema.json#/$defs/id"},
+        "meeting_id": {"$ref": "common.schema.json#/$defs/id"},
+        "user_id": {"$ref": "common.schema.json#/$defs/id"},
+        "issued_at": {"$ref": "common.schema.json#/$defs/timestamp"},
+        "expires_at": {"$ref": "common.schema.json#/$defs/timestamp"},
+        "source_token": {"$ref": "common.schema.json#/$defs/jwt"},
+        "slot_token": {"$ref": "common.schema.json#/$defs/jwt"}
+      },
+      "description": "API публикует только в Core audio.<node_id>.cmd; audio-<node_id> читает команды только своего узла. node_id совпадает с subject и локальной нодой, user_id — с авторизованным REST-пользователем, нода — с его последним успешным join. Время RFC3339 UTC; issued_at <= now < expires_at, expires_at = issued_at + 15 с. Оба JWT на 60 с, expires_at не позже exp каждого. source_token: sub=audio:source, room=meeting_id, hidden=true, canSubscribe=true, canPublish=false, canPublishData=false. slot_token: sub=audio:slots, room=audio:<meeting_id>:<user_id>, canSubscribe=false, canPublish=true, canPublishData=true. SFU проверяет подпись; селектор проверяет grants, комнаты и сроки, не имеет ключей подписи. Повторы продлевают lease без второй сессии, более старый issued_at не сокращает и не продлевает текущий lease. После expires_at личная публикация и её data прекращаются; истечение JWT не заменяет lease. JWT только в памяти и Core, без JetStream, KV, SQL, файлов и логов. Никаких action, URL, ключей SFU или дополнительных полей. Сравнение времени, JWT и истории — семантическая проверка."
+    },
+    "levels": {
+      "x-owner": "audio-{node_id}",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["at", "active"],
+      "properties": {
+        "at": {"$ref": "common.schema.json#/$defs/timestamp"},
+        "active": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {"$ref": "common.schema.json#/$defs/id"},
+          "additionalProperties": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
+        }
+      }
+    },
+    "slots": {
+      "x-owner": "audio-{node_id}",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["sources"],
+      "properties": {
+        "sources": {
+          "type": "array",
+          "minItems": 5,
+          "maxItems": 5,
+          "items": {"type": "string", "pattern": "^[A-Za-z0-9_-]{0,128}$"}
+        }
+      },
+      "description": "Не NATS: reliable LiveKit data, topic=audio.slots, только личная комната audio:<meeting_id>:<user_id> на той же SFU. sources[i] — исходный user_id в стабильной Opus-публикации slot:i (i=0..4), пустая строка означает свободный слот. Непустые user_id уникальны и не равны владельцу комнаты; пустые строки могут повторяться. Top-5 активных источников не включает собственный голос. Сохранившийся источник не переставляется ради сортировки. Публиковать при изменении назначения и каждые 2 с, даже при пяти пустых слотах; браузер проверяет отправителя audio:slots, topic, структуру и принадлежность личной комнате. Пакеты data не являются измерением нагрузки или доказательством получения аудио."
+    }
+  }
+}

@@ -20,6 +20,8 @@ services:
       NATS_PASSWORD: ${NATS_API_PASSWORD:?run make init}
       API_JWT_SECRET: ${API_JWT_SECRET:?run make init}
       LIVEKIT_NODES: origin-1:origin:ORIGIN,edge-1:edge:EDGE
+      ORIGIN_BRIDGE_WS_URL: ws://livekit-origin:7880
+      EDGE_BRIDGE_WS_URL: ws://livekit-edge:7980
       ORIGIN_LIVEKIT_API_KEY: ${ORIGIN_LIVEKIT_API_KEY:?run make init}
       ORIGIN_LIVEKIT_API_SECRET: ${ORIGIN_LIVEKIT_API_SECRET:?run make init}
       EDGE_LIVEKIT_API_KEY: ${EDGE_LIVEKIT_API_KEY:?run make init}

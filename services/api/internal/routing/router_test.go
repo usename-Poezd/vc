@@ -11,8 +11,12 @@ func TestStartCASAndScheduledRetry(t *testing.T) {
 	r.nodes["origin-a"] = healthy("origin-a", "origin", 80)
 	r.nodes["origin-b"] = healthy("origin-b", "origin", 10)
 
-	if err := r.Start(context.Background(), "meeting"); err != nil {
+	origin, err := r.Start(context.Background(), "meeting")
+	if err != nil {
 		t.Fatal(err)
+	}
+	if origin != "origin-b" {
+		t.Fatalf("start returned Origin %q", origin)
 	}
 
 	v, err := parseRoute(store.data, "meeting", r.roles)
@@ -22,7 +26,7 @@ func TestStartCASAndScheduledRetry(t *testing.T) {
 
 	// Менее загруженный узел не должен вытеснить доступный Origin.
 	r.nodes["origin-a"] = healthy("origin-a", "origin", 0)
-	if err := r.Start(context.Background(), "meeting"); err != nil {
+	if _, err := r.Start(context.Background(), "meeting"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -33,7 +37,7 @@ func TestStartCASAndScheduledRetry(t *testing.T) {
 
 	delete(r.nodes, "origin-b")
 	store.conflicts = 1
-	if err := r.Start(context.Background(), "meeting"); err != nil {
+	if _, err := r.Start(context.Background(), "meeting"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -49,13 +53,14 @@ func TestStartHonorsConcurrentCreation(t *testing.T) {
 	r.nodes["origin-b"] = healthy("origin-b", "origin", 20)
 	store.onCreate = func() { v := initialRoute(); v.Origin = "origin-b"; store.data = marshal(t, v); store.revision = 1 }
 
-	if err := r.Start(context.Background(), "meeting"); err != nil {
+	origin, err := r.Start(context.Background(), "meeting")
+	if err != nil {
 		t.Fatal(err)
 	}
 
 	v, _ := parseRoute(store.data, "meeting", r.roles)
-	if v.Origin != "origin-b" {
-		t.Fatal("overwrote concurrent route")
+	if v.Origin != "origin-b" || origin != v.Origin {
+		t.Fatal("did not return concurrently selected Origin")
 	}
 }
 

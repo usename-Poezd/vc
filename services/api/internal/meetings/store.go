@@ -6,10 +6,12 @@ import (
 	"errors"
 	"time"
 
+	"dipl/api/internal/recording"
+
 	"github.com/jackc/pgx/v5"
 )
 
-const meetingColumns = `meeting_id, title, scenario, created_at, started_at, ended_at, duration_ms,
+const meetingColumns = `meeting_id, title, scenario, mode, created_at, started_at, ended_at, duration_ms,
 	meeting_state, recording_state, transcription_state, analysis_state, manifest_key, media_key, owner_user_id`
 
 type rowQuerier interface {
@@ -18,7 +20,7 @@ type rowQuerier interface {
 
 func scanMeeting(row pgx.Row) (meeting, error) {
 	var m meeting
-	err := row.Scan(&m.ID, &m.Title, &m.Scenario, &m.CreatedAt, &m.StartedAt, &m.EndedAt,
+	err := row.Scan(&m.ID, &m.Title, &m.Scenario, &m.Mode, &m.CreatedAt, &m.StartedAt, &m.EndedAt,
 		&m.DurationMS, &m.States.Meeting, &m.States.Recording, &m.States.Transcription,
 		&m.States.Analysis, &m.ManifestKey, &m.MediaKey, &m.owner)
 	if err != nil {
@@ -36,9 +38,9 @@ func scanMeeting(row pgx.Row) (meeting, error) {
 	return m, nil
 }
 
-func (h *handler) insertMeeting(ctx context.Context, title, scenario, owner string) (meeting, error) {
-	return scanMeeting(h.db.QueryRow(ctx, `INSERT INTO meetings (meeting_id, title, scenario, owner_user_id)
-		VALUES ($1, $2, $3, $4) RETURNING `+meetingColumns, "mtg_"+rand.Text(), title, scenario, owner))
+func (h *handler) insertMeeting(ctx context.Context, title, scenario, mode, owner string) (meeting, error) {
+	return scanMeeting(h.db.QueryRow(ctx, `INSERT INTO meetings (meeting_id, title, scenario, mode, owner_user_id)
+		VALUES ($1, $2, $3, $4, $5) RETURNING `+meetingColumns, "mtg_"+rand.Text(), title, scenario, mode, owner))
 }
 
 // Дополнительная строка позволяет определить продолжение без отдельного запроса.
@@ -75,13 +77,21 @@ func (h *handler) listMeetings(ctx context.Context, p Principal, limit int, curs
 	return items, nil
 }
 
-func updateMeetingState(ctx context.Context, tx pgx.Tx, id, next string) (meeting, error) {
+func updateMeetingState(ctx context.Context, tx pgx.Tx, id, next, origin string) (meeting, error) {
+	var recordingID *string
+	if next == "live" {
+		id := recording.NewID()
+		recordingID = &id
+	}
+
 	return scanMeeting(tx.QueryRow(ctx, `UPDATE meetings SET meeting_state = $2,
+				recording_id = CASE WHEN $2 = 'live' THEN $3::uuid ELSE recording_id END,
+				recording_node_id = CASE WHEN $2 = 'live' THEN $4 ELSE recording_node_id END,
 				started_at = CASE WHEN $2 = 'live' THEN statement_timestamp() ELSE started_at END,
 				ended_at = CASE WHEN $2 = 'ended' THEN GREATEST(statement_timestamp(), started_at) ELSE ended_at END,
 				duration_ms = CASE WHEN $2 = 'ended' THEN GREATEST(0, floor(extract(epoch FROM
 					(GREATEST(statement_timestamp(), started_at) - started_at)) * 1000))::bigint ELSE duration_ms END
-				WHERE meeting_id = $1 RETURNING `+meetingColumns, id, next))
+				WHERE meeting_id = $1 RETURNING `+meetingColumns, id, next, recordingID, origin))
 }
 
 func participantCanPublish(ctx context.Context, tx pgx.Tx, meetingID, userID string) (bool, error) {
@@ -91,9 +101,10 @@ func participantCanPublish(ctx context.Context, tx pgx.Tx, meetingID, userID str
 	return approved, err
 }
 
-func insertParticipant(ctx context.Context, tx pgx.Tx, meetingID, userID string) error {
-	_, err := tx.Exec(ctx, `INSERT INTO meeting_participants (meeting_id, user_id)
-			VALUES ($1, $2) ON CONFLICT (meeting_id, user_id) DO NOTHING`, meetingID, userID)
+func insertParticipant(ctx context.Context, tx pgx.Tx, meetingID, userID, nodeID string) error {
+	_, err := tx.Exec(ctx, `INSERT INTO meeting_participants (meeting_id, user_id, last_joined_node_id)
+			VALUES ($1, $2, $3) ON CONFLICT (meeting_id, user_id)
+			DO UPDATE SET last_joined_node_id = EXCLUDED.last_joined_node_id`, meetingID, userID, nodeID)
 	return err
 }
 

@@ -25,9 +25,15 @@ func TestAuthenticationAndValidation(t *testing.T) {
 		{"invalid invitation", "GET", "/v1/meetings", "", Principal{UserID: "guest", MeetingID: "bad.scope"}, nil, 401},
 
 		{"invalid path", "GET", "/v1/meetings/bad.id", "", Principal{UserID: "host", Organizer: true}, nil, 400},
+		{"participation requires auth", "GET", "/v1/meetings/m/participation", "", Principal{}, nil, 401},
+		{"participation invalid meeting", "GET", "/v1/meetings/bad.id/participation", "", Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
 		{"viewer creation", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"lecture"}`, Principal{UserID: "guest"}, nil, 403},
 		{"unknown create property", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"lecture","owner_user_id":"guest"}`, Principal{UserID: "host", Organizer: true}, nil, 400},
 		{"unknown scenario", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"other"}`, Principal{UserID: "host", Organizer: true}, nil, 400},
+		{"unknown mode", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"lecture","mode":"meeting"}`, Principal{UserID: "host", Organizer: true}, nil, 400},
+		{"empty mode", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"lecture","mode":""}`, Principal{UserID: "host", Organizer: true}, nil, 400},
+		{"null mode", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"lecture","mode":null}`, Principal{UserID: "host", Organizer: true}, nil, 400},
+		{"number mode", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"lecture","mode":1}`, Principal{UserID: "host", Organizer: true}, nil, 400},
 		{"empty title", "POST", "/v1/meetings", `{"title":"","scenario":"lecture"}`, Principal{UserID: "host", Organizer: true}, nil, 400},
 		{"nul title", "POST", "/v1/meetings", `{"title":"a\u0000b","scenario":"lecture"}`, Principal{UserID: "host", Organizer: true}, nil, 400},
 		{"multiple values", "POST", "/v1/meetings", `{"title":"a","scenario":"lecture"} {}`, Principal{UserID: "host", Organizer: true}, nil, 400},
@@ -36,6 +42,10 @@ func TestAuthenticationAndValidation(t *testing.T) {
 		{"oversized body", "POST", "/v1/meetings", `{"title":"` + strings.Repeat("a", 8193) + `","scenario":"lecture"}`, Principal{UserID: "host", Organizer: true}, nil, 400},
 
 		{"missing role", "POST", "/v1/meetings/m/join", `{}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
+		{"audio auth", "POST", "/v1/meetings/m/audio", `{"node_id":"edge"}`, Principal{}, nil, 401},
+		{"audio missing node", "POST", "/v1/meetings/m/audio", `{}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
+		{"audio wildcard node", "POST", "/v1/meetings/m/audio", `{"node_id":"edge.*"}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
+		{"audio identity injection", "POST", "/v1/meetings/m/audio", `{"node_id":"edge","user_id":"host"}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
 		{"join identity injection", "POST", "/v1/meetings/m/join", `{"role":"speaker","user_id":"host"}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

@@ -1,0 +1,34 @@
+x-media: &media
+  build: ./services/bridge
+  restart: unless-stopped
+  stop_grace_period: 20s
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+services:
+  audio-origin:
+    <<: *media
+    depends_on:
+      livekit-origin: {condition: service_healthy}
+    environment:
+      AUDIO_ONLY: "true"
+      NODE_ID: origin-1
+      NATS_PASSWORD: ${NATS_AUDIO_ORIGIN_PASSWORD:?set origin audio password}
+
+  audio-edge:
+    <<: *media
+    depends_on:
+      livekit-edge: {condition: service_healthy}
+    environment:
+      AUDIO_ONLY: "true"
+      NODE_ID: edge-1
+      NATS_PASSWORD: ${NATS_AUDIO_EDGE_PASSWORD:?set edge audio password}
+
+  bridge:
+    <<: *media
+    depends_on:
+      livekit-edge: {condition: service_healthy}
+    environment:
+      NODE_ID: edge-1
+      NATS_PASSWORD: ${NATS_BRIDGE_EDGE_PASSWORD:?set bridge NATS password}

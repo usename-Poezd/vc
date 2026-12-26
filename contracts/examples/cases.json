@@ -2,6 +2,248 @@
   "x-owner": "api",
   "description": "В каждом случае schema разрешается относительно этого файла, instance проверяется Draft 2020-12 с format checker; valid задаёт ожидаемый результат. Фиктивные токены не являются секретами и не принимаются LiveKit.",
   "cases": [
+    {"name": "mode-conference", "schema": "../schemas/common.schema.json#/$defs/mode", "valid": true, "instance": "conference"},
+    {"name": "mode-webinar", "schema": "../schemas/common.schema.json#/$defs/mode", "valid": true, "instance": "webinar"},
+    {"name": "reject-mode-scenario", "schema": "../schemas/common.schema.json#/$defs/mode", "valid": false, "instance": "lecture"},
+    {"name": "reject-mode-null", "schema": "../schemas/common.schema.json#/$defs/mode", "valid": false, "instance": null},
+    {"name": "reject-mode-as-scenario", "schema": "../schemas/common.schema.json#/$defs/scenario", "valid": false, "instance": "conference"},
+    {
+      "name": "audio-command", "schema": "../schemas/audio.schema.json", "subject": "audio.edge-1.cmd", "valid": true,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "audio-command-origin", "schema": "../schemas/audio.schema.json#/$defs/command", "subject": "audio.origin-1.cmd", "valid": true,
+      "instance": {"version": 1, "node_id": "origin-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-without-version", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-without-node", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-without-meeting", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-without-user", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-without-issued-at", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-without-expires-at", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-without-source-token", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-without-slot-token", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT"}
+    },
+    {
+      "name": "reject-audio-version", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 2, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-extra-field", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT", "action": "start"}
+    },
+    {
+      "name": "reject-audio-node-wildcard", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "*", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-service-user", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "audio:slots", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-issued-at-non-utc", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T13:00:00+03:00", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-expires-at-non-utc", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T13:00:15+03:00", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-empty-source-token", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "", "slot_token": "EXAMPLE_NONFUNCTIONAL_SLOT_JWT"}
+    },
+    {
+      "name": "reject-audio-empty-slot-token", "schema": "../schemas/audio.schema.json", "valid": false,
+      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z", "source_token": "EXAMPLE_NONFUNCTIONAL_SOURCE_JWT", "slot_token": ""}
+    },
+    {"name": "audio-slots", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": true, "instance": {"sources": ["alice", "bob", "", "", ""]}},
+    {"name": "audio-slots-empty", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": true, "instance": {"sources": ["", "", "", "", ""]}},
+    {"name": "audio-slots-full", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": true, "instance": {"sources": ["alice", "bob", "carol", "dave", "erin"]}},
+    {"name": "reject-audio-slots-missing", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": false, "instance": {}},
+    {"name": "reject-audio-slots-short", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": false, "instance": {"sources": ["alice", "", "", ""]}},
+    {"name": "reject-audio-slots-long", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": false, "instance": {"sources": ["alice", "", "", "", "", ""]}},
+    {"name": "reject-audio-slots-non-string", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": false, "instance": {"sources": [null, "", "", "", ""]}},
+    {"name": "reject-audio-slots-service-id", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": false, "instance": {"sources": ["bridge:edge-1", "", "", "", ""]}},
+    {"name": "reject-audio-slots-extra", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": false, "instance": {"sources": ["alice", "", "", "", ""], "version": 1}},
+    {
+      "name": "recorder-start", "schema": "../schemas/recorder.schema.json", "subject": "recorder.origin-1.cmd", "valid": true,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "recorder-stop", "schema": "../schemas/recorder.schema.json#/$defs/command", "subject": "recorder.origin-1.cmd", "valid": true,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "stop", "issued_at": "2026-12-21T10:45:40Z", "ended_at": "2026-12-21T10:45:40Z"}
+    },
+    {
+      "name": "recorder-recording", "schema": "../schemas/recorder.schema.json#/$defs/status", "subject": "recorder.origin-1.status", "valid": true,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recording", "observed_at": "2026-12-21T10:00:02Z"}
+    },
+    {
+      "name": "recorder-finalizing", "schema": "../schemas/recorder.schema.json#/$defs/status", "subject": "recorder.origin-1.status", "valid": true,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "finalizing", "observed_at": "2026-12-21T10:45:40Z"}
+    },
+    {
+      "name": "recorder-recorded", "schema": "../schemas/recorder.schema.json#/$defs/status", "subject": "recorder.origin-1.status", "valid": true,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recorded", "observed_at": "2026-12-21T10:45:41Z", "stream_seq": 17}
+    },
+    {
+      "name": "recorder-failed", "schema": "../schemas/recorder.schema.json", "subject": "recorder.origin-1.status", "valid": true,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "failed", "observed_at": "2026-12-21T10:45:41Z"}
+    },
+    {
+      "name": "reject-recorder-command-version", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 2, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-command-without-version", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-command-without-meeting", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-command-without-node", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-command-without-recording", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-recording-not-uuid", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "rec_1", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-command-without-scenario", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-command-without-started-at", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-command-without-action", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-command-without-issued-at", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-start-without-token", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z"}
+    },
+    {
+      "name": "reject-recorder-empty-token", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": ""}
+    },
+    {
+      "name": "reject-recorder-start-with-ended-at", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT", "ended_at": "2026-12-21T10:45:40Z"}
+    },
+    {
+      "name": "reject-recorder-stop-without-ended-at", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "stop", "issued_at": "2026-12-21T10:45:40Z"}
+    },
+    {
+      "name": "reject-recorder-stop-with-token", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "stop", "issued_at": "2026-12-21T10:45:40Z", "ended_at": "2026-12-21T10:45:40Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-action", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "restart", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-issued-at-not-utc", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T13:00:00+03:00", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-started-at-not-utc", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21 10:00:00", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
+    {
+      "name": "reject-recorder-ended-at-not-utc", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "stop", "issued_at": "2026-12-21T10:45:40Z", "ended_at": "2026-12-21T10:45:40+00:00"}
+    },
+    {
+      "name": "reject-recorder-extra-command-field", "schema": "../schemas/recorder.schema.json#/$defs/command", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "scenario": "hr_interview", "started_at": "2026-12-21T10:00:00Z", "action": "start", "issued_at": "2026-12-21T10:00:00Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT", "ws_url": "ws://livekit-origin:7880"}
+    },
+    {
+      "name": "reject-recorder-status-version", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 2, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recording", "observed_at": "2026-12-21T10:00:02Z"}
+    },
+    {
+      "name": "reject-recorder-status-without-recording", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "state": "recording", "observed_at": "2026-12-21T10:00:02Z"}
+    },
+    {
+      "name": "reject-recorder-status-without-observed-at", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recording"}
+    },
+    {
+      "name": "reject-recorder-status-state", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "starting", "observed_at": "2026-12-21T10:00:02Z"}
+    },
+    {
+      "name": "reject-recorder-observed-at-not-utc", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recording", "observed_at": "2026-12-21T10:00:02+00:00"}
+    },
+    {
+      "name": "reject-recorder-recorded-without-sequence", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recorded", "observed_at": "2026-12-21T10:45:41Z"}
+    },
+    {
+      "name": "reject-recorder-zero-sequence", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recorded", "observed_at": "2026-12-21T10:45:41Z", "stream_seq": 0}
+    },
+    {
+      "name": "reject-recorder-fractional-sequence", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recorded", "observed_at": "2026-12-21T10:45:41Z", "stream_seq": 1.5}
+    },
+    {
+      "name": "reject-recorder-string-sequence", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recorded", "observed_at": "2026-12-21T10:45:41Z", "stream_seq": "17"}
+    },
+    {
+      "name": "reject-recorder-recording-with-sequence", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recording", "observed_at": "2026-12-21T10:00:02Z", "stream_seq": 17}
+    },
+    {
+      "name": "reject-recorder-finalizing-with-sequence", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "finalizing", "observed_at": "2026-12-21T10:45:40Z", "stream_seq": 17}
+    },
+    {
+      "name": "reject-recorder-failed-with-sequence", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "failed", "observed_at": "2026-12-21T10:45:41Z", "stream_seq": 17}
+    },
+    {
+      "name": "reject-recorder-status-with-token", "schema": "../schemas/recorder.schema.json#/$defs/status", "valid": false,
+      "instance": {"version": 1, "meeting_id": "mtg_9f2a1c", "node_id": "origin-1", "recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "state": "recording", "observed_at": "2026-12-21T10:00:02Z", "token": "EXAMPLE_NONFUNCTIONAL_RECORDER_JWT"}
+    },
     {
       "name": "dlq-media", "schema": "../schemas/events.schema.json#/$defs/dlq", "subject": "meetings.dlq", "valid": true,
       "instance": {"version": 1, "event_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a12", "type": "meetings.dlq", "meeting_id": "mtg_lecture", "occurred_at": "2026-12-21T11:00:00Z", "stage": "media", "consumer": "media", "attempts": 3, "source_event": {"version": 1, "event_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a14", "type": "meetings.recorded", "meeting_id": "mtg_lecture", "occurred_at": "2026-12-21T10:00:00Z", "scenario": "lecture", "manifest_key": "recordings/mtg_lecture/manifest.json"}, "error": {"code": "media_failed", "message": "Сборка записи завершилась ошибкой", "retryable": false}}
@@ -236,7 +478,7 @@
         "generation": 1,
         "operation": "start",
         "issued_at": "2026-12-21T10:00:00Z",
-        "expires_at": "2026-12-21T10:05:00Z",
+        "expires_at": "2026-12-21T10:01:00Z",
         "upstream_node_id": "origin-1",
         "upstream": {
           "ws_url": "wss://origin.vks.local",
@@ -244,7 +486,7 @@
           "token": "EXAMPLE_NONFUNCTIONAL_UPSTREAM_JWT"
         },
         "edge": {
-          "ws_url": "ws://livekit-edge:7880",
+          "ws_url": "ws://livekit-edge:7980",
           "room_name": "mtg_9f2a1c",
           "token": "EXAMPLE_NONFUNCTIONAL_EDGE_JWT"
         }
@@ -445,6 +687,453 @@
         "percent": 50,
         "updated_at": "2026-12-21T10:50:02Z"
       }
+    }
+  ],
+  "audio_semantic_cases": [
+    {
+      "name": "accept-audio-delayed-command", "base_case": "audio-command", "now": "2026-12-21T10:00:14Z", "valid": true,
+      "expected": {"connect_count": 1, "lease_until": "2026-12-21T10:00:15Z", "lease_remaining_seconds": 1}
+    },
+    {
+      "name": "reject-audio-at-lease-boundary", "base_case": "audio-command", "now": "2026-12-21T10:00:15Z", "valid": false,
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-in-future", "base_case": "audio-command", "now": "2026-12-21T09:59:59Z", "valid": false,
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-lease-not-fifteen-seconds", "base_case": "audio-command", "valid": false,
+      "instance_patch": {"expires_at": "2026-12-21T10:00:16Z"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-inverted-lease", "base_case": "audio-command", "valid": false,
+      "instance_patch": {"expires_at": "2026-12-21T09:59:59Z"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-subject-mismatch", "base_case": "audio-command", "subject": "audio.origin-1.cmd", "valid": false,
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-other-local-node", "base_case": "audio-command", "valid": false,
+      "context": {"configured_node_id": "origin-1"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "accept-audio-repeat-without-second-session", "base_case": "audio-command", "valid": true,
+      "context": {"session_exists": true, "lease_until": "2026-12-21T10:00:15Z"},
+      "expected": {"connect_count": 0, "lease_until": "2026-12-21T10:00:15Z"}
+    },
+    {
+      "name": "accept-audio-renew-from-issued-at", "base_case": "audio-command", "now": "2026-12-21T10:00:06Z", "valid": true,
+      "instance_patch": {"issued_at": "2026-12-21T10:00:05Z", "expires_at": "2026-12-21T10:00:20Z"},
+      "context": {"session_exists": true, "lease_until": "2026-12-21T10:00:15Z"},
+      "expected": {"connect_count": 0, "lease_until": "2026-12-21T10:00:20Z"}
+    },
+    {
+      "name": "accept-audio-reordered-command-without-renewal", "base_case": "audio-command", "now": "2026-12-21T10:00:07Z", "valid": true,
+      "context": {"session_exists": true, "last_issued_at": "2026-12-21T10:00:05Z", "lease_until": "2026-12-21T10:00:20Z"},
+      "expected": {"connect_count": 0, "renew_lease": false, "lease_until": "2026-12-21T10:00:20Z"}
+    },
+    {
+      "name": "audio-stops-with-valid-jwt-but-expired-lease", "base_case": "audio-command", "now": "2026-12-21T10:00:15Z", "valid": false,
+      "context": {"session_exists": true, "lease_until": "2026-12-21T10:00:15Z", "timer": "lease_expired"},
+      "expected": {"publish_slots": false, "publish_data": false, "close_private_session": true}
+    },
+    {
+      "name": "reject-audio-short-source-jwt", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"source": {"exp": "2026-12-21T10:00:10Z"}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-long-slot-jwt", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"slots": {"exp": "2026-12-21T10:02:00Z"}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-source-can-publish", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"source": {"canPublish": true}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-source-publish-data", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"source": {"canPublishData": true}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-visible-source", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"source": {"hidden": false}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-source-cannot-subscribe", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"source": {"canSubscribe": false}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-source-wrong-room", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"source": {"room": "audio:mtg_9f2a1c:listener"}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-source-wrong-sub", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"source": {"sub": "audio:slots"}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-slots-can-subscribe", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"slots": {"canSubscribe": true}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-slots-cannot-publish", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"slots": {"canPublish": false}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-slots-cannot-publish-data", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"slots": {"canPublishData": false}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-slots-wrong-room", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"slots": {"room": "audio:mtg_9f2a1c:other"}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-slots-wrong-sub", "base_case": "audio-command", "valid": false,
+      "jwt_patch": {"slots": {"sub": "listener"}},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-audio-without-rest-auth", "base_case": "audio-command", "valid": false,
+      "context": {"actor": "api", "authenticated": false},
+      "expected": {"issue_rest_token": false, "publish_command": false}
+    },
+    {
+      "name": "reject-audio-without-join", "base_case": "audio-command", "valid": false,
+      "context": {"actor": "api", "last_joined_node": null},
+      "expected": {"issue_rest_token": false, "publish_command": false}
+    },
+    {
+      "name": "reject-audio-former-joined-node", "base_case": "audio-command", "valid": false,
+      "context": {"actor": "api", "last_joined_node": "origin-1"},
+      "expected": {"issue_rest_token": false, "publish_command": false}
+    },
+    {
+      "name": "reject-audio-after-end", "base_case": "audio-command", "valid": false,
+      "context": {"actor": "api", "meeting_state": "ended"},
+      "expected": {"issue_rest_token": false, "publish_command": false}
+    },
+    {
+      "name": "accept-audio-last-joined-node", "base_case": "audio-command", "valid": true,
+      "context": {"actor": "api", "last_joined_node": "edge-1"},
+      "expected": {"issue_rest_token": true, "publish_command": true, "room": "audio:mtg_9f2a1c:listener", "node_id": "edge-1"}
+    },
+    {
+      "name": "accept-audio-empty-slots", "base_case": "audio-slots-empty", "valid": true,
+      "expected": {"sources": ["", "", "", "", ""], "publish_data": true, "reliable": true}
+    },
+    {
+      "name": "reject-audio-own-voice", "base_case": "audio-slots", "valid": false,
+      "instance_patch": {"sources": ["listener", "bob", "", "", ""]},
+      "expected": {"accept_mapping": false, "play_own_voice": false}
+    },
+    {
+      "name": "reject-audio-duplicate-nonempty-source", "base_case": "audio-slots", "valid": false,
+      "instance_patch": {"sources": ["alice", "alice", "", "", ""]},
+      "expected": {"accept_mapping": false}
+    },
+    {
+      "name": "reject-audio-unreliable-mapping", "base_case": "audio-slots", "valid": false,
+      "context": {"reliable": false},
+      "expected": {"accept_mapping": false}
+    },
+    {
+      "name": "reject-audio-untrusted-mapping-sender", "base_case": "audio-slots", "valid": false,
+      "context": {"sender": "alice"},
+      "expected": {"accept_mapping": false}
+    },
+    {
+      "name": "reject-audio-wrong-data-topic", "base_case": "audio-slots", "valid": false,
+      "context": {"topic": "other"},
+      "expected": {"accept_mapping": false}
+    },
+    {
+      "name": "reject-audio-wrong-private-room", "base_case": "audio-slots", "valid": false,
+      "context": {"room": "audio:mtg_9f2a1c:other"},
+      "expected": {"accept_mapping": false}
+    },
+    {
+      "name": "audio-stable-slots-on-rank-change", "base_case": "audio-slots", "valid": true,
+      "context": {"previous_sources": ["alice", "bob", "", "", ""], "ranked_sources": ["bob", "alice"]},
+      "expected": {"sources": ["alice", "bob", "", "", ""], "republish_tracks": false}
+    },
+    {
+      "name": "audio-empty-slot-after-source-leaves", "base_case": "audio-slots", "valid": true,
+      "instance_patch": {"sources": ["", "bob", "", "", ""]},
+      "context": {"previous_sources": ["alice", "bob", "", "", ""], "available_sources": ["bob"]},
+      "expected": {"sources": ["", "bob", "", "", ""], "publish_data": true, "forward_alice": false}
+    },
+    {
+      "name": "audio-mapping-heartbeat-at-two-seconds", "base_case": "audio-slots", "valid": true,
+      "context": {"previous_sources": ["alice", "bob", "", "", ""], "seconds_since_data": 2},
+      "expected": {"publish_data": true, "topic": "audio.slots", "reliable": true}
+    },
+    {
+      "name": "audio-five-of-six-active-without-self", "base_case": "audio-slots-full", "valid": true,
+      "context": {"ranked_sources": ["listener", "alice", "bob", "carol", "dave", "erin", "frank"]},
+      "expected": {"sources": ["alice", "bob", "carol", "dave", "erin"], "forward_listener": false, "forward_frank": false}
+    }
+  ],
+  "bridge_semantic_cases": [
+    {
+      "name": "accept-two-way-visible-bridge", "base_case": "bridge-start", "valid": true,
+      "expected": {"connect_both": true, "visible_both": true, "publish_both": true, "subscribe_both": true, "publish_data": false}
+    },
+    {
+      "name": "reject-legacy-hidden-upstream", "base_case": "bridge-start", "valid": false,
+      "jwt_patch": {"upstream": {"hidden": true}},
+      "expected": {"connect_both": false}
+    },
+    {
+      "name": "reject-legacy-subscribe-only-upstream", "base_case": "bridge-start", "valid": false,
+      "jwt_patch": {"upstream": {"canPublish": false}},
+      "expected": {"connect_both": false}
+    },
+    {
+      "name": "reject-legacy-publish-only-edge", "base_case": "bridge-start", "valid": false,
+      "jwt_patch": {"edge": {"canSubscribe": false}},
+      "expected": {"connect_both": false}
+    },
+    {
+      "name": "reject-hidden-edge", "base_case": "bridge-start", "valid": false,
+      "jwt_patch": {"edge": {"hidden": true}},
+      "expected": {"connect_both": false}
+    },
+    {
+      "name": "reject-bridge-data-publish", "base_case": "bridge-start", "valid": false,
+      "jwt_patch": {"edge": {"canPublishData": true}},
+      "expected": {"connect_both": false}
+    },
+    {
+      "name": "edge-local-source-reaches-origin-recorder", "base_case": "bridge-start", "valid": true,
+      "context": {"source_node": "edge-1", "destination_node": "origin-1", "source_user_id": "alice", "track_name": "alice", "path": ["edge-1", "origin-1"]},
+      "expected": {"forward": true, "track_name": "alice", "recorder_user_id": "alice"}
+    },
+    {
+      "name": "origin-local-source-reaches-edge", "base_case": "bridge-start", "valid": true,
+      "context": {"source_node": "origin-1", "destination_node": "edge-1", "source_user_id": "bob", "track_name": "bob", "path": ["origin-1", "edge-1"]},
+      "expected": {"forward": true, "track_name": "bob"}
+    },
+    {
+      "name": "other-edge-source-via-origin", "base_case": "bridge-start", "valid": true,
+      "context": {"source_node": "edge-2", "destination_node": "edge-1", "source_user_id": "carol", "track_name": "carol", "publisher": "bridge:edge-2", "path": ["edge-2", "origin-1", "edge-1"]},
+      "expected": {"forward": true, "track_name": "carol"}
+    },
+    {
+      "name": "reject-return-to-originating-edge", "base_case": "bridge-start", "valid": false,
+      "context": {"source_node": "edge-1", "destination_node": "edge-1", "source_user_id": "alice", "track_name": "alice", "path": ["edge-1", "origin-1", "edge-1"]},
+      "expected": {"forward": false, "duplicate_publications": 0}
+    },
+    {
+      "name": "reject-looped-edge-source", "base_case": "bridge-start", "valid": false,
+      "context": {"source_node": "edge-2", "destination_node": "origin-1", "source_user_id": "carol", "track_name": "carol", "path": ["edge-2", "origin-1", "edge-1", "origin-1"]},
+      "expected": {"forward": false, "duplicate_publications": 0}
+    },
+    {
+      "name": "reject-bridge-id-as-track-name", "base_case": "bridge-start", "valid": false,
+      "context": {"source_node": "edge-1", "destination_node": "origin-1", "source_user_id": "alice", "track_name": "bridge:edge-1", "path": ["edge-1", "origin-1"]},
+      "expected": {"accept_forwarded_track": false}
+    }
+  ],
+  "recorder_semantic_cases": [
+    {
+      "name": "accept-delayed-start-lease-from-issued-at", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:09Z", "valid": true,
+      "context": {"actor": "recorder", "configured_node_id": "origin-1", "session_exists": false},
+      "expected": {"connect_count": 1, "lease_until": "2026-12-21T10:00:10Z", "lease_remaining_seconds": 1}
+    },
+    {
+      "name": "reject-command-at-ten-seconds", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:10Z", "valid": false,
+      "context": {"actor": "recorder"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-command-in-future", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T09:59:59Z", "valid": false,
+      "context": {"actor": "recorder"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-command-subject-mismatch", "base_case": "recorder-start", "subject": "recorder.edge-1.cmd", "now": "2026-12-21T10:00:01Z", "valid": false,
+      "context": {"actor": "recorder", "configured_node_id": "origin-1"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-command-not-own-origin", "base_case": "recorder-start", "subject": "recorder.edge-1.cmd", "now": "2026-12-21T10:00:01Z", "valid": false,
+      "instance_patch": {"node_id": "edge-1"}, "context": {"actor": "recorder", "configured_node_id": "origin-1"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-second-recording-for-meeting", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:01Z", "valid": false,
+      "instance_patch": {"recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a99"}, "context": {"actor": "recorder", "session": "recorder-start"},
+      "expected": {"connect_count": 0, "renew_lease": false, "replace_recording": false}
+    },
+    {
+      "name": "reject-changed-scenario", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:01Z", "valid": false,
+      "instance_patch": {"scenario": "lecture"}, "context": {"actor": "recorder", "session": "recorder-start"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-changed-sql-start", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:01Z", "valid": false,
+      "instance_patch": {"started_at": "2026-12-21T10:00:01Z"}, "context": {"actor": "recorder", "session": "recorder-start"},
+      "expected": {"connect_count": 0, "renew_lease": false}
+    },
+    {
+      "name": "reject-end-before-start", "base_case": "recorder-stop", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:45:41Z", "valid": false,
+      "instance_patch": {"ended_at": "2026-12-21T09:59:59Z"}, "context": {"actor": "recorder", "session": "recorder-start"},
+      "expected": {"change_session": false}
+    },
+    {
+      "name": "reject-backfill-v3-meeting", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:01Z", "valid": false,
+      "context": {"actor": "api", "stored_recording_id": null, "meeting_created_before_recorder": true},
+      "expected": {"publish_command": false, "allocate_recording_id": false}
+    },
+    {
+      "name": "accept-repeated-start-without-second-session", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:05Z", "valid": true,
+      "instance_patch": {"issued_at": "2026-12-21T10:00:04Z"}, "context": {"actor": "recorder", "session": "recorder-start", "lease_until": "2026-12-21T10:00:10Z", "state": "recording"},
+      "expected": {"connect_count": 0, "lease_until": "2026-12-21T10:00:14Z", "publish_status": "recording"}
+    },
+    {
+      "name": "accept-out-of-order-start-without-lease-regression", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:05Z", "valid": true,
+      "instance_patch": {"issued_at": "2026-12-21T10:00:03Z"}, "context": {"actor": "recorder", "session": "recorder-start", "lease_until": "2026-12-21T10:00:14Z", "state": "recording"},
+      "expected": {"connect_count": 0, "lease_until": "2026-12-21T10:00:14Z", "publish_status": "recording"}
+    },
+    {
+      "name": "start-after-stop-does-not-restart", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:45:41Z", "valid": true,
+      "instance_patch": {"issued_at": "2026-12-21T10:45:39Z"}, "context": {"actor": "recorder", "session": "recorder-start", "stop_received": true, "state": "finalizing"},
+      "expected": {"connect_count": 0, "renew_lease": false, "publish_status": "finalizing"}
+    },
+    {
+      "name": "fresh-start-after-lease-expiry-resumes", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:00:12Z", "valid": true,
+      "instance_patch": {"issued_at": "2026-12-21T10:00:11Z"}, "context": {"actor": "recorder", "session": "recorder-start", "lease_expired_at": "2026-12-21T10:00:10Z"},
+      "expected": {"connect_count": 1, "lease_until": "2026-12-21T10:00:21Z", "lease_remaining_seconds": 9}
+    },
+    {
+      "name": "reject-recording-before-connect", "base_case": "recorder-recording", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:00:02Z", "valid": false,
+      "context": {"actor": "recorder", "livekit_connected": false},
+      "expected": {"publish_status": false}
+    },
+    {
+      "name": "reject-finalizing-before-disconnect", "base_case": "recorder-finalizing", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:40Z", "valid": false,
+      "context": {"actor": "recorder", "livekit_connected": true},
+      "expected": {"publish_status": false}
+    },
+    {
+      "name": "reject-recorded-before-uploads", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:41Z", "valid": false,
+      "context": {"actor": "recorder", "raw_uploads_complete": false, "manifest_uploaded": true, "pub_ack": null},
+      "expected": {"publish_status": false, "publish_recorded_event": false}
+    },
+    {
+      "name": "reject-recorded-without-puback", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:41Z", "valid": false,
+      "context": {"actor": "recorder", "raw_uploads_complete": true, "manifest_uploaded": true, "event_published": true, "pub_ack": null},
+      "expected": {"publish_status": false}
+    },
+    {
+      "name": "reject-recorded-wrong-puback-stream", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:41Z", "valid": false,
+      "context": {"actor": "recorder", "raw_uploads_complete": true, "manifest_uploaded": true, "pub_ack": {"stream": "OTHER", "seq": 17}},
+      "expected": {"publish_status": false}
+    },
+    {
+      "name": "reject-recorded-wrong-puback-sequence", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:41Z", "valid": false,
+      "context": {"actor": "recorder", "raw_uploads_complete": true, "manifest_uploaded": true, "pub_ack": {"stream": "MEETINGS", "seq": 18}},
+      "expected": {"publish_status": false}
+    },
+    {
+      "name": "reject-recorded-wrong-event-id", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:41Z", "valid": false,
+      "context": {"actor": "recorder", "raw_uploads_complete": true, "manifest_uploaded": true, "published_event_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a99", "pub_ack": {"stream": "MEETINGS", "seq": 17}},
+      "expected": {"publish_status": false}
+    },
+    {
+      "name": "accept-recorded-after-puback", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:41Z", "valid": true,
+      "context": {"actor": "recorder", "raw_uploads_complete": true, "manifest_uploaded": true, "published_event_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "pub_ack": {"stream": "MEETINGS", "seq": 17}},
+      "expected": {"publish_status": "recorded", "stream_seq": 17}
+    },
+    {
+      "name": "repeat-recorded-on-stop", "base_case": "recorder-stop", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:45:45Z", "valid": true,
+      "instance_patch": {"issued_at": "2026-12-21T10:45:44Z"}, "context": {"actor": "recorder", "session": "recorder-start", "terminal_status": "recorder-recorded"},
+      "expected": {"connect_count": 0, "upload_count": 0, "publish_recorded_event": false, "publish_status": "recorded", "observed_at": "2026-12-21T10:45:45Z", "stream_seq": 17}
+    },
+    {
+      "name": "repeat-failed-on-start", "base_case": "recorder-start", "subject": "recorder.origin-1.cmd", "now": "2026-12-21T10:45:45Z", "valid": true,
+      "instance_patch": {"issued_at": "2026-12-21T10:45:44Z"}, "context": {"actor": "recorder", "session": "recorder-start", "terminal_status": "recorder-failed"},
+      "expected": {"connect_count": 0, "upload_count": 0, "publish_recorded_event": false, "publish_status": "failed", "observed_at": "2026-12-21T10:45:45Z"}
+    },
+    {
+      "name": "reject-status-at-ten-seconds", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:51Z", "valid": false,
+      "context": {"actor": "api", "stored_command": "recorder-stop"},
+      "expected": {"update_sql": false, "store_processed_event": false}
+    },
+    {
+      "name": "reject-status-in-future", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:40Z", "valid": false,
+      "context": {"actor": "api", "stored_command": "recorder-stop"},
+      "expected": {"update_sql": false, "store_processed_event": false}
+    },
+    {
+      "name": "reject-status-subject-mismatch", "base_case": "recorder-recorded", "subject": "recorder.edge-1.status", "now": "2026-12-21T10:45:42Z", "valid": false,
+      "context": {"actor": "api", "stored_command": "recorder-stop"},
+      "expected": {"update_sql": false, "store_processed_event": false}
+    },
+    {
+      "name": "reject-status-other-meeting", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:42Z", "valid": false,
+      "instance_patch": {"meeting_id": "mtg_other"}, "context": {"actor": "api", "stored_command": "recorder-stop"},
+      "expected": {"update_sql": false, "store_processed_event": false}
+    },
+    {
+      "name": "reject-status-other-recording", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:42Z", "valid": false,
+      "instance_patch": {"recording_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a99"}, "context": {"actor": "api", "stored_command": "recorder-stop"},
+      "expected": {"update_sql": false, "store_processed_event": false}
+    },
+    {
+      "name": "reject-regression-after-finalizing", "base_case": "recorder-recording", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:42Z", "valid": false,
+      "instance_patch": {"observed_at": "2026-12-21T10:45:41Z"}, "context": {"actor": "api", "stored_command": "recorder-stop", "stored_status": "recorder-finalizing"},
+      "expected": {"update_sql": false, "state": "finalizing"}
+    },
+    {
+      "name": "reject-failure-after-recorded", "base_case": "recorder-failed", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:43Z", "valid": false,
+      "instance_patch": {"observed_at": "2026-12-21T10:45:42Z"}, "context": {"actor": "api", "stored_command": "recorder-stop", "stored_status": "recorder-recorded"},
+      "expected": {"update_sql": false, "state": "recorded"}
+    },
+    {
+      "name": "reject-recorded-after-terminal-failed", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:43Z", "valid": false,
+      "instance_patch": {"observed_at": "2026-12-21T10:45:42Z"}, "context": {"actor": "api", "stored_command": "recorder-stop", "stored_status": "recorder-failed"},
+      "expected": {"update_sql": false, "state": "failed", "store_processed_event": false}
+    },
+    {
+      "name": "reject-older-observation", "base_case": "recorder-recording", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:00:04Z", "valid": false,
+      "context": {"actor": "api", "stored_command": "recorder-start", "stored_state": "recording", "stored_observed_at": "2026-12-21T10:00:03Z"},
+      "expected": {"update_sql": false}
+    },
+    {
+      "name": "accept-skipped-core-phases-and-commit", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:42Z", "valid": true,
+      "context": {"actor": "api", "stored_command": "recorder-stop", "stored_status": null, "processed_event_ids": [], "commit": "ok"},
+      "expected": {"state": "recorded", "processed_event_id": "0bb1128b-4430-479d-92d0-dee8ac8b5a01", "single_transaction": true, "order": ["save_recorded", "insert_processed_events", "commit", "notify_client"], "jetstream_lookup": false}
+    },
+    {
+      "name": "commit-failure-does-not-mark-recorded", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:42Z", "valid": true,
+      "context": {"actor": "api", "stored_command": "recorder-stop", "stored_status": "recorder-finalizing", "processed_event_ids": [], "commit": "error"},
+      "expected": {"persisted_state": "finalizing", "store_processed_event": false, "notify_client": false, "repeat_command": true}
+    },
+    {
+      "name": "duplicate-terminal-status-after-commit", "base_case": "recorder-recorded", "subject": "recorder.origin-1.status", "now": "2026-12-21T10:45:45Z", "valid": true,
+      "instance_patch": {"observed_at": "2026-12-21T10:45:45Z"}, "context": {"actor": "api", "stored_command": "recorder-stop", "stored_status": "recorder-recorded", "processed_event_ids": ["0bb1128b-4430-479d-92d0-dee8ac8b5a01"]},
+      "expected": {"state": "recorded", "repeat_state_effects": false, "insert_processed_event": false, "notify_client": false}
+    },
+    {
+      "name": "future-durable-api-deduplicates-core-confirmed-event", "base_case": "recorded", "subject": "meetings.recorded", "now": "2026-12-21T10:45:45Z", "valid": true,
+      "context": {"actor": "future-durable-api", "stored_command": "recorder-stop", "stored_status": "recorder-recorded", "processed_event_ids": ["0bb1128b-4430-479d-92d0-dee8ac8b5a01"]},
+      "expected": {"read_s3": false, "repeat_state_effects": false, "ack": true, "publish_dlq": false}
     }
   ]
 }

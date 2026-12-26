@@ -1,0 +1,26 @@
+--- transport.go
++++ transport.go
+@@ -150,6 +150,10 @@
+ 		return nil, err
+ 	}
++	dd := webrtc.RTPHeaderExtensionCapability{URI: "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension"}
++	if err := m.RegisterHeaderExtension(dd, webrtc.RTPCodecTypeVideo); err != nil {
++		return nil, err
++	}
+ 	audioLevelExtension := webrtc.RTPHeaderExtensionCapability{URI: sdp.AudioLevelURI}
+ 	if err := m.RegisterHeaderExtension(audioLevelExtension, webrtc.RTPCodecTypeAudio); err != nil {
+ 		return nil, err
+ 	}
+--- localparticipant.go
++++ localparticipant.go
+@@ -147,6 +147,10 @@
+ 		}
+ 	}
+ 
++	if source, ok := track.(interface{ ConfigurePublication(*livekit.AddTrackRequest) }); ok {
++		source.ConfigurePublication(req)
++	}
++
+ 	// TODO: support e2ee for backup codecs
+ 	if pubOptions.backupCodecTrack != nil {
+ 		if req.Encryption == livekit.Encryption_NONE {

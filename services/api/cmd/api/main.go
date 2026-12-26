@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"dipl/api/internal/meetings"
+	"dipl/api/internal/recording"
 	"dipl/api/internal/routing"
 	"dipl/api/internal/tokens"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -46,7 +47,7 @@ func run() error {
 }
 
 func serve(ctx context.Context, key tokens.AccessKey) error {
-	roles, keys, err := nodes()
+	roles, keys, bridgeURLs, err := nodes()
 	if err != nil {
 		return err
 	}
@@ -72,7 +73,24 @@ func serve(ctx context.Context, key tokens.AccessKey) error {
 		return fmt.Errorf("initialize routing: %w", err)
 	}
 
-	placement := tokens.Placement{Router: router, Keys: keys}
+	recorder, err := recording.New(ctx, db, nc, roles, func(node, meeting, recordingID string, now time.Time) (string, error) {
+		return keys[node].RecorderToken(meeting, recordingID, now)
+	})
+	if err != nil {
+		return err
+	}
+	defer recorder.Close()
+
+	bridge, err := routing.NewBridgeController(ctx, db, nc, router, bridgeURLs,
+		func(node, meeting, edge string, now time.Time) (string, error) {
+			return keys[node].BridgeToken(meeting, edge, now)
+		})
+	if err != nil {
+		return fmt.Errorf("initialize bridge orchestration: %w", err)
+	}
+	defer bridge.Close()
+
+	placement := tokens.Placement{RoutePlanner: router, Keys: keys, AudioNATS: nc}
 	mux := http.NewServeMux()
 
 	// Доступность API не означает, что есть свободный SFU для нового участника.

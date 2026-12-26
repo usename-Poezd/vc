@@ -1,0 +1,17 @@
+{
+  "name": "vks-web",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs",
+    "build": "npm run check && mkdir -p dist && cp -R public/. dist/ && esbuild src/main.ts --bundle --target=es2022 --format=esm --minify --legal-comments=linked --outfile=dist/app.js"
+  },
+  "dependencies": {
+    "livekit-client": "2.26.3"
+  },
+  "devDependencies": {
+    "esbuild": "0.28.2",
+    "typescript": "5.9.3"
+  }
+}

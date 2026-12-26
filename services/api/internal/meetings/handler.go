@@ -16,6 +16,7 @@ import (
 
 	"dipl/api/internal/identifier"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -38,8 +39,13 @@ var (
 	unavailable     = &failure{503, "dependency_unavailable", "Сервис временно недоступен.", true}
 )
 
+type meetingDB interface {
+	participantReader
+	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
+}
+
 type handler struct {
-	db           *pgxpool.Pool
+	db           meetingDB
 	placement    Placement
 	authenticate func(*http.Request) (Principal, error)
 }
@@ -58,6 +64,8 @@ func New(db *pgxpool.Pool, placement Placement, authenticate func(*http.Request)
 	}
 
 	mux.HandleFunc("POST /v1/meetings/{meeting_id}/join", h.wrap(h.join))
+	mux.HandleFunc("POST /v1/meetings/{meeting_id}/audio", h.wrap(h.audio))
+	mux.HandleFunc("GET /v1/meetings/{meeting_id}/participation", h.wrap(h.participation))
 	mux.HandleFunc("PUT /v1/meetings/{meeting_id}/hand", h.wrap(h.hand(true)))
 	mux.HandleFunc("DELETE /v1/meetings/{meeting_id}/hand", h.wrap(h.hand(false)))
 	mux.HandleFunc("POST /v1/meetings/{meeting_id}/participants/{user_id}/approve", h.wrap(h.approve))

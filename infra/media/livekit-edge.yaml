@@ -18,6 +18,8 @@ turn:
   relay_range_start: 30500
   relay_range_end: 30999
   allow_restricted_peer_cidrs: [127.0.0.1/32]
+audio:
+  update_interval: 100
 room:
   enabled_codecs:
     - mime: audio/opus
