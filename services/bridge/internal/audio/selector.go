@@ -20,16 +20,17 @@ type voice struct {
 	lastPacket time.Time
 	lastVoice  time.Time
 	waitSince  time.Time
-	waiting    bool
+	priority   int // Previous selection, highest first; zero outside the six.
 	score      float64
 }
 
 // selector has a single owner. Call top every 20–50 ms even when RTP stops:
 // expiration is driven by time, not by the next arriving packet. There is no
-// onset debounce; attack smoothing and a small incumbent bonus prevent chatter.
-// A challenger catches up with that bonus within onsetDelay, so hysteresis
-// cannot permanently exclude a louder continuous source.
-// A short pause survives for at most speechHold; silent-only users never enter.
+// onset debounce. Only packets carry evidence of a change in level: a gap in
+// RTP holds the last score until speechHold, while explicit silence decays it.
+// Continuous speech overcomes the incumbent bonus within onsetDelay. At equal
+// strength keep the primary five ahead of the reserve, then prefer the reserve
+// to outsiders. Otherwise a tie at rank six changes almost every listener's map.
 // Six candidates let a five-slot recipient exclude its own microphone.
 // Prefer per-packet RFC 6464 to the SFU's quantized active speaker estimate.
 // Without either, assign equal priority to non-DTX frames.
@@ -37,7 +38,6 @@ type voice struct {
 // A zero value is ready for use.
 type selector struct {
 	voices map[string]*voice
-	chosen [slotCount + 1]string
 }
 
 func (s *selector) push(user string, packet *rtp.Packet, levelID uint8, reported float32, now time.Time) {
@@ -62,52 +62,59 @@ func (s *selector) push(user string, packet *rtp.Packet, levelID uint8, reported
 		}
 	}
 	v := s.voices[user]
-	if v == nil {
+	if v != nil && now.Before(v.lastPacket) {
+		return
+	}
+	if v == nil || now.Sub(v.lastVoice) >= speechHold {
 		if !speaking {
 			return
 		}
-		if s.voices == nil {
-			s.voices = make(map[string]*voice)
-		}
-		s.voices[user] = &voice{lastPacket: now, lastVoice: now, waitSince: now, waiting: true, score: strength}
-		return
-	}
-	if now.Before(v.lastPacket) {
-		return
-	}
-	if speaking && now.Sub(v.lastVoice) >= speechHold {
-		v.score = strength
-	} else {
-		target, window := float64(0), releaseTime
-		if speaking {
-			target = strength
-			if target > v.score {
-				window = attackTime
+		if v == nil {
+			if s.voices == nil {
+				s.voices = make(map[string]*voice)
 			}
+			v = new(voice)
+			s.voices[user] = v
 		}
-		dt := now.Sub(v.lastPacket)
-		v.score += (target - v.score) * float64(dt) / float64(window+dt)
+		// A new talkspurt can arrive before the expiration tick. Start it
+		// without the priority of the old one.
+		*v = voice{lastPacket: now, lastVoice: now, waitSince: now, score: strength}
+		return
 	}
-	v.lastPacket = now
+	target, window := float64(0), releaseTime
 	if speaking {
 		v.lastVoice = now
+		target = strength
+		if target > v.score {
+			window = attackTime
+		}
 	}
+	dt := now.Sub(v.lastPacket)
+	v.score += (target - v.score) * float64(dt) / float64(window+dt)
+	v.lastPacket = now
 }
 
 func (s *selector) remove(user string) {
 	delete(s.voices, user)
-	for i, old := range s.chosen {
-		if old == user {
-			s.chosen[i] = ""
-		}
+}
+
+type candidate struct {
+	user     string
+	score    int
+	priority int
+}
+
+func (c candidate) ahead(other candidate) bool {
+	if c.score != other.score {
+		return c.score > other.score
 	}
+	if c.priority != other.priority {
+		return c.priority > other.priority
+	}
+	return c.user < other.user
 }
 
 func (s *selector) top(now time.Time) []string {
-	type candidate struct {
-		user  string
-		score float64
-	}
 	var best [slotCount + 1]candidate
 	n := 0
 	for user, v := range s.voices {
@@ -120,30 +127,20 @@ func (s *selector) top(now time.Time) []string {
 		if age < 0 {
 			continue
 		}
-		score := v.score
-		// Let a continuous newcomer beat a voice in its pause, not vice versa.
-		if age > 40*time.Millisecond {
-			score *= float64(speechHold-age) / float64(speechHold-40*time.Millisecond)
-		}
-		incumbent := false
-		for _, old := range s.chosen {
-			if old == user {
-				incumbent = true
-				break
-			}
-		}
-		if incumbent {
-			score += 6
-			v.waiting = false
+		// Compare at the resolution of RFC 6464, not the floating-point
+		// residue of smoothing equal levels with different packet intervals.
+		c := candidate{user: user, score: int(v.score + 0.5), priority: v.priority}
+		if v.priority != 0 {
+			v.priority = 0
+			v.waitSince = now
 		} else {
-			if !v.waiting {
-				v.waitSince, v.waiting = now, true
-			}
-			wait := max(time.Duration(0), min(now.Sub(v.waitSince), onsetDelay))
-			score += 6 * float64(wait) / float64(onsetDelay)
+			// A lone late packet cannot earn priority just by sitting in the map.
+			const bonus = 6
+			wait := max(time.Duration(0), min(v.lastVoice.Sub(v.waitSince), onsetDelay))
+			c.score -= bonus - int(wait/(onsetDelay/bonus))
 		}
 		at := n
-		for at > 0 && (score > best[at-1].score || score == best[at-1].score && user < best[at-1].user) {
+		for at > 0 && c.ahead(best[at-1]) {
 			at--
 		}
 		if at == len(best) {
@@ -155,16 +152,15 @@ func (s *selector) top(now time.Time) []string {
 		for i := n - 1; i > at; i-- {
 			best[i] = best[i-1]
 		}
-		best[at] = candidate{user: user, score: score}
+		best[at] = c
 	}
-	s.chosen = [slotCount + 1]string{}
 	if n == 0 {
 		return nil
 	}
 	result := make([]string, n)
 	for i := range result {
 		result[i] = best[i].user
-		s.chosen[i] = result[i]
+		s.voices[result[i]].priority = len(best) - i
 	}
 	return result
 }

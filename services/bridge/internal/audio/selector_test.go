@@ -99,6 +99,74 @@ func TestSelectorShortPauseLongPauseRemovalAndRestart(t *testing.T) {
 	}
 }
 
+func TestSelectorKeepsPrimaryAndReserveOnTies(t *testing.T) {
+	var s selector
+	now := time.Unix(1, 0)
+	level := withLevel(t, 30, 1)
+	primary := []string{"b", "c", "d", "e", "f"}
+	for _, user := range primary {
+		s.push(user, level, 1, 0, now)
+	}
+	s.top(now)
+	// Both later arrivals sort before the incumbents by ID. Waiting should
+	// neither promote the reserve into the five nor evict it on a tie.
+	s.push("a", level, 1, 0, now)
+	s.top(now)
+	s.push("0", level, 1, 0, now)
+	at := now.Add(onsetDelay)
+	for _, user := range []string{"0", "a", "b", "c", "d", "e", "f"} {
+		s.push(user, level, 1, 0, at)
+	}
+	want := []string{"b", "c", "d", "e", "f", "a"}
+	if got := s.top(at); !reflect.DeepEqual(got, want) {
+		t.Fatalf("tie changed the primary five or the reserve: %v", got)
+	}
+	s.remove("b")
+	if got := s.top(at); !reflect.DeepEqual(got, []string{"c", "d", "e", "f", "a", "0"}) {
+		t.Fatalf("muting did not immediately free the slot: %v", got)
+	}
+}
+
+func TestSelectorDistinguishesMissingRTPFromSilence(t *testing.T) {
+	var s selector
+	now := time.Unix(1, 0)
+	level := withLevel(t, 30, 1)
+	for _, user := range []string{"a", "b", "c", "d", "e", "f"} {
+		s.push(user, level, 1, 0, now)
+	}
+	s.top(now)
+	// A single slightly louder packet must not win by aging in the queue.
+	s.push("g", withLevel(t, 29, 1), 1, 0, now)
+	at := now.Add(onsetDelay)
+	for _, user := range []string{"b", "c", "d", "e", "f"} {
+		s.push(user, level, 1, 0, at)
+	}
+	if got := s.top(at); !reflect.DeepEqual(got, []string{"a", "b", "c", "d", "e", "f"}) {
+		t.Fatalf("missing RTP changed the selection: %v", got)
+	}
+	s.push("a", withLevel(t, 127, 1), 1, 0, at)
+	if got := s.top(at); len(got) < slotCount || got[slotCount-1] != "f" {
+		t.Fatalf("explicit silence did not yield to speech: %v", got)
+	}
+}
+
+func TestSelectorRestartBeforeExpirationTickLosesPriority(t *testing.T) {
+	var s selector
+	now := time.Unix(1, 0)
+	level := withLevel(t, 30, 1)
+	s.push("a", level, 1, 0, now)
+	s.top(now)
+	for _, user := range []string{"b", "c", "d", "e", "f", "g"} {
+		s.push(user, level, 1, 0, now)
+		s.push(user, level, 1, 0, now.Add(onsetDelay))
+		s.push(user, level, 1, 0, now.Add(speechHold))
+	}
+	s.push("a", level, 1, 0, now.Add(speechHold))
+	if got := s.top(now.Add(speechHold)); !reflect.DeepEqual(got, []string{"b", "c", "d", "e", "f", "g"}) {
+		t.Fatalf("resumed voice inherited an expired rank: %v", got)
+	}
+}
+
 func TestSelectorHysteresisAndBoundedLoudOnset(t *testing.T) {
 	var s selector
 	now := time.Unix(1, 0)
