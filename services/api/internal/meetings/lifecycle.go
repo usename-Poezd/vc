@@ -15,28 +15,41 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request, p Principal) er
 		return forbidden
 	}
 
-	var input struct {
-		Title    string          `json:"title"`
-		Scenario string          `json:"scenario"`
-		Mode     json.RawMessage `json:"mode"`
-	}
-	if err := decodeJSON(w, r, &input); err != nil {
+	var raw json.RawMessage
+	if err := decodeJSON(w, r, &raw); err != nil {
 		return err
 	}
-	if n := utf8.RuneCountInString(input.Title); n < 1 || n > 256 || strings.IndexByte(input.Title, 0) >= 0 || (input.Scenario != "lecture" && input.Scenario != "hr_interview") {
+	var input struct {
+		Title              string
+		DefaultPermissions json.RawMessage
+	}
+	// The optional permissions object changes the required key set, but both
+	// accepted forms require exact, unique keys rather than struct case folding.
+	if !permissionObject(raw, map[string]any{
+		"title": &input.Title, "default_permissions": &input.DefaultPermissions,
+	}) && !permissionObject(raw, map[string]any{"title": &input.Title}) {
+		return invalidRequest
+	}
+	if n := utf8.RuneCountInString(input.Title); n < 1 || n > 256 || strings.IndexByte(input.Title, 0) >= 0 {
 		return invalidRequest
 	}
 
-	mode := "webinar"
-	if len(input.Mode) != 0 {
-		var supplied string
-		if err := json.Unmarshal(input.Mode, &supplied); err != nil || (supplied != "conference" && supplied != "webinar") {
+	var defaults MediaPermissions
+	if len(input.DefaultPermissions) != 0 {
+		var supplied struct {
+			Microphone *bool `json:"microphone"`
+			Camera     *bool `json:"camera"`
+			Screen     *bool `json:"screen"`
+		}
+		if !permissionObject(input.DefaultPermissions, map[string]any{
+			"microphone": &supplied.Microphone, "camera": &supplied.Camera, "screen": &supplied.Screen,
+		}) || supplied.Microphone == nil || supplied.Camera == nil || supplied.Screen == nil {
 			return invalidRequest
 		}
-		mode = supplied
+		defaults = MediaPermissions{Microphone: *supplied.Microphone, Camera: *supplied.Camera, Screen: *supplied.Screen}
 	}
 
-	m, err := h.insertMeeting(r.Context(), input.Title, input.Scenario, mode, p.UserID)
+	m, err := h.insertMeeting(r.Context(), input.Title, p.UserID, defaults)
 	if err != nil {
 		return err
 	}

@@ -1,8 +1,10 @@
 package recording
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -15,7 +17,7 @@ import (
 // сюда не попадает: очередной короткоживущий JWT всегда приходит от API.
 type checkpoint struct {
 	identity
-	Scenario  string
+	Version   int       `json:"version"`
 	Started   time.Time
 	Connected bool
 	Segments  []*segment
@@ -80,24 +82,90 @@ func (j *job) load(c command) error {
 
 	data, err := os.ReadFile(filepath.Join(j.dir, "state.json"))
 	if errors.Is(err, os.ErrNotExist) {
-		j.state = checkpoint{identity: c.identity, Scenario: c.Scenario, Started: c.Started}
+		j.state = checkpoint{identity: c.identity, Version: 2, Started: c.Started}
 		return j.save()
 	}
 	if err != nil {
 		return err
 	}
 
-	if err := json.Unmarshal(data, &j.state); err != nil {
+	// Проверяем точный ключ и версию до сопоставления команды: старый
+	// журнал, в том числе с уже опубликованным событием, не конвертируем.
+	d := json.NewDecoder(bytes.NewReader(data))
+	token, err := d.Token()
+	if err != nil || token != json.Delim('{') {
+		return errors.New("неверный журнал записи")
+	}
+	seen := map[string]bool{
+		"version": false, "meeting_id": false, "node_id": false, "recording_id": false,
+		"Started": false, "Connected": false, "Segments": false, "Stopped": false,
+		"PublishedAt": false, "Seq": false, "Failed": false,
+	}
+	for d.More() {
+		token, err := d.Token()
+		key, ok := token.(string)
+		duplicate, known := seen[key]
+		if err != nil || !ok || !known || duplicate {
+			return errors.New("неверный журнал записи")
+		}
+		seen[key] = true
+		var value json.RawMessage
+		if err := d.Decode(&value); err != nil {
+			return err
+		}
+		if key != "Segments" && bytes.Equal(value, []byte("null")) {
+			return errors.New("пустое поле журнала записи")
+		}
+		if key == "version" {
+			var version int
+			if json.Unmarshal(value, &version) != nil || version != 2 {
+				return errors.New("неподдерживаемая версия журнала записи")
+			}
+		}
+	}
+	if _, err := d.Token(); err != nil {
 		return err
+	}
+	for _, present := range seen {
+		if !present {
+			return errors.New("неполный журнал записи")
+		}
+	}
+	d = json.NewDecoder(bytes.NewReader(data))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&j.state); err != nil {
+		return err
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return errors.New("лишние данные журнала записи")
 	}
 	if !j.matches(c) {
 		return errors.New("команда не соответствует журналу")
+	}
+	if len(j.state.Segments) > maxSegments {
+		return errors.New("слишком много сегментов в журнале записи")
+	}
+	prefix := "recordings/" + j.state.Meeting + "/raw/"
+	for _, part := range j.state.Segments {
+		if part == nil {
+			return errors.New("пустой сегмент в журнале записи")
+		}
+		t := part.Track
+		name, ok := strings.CutPrefix(t.Key, prefix)
+		if !validID.MatchString(t.User) || t.Offset < 0 || !ok ||
+			name == "" || name == "." || name == ".." || filepath.Base(name) != name {
+			return errors.New("неверная дорожка в журнале записи")
+		}
+		if !((t.Kind == "audio" && t.Codec == "opus") ||
+			((t.Kind == "video_screen" || t.Kind == "video_camera") && t.Codec == "vp9")) {
+			return errors.New("неверный формат дорожки в журнале записи")
+		}
 	}
 	return nil
 }
 
 func (j *job) matches(c command) bool {
-	return c.identity == j.state.identity && c.Scenario == j.state.Scenario && c.Started.Equal(j.state.Started)
+	return c.identity == j.state.identity && c.Started.Equal(j.state.Started)
 }
 
 // Под j.mu либо до запуска/после ожидания всех обработчиков. Сначала

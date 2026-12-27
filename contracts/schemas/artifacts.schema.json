@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "JSON-артефакты ASR и AI в RustFS",
+  "title": "JSON-артефакты ASR и AI в RustFS, версия 2",
   "x-owner": "api",
   "oneOf": [{"$ref": "#/$defs/transcript"}, {"$ref": "#/$defs/report"}],
   "$defs": {
@@ -13,43 +13,27 @@
     "transcript": {
       "x-owner": "asr",
       "type": "object", "additionalProperties": false,
-      "required": ["meeting_id", "scenario", "revision", "segments"],
-      "properties": {"meeting_id": {"$ref": "common.schema.json#/$defs/id"}, "scenario": {"$ref": "common.schema.json#/$defs/scenario"}, "revision": {"$ref": "common.schema.json#/$defs/revision"}, "segments": {"type": "array", "items": {"$ref": "#/$defs/segment"}}},
-      "description": "ASR сохраняет целый JSON UTF-8 application/json, без пагинации, по recordings/<meeting_id>/transcripts/<revision>.json. Пустой segments допустим при тишине. Порядок (start_ms, segment_id), segment_id уникальны. revision равен transcript_revision события и числу в ключе; длина segments равна segment_count события; meeting_id и scenario совпадают с событием и манифестом."
+      "required": ["version", "meeting_id", "revision", "segments"],
+      "properties": {"version": {"const": 2}, "meeting_id": {"$ref": "common.schema.json#/$defs/id"}, "revision": {"$ref": "common.schema.json#/$defs/revision"}, "segments": {"type": "array", "items": {"$ref": "#/$defs/segment"}}},
+      "description": "ASR сохраняет целый JSON UTF-8 application/json, без пагинации, по recordings/<meeting_id>/transcripts/<revision>.json. Пустой segments допустим при тишине. Порядок (start_ms, segment_id), segment_id уникальны. revision равен transcript_revision события и числу в ключе; длина segments равна segment_count события; meeting_id совпадает с событием и манифестом."
     },
     "report": {
       "x-owner": "ai",
       "type": "object", "additionalProperties": false,
-      "required": ["meeting_id", "scenario", "revision", "transcript_revision", "content"],
-      "properties": {"meeting_id": {"$ref": "common.schema.json#/$defs/id"}, "scenario": {"$ref": "common.schema.json#/$defs/scenario"}, "revision": {"$ref": "common.schema.json#/$defs/revision"}, "transcript_revision": {"$ref": "common.schema.json#/$defs/revision"}, "content": {}},
-      "oneOf": [
-        {"properties": {"scenario": {"const": "lecture"}, "content": {"$ref": "#/$defs/lecture"}}},
-        {"properties": {"scenario": {"const": "hr_interview"}, "content": {"$ref": "#/$defs/hr_interview"}}}
-      ],
-      "description": "AI читает полный S3-транскрипт по transcript_key события, проверяет его и сохраняет JSON UTF-8 application/json по recordings/<meeting_id>/reports/<revision>.json. revision равен report_revision события и числу в ключе; transcript_revision, scenario и meeting_id совпадают с исходным транскриптом и событием. Полная форма совпадает с REST-отчётом; REST-пагинация сюда не входит."
+      "required": ["version", "meeting_id", "revision", "transcript_revision", "content"],
+      "properties": {"version": {"const": 2}, "meeting_id": {"$ref": "common.schema.json#/$defs/id"}, "revision": {"$ref": "common.schema.json#/$defs/revision"}, "transcript_revision": {"$ref": "common.schema.json#/$defs/revision"}, "content": {"$ref": "#/$defs/content"}},
+      "description": "AI читает полный S3-транскрипт по transcript_key события, проверяет его и сохраняет JSON UTF-8 application/json по recordings/<meeting_id>/reports/<revision>.json. revision равен report_revision события и числу в ключе; transcript_revision и meeting_id совпадают с исходным транскриптом и событием. Полная форма совпадает с REST-отчётом; REST-пагинация сюда не входит."
     },
     "quote": {"x-owner": "ai", "type": "object", "additionalProperties": false, "required": ["user_id", "start_ms", "end_ms", "text"], "properties": {"user_id": {"$ref": "common.schema.json#/$defs/id"}, "start_ms": {"type": "integer", "minimum": 0}, "end_ms": {"type": "integer", "minimum": 0}, "text": {"type": "string", "minLength": 1}}, "description": "Цитата подтверждается указанной ревизией транскрипта; таймкоды относительно начала встречи, end_ms >= start_ms."},
-    "lecture": {
+    "content": {
       "x-owner": "ai",
-      "type": "object", "additionalProperties": false, "required": ["topics", "glossary", "homework", "questions"],
+      "type": "object", "additionalProperties": false, "required": ["topics", "questions", "quotes"],
       "properties": {
         "topics": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["title", "summary", "start_ms", "end_ms"], "properties": {"title": {"type": "string", "minLength": 1}, "summary": {"type": "string", "minLength": 1}, "start_ms": {"type": "integer", "minimum": 0}, "end_ms": {"type": "integer", "minimum": 0}}}},
-        "glossary": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["term", "definition"], "properties": {"term": {"type": "string", "minLength": 1}, "definition": {"type": "string", "minLength": 1}}}},
-        "homework": {"type": "array", "items": {"type": "string", "minLength": 1}},
-        "questions": {"type": "array", "items": {"$ref": "#/$defs/quote"}}
+        "questions": {"type": "array", "items": {"$ref": "#/$defs/quote"}},
+        "quotes": {"type": "array", "items": {"$ref": "#/$defs/quote"}}
       },
-      "description": "Для каждой темы end_ms >= start_ms."
-    },
-    "hr_interview": {
-      "x-owner": "ai",
-      "type": "object", "additionalProperties": false, "required": ["competencies", "hard_skills", "soft_skills", "risks", "candidate_quotes"],
-      "properties": {
-        "competencies": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["name", "assessment", "evidence"], "properties": {"name": {"type": "string", "minLength": 1}, "assessment": {"type": "string", "minLength": 1}, "evidence": {"type": "array", "items": {"$ref": "#/$defs/quote"}}}}},
-        "hard_skills": {"type": "array", "items": {"type": "string", "minLength": 1}},
-        "soft_skills": {"type": "array", "items": {"type": "string", "minLength": 1}},
-        "risks": {"type": "array", "items": {"type": "object", "additionalProperties": false, "required": ["description", "evidence"], "properties": {"description": {"type": "string", "minLength": 1}, "evidence": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/quote"}}}}},
-        "candidate_quotes": {"type": "array", "items": {"$ref": "#/$defs/quote"}}
-      }
+      "description": "Единое содержимое отчёта встречи. Все три массива обязательны и могут быть пустыми. Для каждой темы end_ms >= start_ms."
     }
   },
   "description": "Владелец общей схемы — API; владельцы записи объектов — ASR для transcript, AI для report. Воркеры не подключаются к PostgreSQL: только API владеет БД и миграциями. Bucket=recordings, S3 Key — логический путь без ровно начального recordings/. Положительные ревизии монотонно растут в пределах встречи и вида артефакта, новая ревизия получает новый ключ. Опубликованный объект неизменяем; повтор той же ревизии использует тот же объект и event_id, не заменяет содержимое. API читает и структурно/семантически валидирует объект до транзакционного сохранения результата и event_id в PostgreSQL, commit — до Ack. Сравнение полей, числа сегментов, таймкодов, порядка, уникальности и подтверждение цитат выполняет потребитель: JSON Schema этого не выражает. Пустые массивы допустимы при отсутствии сведений; запрещено выдумывать факты или цитаты ради заполнения."

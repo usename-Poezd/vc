@@ -45,7 +45,10 @@ button:disabled, [aria-busy=true] { opacity: .65; cursor: wait; }
 .primary:hover { background: #4136bc; }
 .quiet { color: var(--accent); border: none; background: transparent; padding: 0 10px; }
 label { font-weight: 600; display: block; font-size: 14px; }
-input, select { font-weight: 400; width: 100%; font-size: 16px; }
+input:not([type=checkbox]), select { font-weight: 400; width: 100%; font-size: 16px; }
+input[type=checkbox] { min-height: auto; padding: 0; accent-color: var(--accent); }
+details label { margin-top: 12px; }
+summary { cursor: pointer; }
 input::placeholder { color: #81869e; }
 
 /* Пропуск */
@@ -107,7 +110,7 @@ code { display: block; overflow-wrap: anywhere; margin-top: 6px; color: var(--mu
 }
 .room-header { min-width: 0; flex-wrap: wrap; }
 #room-title { flex: 1; font-size: 20px; }
-#status, #viewer { font-size: 14px; color: #d0cfe4; }
+#status { font-size: 14px; color: #d0cfe4; }
 #stage { flex: 1; min-height: 180px; display: flex; overflow: auto; }
 .media-stage {
   flex: 1;
@@ -150,14 +153,19 @@ code { display: block; overflow-wrap: anywhere; margin-top: 6px; color: var(--mu
   font-size: 28px;
 }
 .caption { position: absolute; z-index: 1; bottom: 12px; left: 12px; max-width: 90%; font-size: 14px; background: #11121fcb; padding: 6px 12px; border-radius: 9px; }
-#requests { max-height: 20dvh; overflow: auto; border-radius: 12px; background: #23253a; padding: 12px 16px; }
-#requests h2 { font-size: 16px; }
-#requests p, #participation-status { color: #d0cfe4; font-size: 14px; }
+#requests, #participants { max-height: 24dvh; flex-shrink: 0; overflow: auto; border-radius: 12px; background: #23253a; padding: 12px 16px; }
+#requests h2, #participants h2 { font-size: 16px; }
+#requests p, #participants p, #participation-status { color: #d0cfe4; font-size: 14px; }
+#participant-list { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 12px; }
+#participant-list li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+#participant-list span { overflow-wrap: anywhere; min-width: 0; }
+#participant-list button { background: #34364c; color: white; border: 0; font-size: 13px; }
 #hands { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 8px; }
 #hands li { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; }
 #hands span { overflow-wrap: anywhere; min-width: 0; }
 #hands button { background: #34364c; color: white; border: 0; }
-#participation-status { text-align: center; flex-shrink: 0; }
+#participation-status, #media-status { text-align: center; flex-shrink: 0; color: #d0cfe4; font-size: 14px; }
+#media-status:empty { display: none; }
 .controls { justify-content: center; flex-wrap: wrap; }
 .controls button { position: relative; background: #34364c; color: #fff; border: none; }
 .controls button:hover { background: #474961; }

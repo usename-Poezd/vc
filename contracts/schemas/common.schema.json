@@ -1,13 +1,17 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Общие типы контрактов ВКС, версия 1",
+  "title": "Общие типы контрактов ВКС, версия 2",
   "x-owner": "api",
   "$defs": {
     "id": {"type": "string", "pattern": "^[A-Za-z0-9_-]{1,128}$", "description": "Один безопасный токен NATS, KV и пути S3; точки и wildcard запрещены."},
     "uuid": {"type": "string", "format": "uuid"},
     "timestamp": {"type": "string", "format": "date-time", "pattern": "Z$", "description": "RFC 3339, только UTC."},
-    "mode": {"type": "string", "enum": ["conference", "webinar"], "description": "Режим прав и размещения участников; не scenario. REST create без mode сохраняет webinar для прежних клиентов, web передаёт conference явно."},
-    "scenario": {"type": "string", "enum": ["lecture", "hr_interview"], "description": "Сценарий записи и анализа, независимый от режима conference/webinar."},
+    "media_permissions": {
+      "type": "object", "additionalProperties": false,
+      "required": ["microphone", "camera", "screen"],
+      "properties": {"microphone": {"type": "boolean"}, "camera": {"type": "boolean"}, "screen": {"type": "boolean"}},
+      "description": "Разрешения самостоятельно включить микрофон, камеру и показ экрана; не включают устройства автоматически."
+    },
     "revision": {"type": "integer", "minimum": 1, "description": "Положительная монотонная ревизия в пределах meeting_id и вида артефакта."},
     "transcript_key": {"type": "string", "pattern": "^recordings/[A-Za-z0-9_-]{1,128}/transcripts/[1-9][0-9]*\\.json$", "description": "Логический путь recordings/<meeting_id>/transcripts/<transcript_revision>.json. Bucket=recordings; Key=<meeting_id>/transcripts/<transcript_revision>.json, без начального recordings/. Идентификатор встречи и ревизия сверяются с событием и JSON-объектом."},
     "report_key": {"type": "string", "pattern": "^recordings/[A-Za-z0-9_-]{1,128}/reports/[1-9][0-9]*\\.json$", "description": "Логический путь recordings/<meeting_id>/reports/<report_revision>.json. Bucket=recordings; Key=<meeting_id>/reports/<report_revision>.json, без начального recordings/. Новый отчёт — новый ключ, опубликованный объект неизменяем."},
@@ -23,7 +27,7 @@
     },
     "event_meta": {
       "type": "object", "required": ["version", "event_id", "meeting_id", "occurred_at"],
-      "properties": {"version": {"const": 1}, "event_id": {"$ref": "#/$defs/uuid"}, "meeting_id": {"$ref": "#/$defs/id"}, "occurred_at": {"$ref": "#/$defs/timestamp"}},
+      "properties": {"version": {"type": "integer"}, "event_id": {"$ref": "#/$defs/uuid"}, "meeting_id": {"$ref": "#/$defs/id"}, "occurred_at": {"$ref": "#/$defs/timestamp"}},
       "description": "event_id стабилен при повторной публикации одного события; Nats-Msg-Id равен event_id. Доставка JetStream at-least-once, обработчики идемпотентны. Дедупликация JetStream ограничена окном и не заменяет постоянную дедупликацию event_id в PostgreSQL у API."
     }
   }

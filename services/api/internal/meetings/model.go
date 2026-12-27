@@ -20,10 +20,9 @@ type Connection struct {
 	WSURL     string `json:"ws_url"`
 	RoomName  string `json:"room_name"`
 
-	Token      string    `json:"token"`
-	ExpiresAt  time.Time `json:"expires_at"`
-	CanPublish bool      `json:"can_publish"`
-	AudioMode  string    `json:"audio_mode"`
+	Token     string    `json:"token"`
+	ExpiresAt time.Time `json:"expires_at"`
+	AudioMode string    `json:"audio_mode"`
 }
 
 // AudioPermission is an acknowledged session-bound native audio lease.
@@ -36,8 +35,9 @@ type AudioPermission struct {
 // Методы вызываются под блокировкой строки встречи и должны учитывать отмену контекста.
 type Placement interface {
 	Start(context.Context, string) (string, error)
-	Join(ctx context.Context, meetingID, userID string, speaker bool, mode string) (Connection, error)
+	Join(ctx context.Context, meetingID, userID, joinID string) (Connection, error)
 	Audio(ctx context.Context, nodeID, meetingID, userID, participantSID string) (AudioPermission, error)
+	ApplyPermissions(ctx context.Context, snapshot PermissionSnapshot) error
 }
 
 type states struct {
@@ -47,11 +47,17 @@ type states struct {
 	Analysis      string `json:"analysis_state"`
 }
 
+// MediaPermissions permits participants to enable individual capture sources themselves.
+type MediaPermissions struct {
+	Microphone bool `json:"microphone"`
+	Camera     bool `json:"camera"`
+	Screen     bool `json:"screen"`
+}
+
 type meeting struct {
-	ID       string `json:"meeting_id"`
-	Title    string `json:"title"`
-	Scenario string `json:"scenario"`
-	Mode     string `json:"mode"`
+	ID                 string           `json:"meeting_id"`
+	Title              string           `json:"title"`
+	DefaultPermissions MediaPermissions `json:"default_permissions"`
 
 	CreatedAt  time.Time  `json:"created_at"`
 	StartedAt  *time.Time `json:"started_at"`

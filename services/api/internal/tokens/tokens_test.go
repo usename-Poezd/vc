@@ -100,7 +100,7 @@ func TestBridgeTokensAllowVisibleBidirectionalRelayOnBothNodes(t *testing.T) {
 
 func TestViewerGrants(t *testing.T) {
 	k := LiveKitKey{"origin-key", []byte("test livekit secret")}
-	conn, err := k.connection(routing.Node{ID: "origin-1", URL: "ws://localhost"}, "room", "viewer", false)
+	conn, err := k.connection(routing.Node{ID: "origin-1", URL: "ws://localhost"}, "room", "viewer", "join_123")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -90,10 +90,9 @@ func (r *Router) Start(ctx context.Context, meetingID string) (string, error) {
 	return "", errUnavailable
 }
 
-// Select использует сохранённый маршрут; готовый Edge дополнительно подтверждает
-// текущую сессию коротким Core-запросом. speaker требует Origin для вебинара;
-// в конференции Placement использует общий маршрут независимо от роли.
-func (r *Router) Select(ctx context.Context, meetingID string, speaker bool) (Node, error) {
+// Select использует сохранённый маршрут; готовый прямой Edge дополнительно
+// подтверждает текущую сессию коротким Core-запросом.
+func (r *Router) Select(ctx context.Context, meetingID string) (Node, error) {
 	if !identifier.Valid(meetingID) || ctx.Err() != nil {
 		return Node{}, errUnavailable
 	}
@@ -113,10 +112,10 @@ func (r *Router) Select(ctx context.Context, meetingID string, speaker bool) (No
 		r.mu.RUnlock()
 		return Node{}, errUnavailable
 	}
-	node, err := r.selectRoute(v, speaker, r.now())
+	node, err := r.selectRoute(v, false, r.now())
 	probe := r.probe
 	r.mu.RUnlock()
-	if err != nil || speaker || node.ID == v.Origin || probe == nil {
+	if err != nil || node.ID == v.Origin || probe == nil {
 		return node, err
 	}
 
@@ -159,8 +158,8 @@ func (r *Router) Select(ctx context.Context, meetingID string, speaker bool) (No
 			}
 		}
 	}
-	// Недоступность sidecar не переносит спикеров и уже подключённых зрителей,
-	// но новый зритель может безопасно войти на всё ещё доступный Origin.
+	// Недоступность sidecar не переносит действующие соединения,
+	// но новый участник может безопасно войти на всё ещё доступный Origin.
 	return r.selectRoute(latest, true, now)
 }
 

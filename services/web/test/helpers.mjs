@@ -21,6 +21,7 @@ export class Element {
   textContent = '';
   hidden = false;
   disabled = false;
+  checked = false;
   onclick = null;
   dataset = {};
   attributes = new Map();
@@ -40,6 +41,14 @@ export class Element {
   constructor(tag = 'div') { this.tagName = tag; }
   get childElementCount() { return this.children.length; }
   reset() {}
+  replaceWith(element) {
+    const parent = this.parent;
+    if (!parent) return;
+    const index = parent.children.indexOf(this);
+    this.remove();
+    element.parent = parent;
+    parent.children.splice(index, 0, element);
+  }
   focus() {}
   removeAttribute(name) { this.attributes.delete(name); }
   querySelector(selector) {
@@ -85,7 +94,7 @@ export function browser() {
   };
   const window = {
     addEventListener() {}, removeEventListener() {},
-    setTimeout: fn => { const id = nextTimer++; timers.set(id, fn); return id; },
+    setTimeout: (fn, delay) => { const id = nextTimer++; fn.delay = delay; timers.set(id, fn); return id; },
     clearTimeout: id => timers.delete(id),
   };
   document.querySelector('#room').devices = ['microphone', 'camera', 'screen'].map(source => {
@@ -95,7 +104,15 @@ export function browser() {
   });
   globalThis.document = document;
   globalThis.window = window;
-  return { elements, timers, get: document.querySelector };
+  return { elements, timers, get: document.querySelector,
+    async tick(delay) {
+      const entry = [...timers].find(([, fn]) => fn.delay === delay);
+      if (!entry) throw new Error(`No timer for ${delay}ms`);
+      timers.delete(entry[0]);
+      entry[1]();
+      await flush();
+    },
+  };
 }
 
 export const flush = () => new Promise(resolve => setImmediate(resolve));

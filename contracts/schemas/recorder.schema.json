@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Команды и подтверждения Go Media Recorder, версия 1",
+  "title": "Команды Go Media Recorder версии 2 и подтверждения версии 1",
   "x-owner": "api",
   "description": "Только Core NATS: recorder.<node_id>.cmd и recorder.<node_id>.status. На каждом Origin работает один Recorder; текущий ACL ограничен origin-1. Схема проверяет структуру, а subject, свежесть, lease, JWT, PubAck и монотонность проверяют участники протокола по contracts.md и nats.yaml. JWT не сохраняется в JetStream, KV, файлах или логах.",
   "oneOf": [{"$ref": "#/$defs/command"}, {"$ref": "#/$defs/status"}],
@@ -8,13 +8,12 @@
     "command": {
       "x-owner": "api",
       "type": "object", "additionalProperties": false,
-      "required": ["version", "meeting_id", "node_id", "recording_id", "scenario", "started_at", "action", "issued_at"],
+      "required": ["version", "meeting_id", "node_id", "recording_id", "started_at", "action", "issued_at"],
       "properties": {
-        "version": {"const": 1},
+        "version": {"const": 2},
         "meeting_id": {"$ref": "common.schema.json#/$defs/id"},
         "node_id": {"$ref": "common.schema.json#/$defs/id"},
         "recording_id": {"$ref": "common.schema.json#/$defs/uuid", "description": "Стабильный UUID записи, равный event_id события meetings.recorded и Nats-Msg-Id; не меняется при повторе start/stop."},
-        "scenario": {"$ref": "common.schema.json#/$defs/scenario"},
         "started_at": {"$ref": "common.schema.json#/$defs/timestamp", "description": "Неизменное время начала встречи из PostgreSQL, сериализованное как RFC 3339 UTC; не время подключения Recorder."},
         "action": {"enum": ["start", "stop"]},
         "issued_at": {"$ref": "common.schema.json#/$defs/timestamp"},

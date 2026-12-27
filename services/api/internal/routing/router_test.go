@@ -68,29 +68,31 @@ func TestSelectNeverCreatesOrMigratesOrigin(t *testing.T) {
 	r, store := newTestRouter()
 	r.nodes["origin-b"] = healthy("origin-b", "origin", 0)
 
-	if _, err := r.Select(context.Background(), "meeting", true); err == nil || store.data != nil {
+	if _, err := r.Select(context.Background(), "meeting"); err == nil || store.data != nil {
 		t.Fatal("join created route")
 	}
 
 	install(t, r, store, initialRoute())
-	for _, speaker := range []bool{false, true} {
-		if _, err := r.Select(context.Background(), "meeting", speaker); err == nil {
-			t.Fatal("join moved unavailable Origin")
-		}
+	if _, err := r.Select(context.Background(), "meeting"); err == nil {
+		t.Fatal("join moved unavailable Origin")
 	}
 }
 
 func TestSelectionThresholdCapacityAndChain(t *testing.T) {
 	cases := []struct {
-		name    string
-		used    float64
-		speaker bool
-		change  func(*Router, *route)
-		want    string
+		name   string
+		used   float64
+		change func(*Router, *route)
+		want   string
 	}{
 		{name: "below threshold", used: 69.99, want: "origin-a"},
-		{name: "at threshold", used: 70, want: "edge-b"},
-		{name: "speaker stays origin", used: 70, speaker: true, want: "origin-a"},
+		{name: "at threshold", used: 70, want: "edge-a"},
+		{name: "only deep edge", used: 70, change: func(r *Router, _ *route) {
+			n := r.nodes["edge-a"]
+			n.Used = ptr(98.01)
+			n.Available = ptr(1.99)
+			r.nodes[n.ID] = n
+		}, want: "origin-a"},
 
 		{name: "expired parent", used: 70, change: func(r *Router, v *route) { e := v.Edges[0]; e.Until = stamp(testNow); v.Edges[0] = e }, want: "origin-a"},
 		{name: "stale parent node", used: 70, change: func(r *Router, _ *route) {
@@ -142,7 +144,7 @@ func TestSelectionThresholdCapacityAndChain(t *testing.T) {
 				store.data = marshal(t, v)
 			}
 
-			got, err := r.Select(context.Background(), "meeting", tc.speaker)
+			got, err := r.Select(context.Background(), "meeting")
 			if tc.want == "" {
 				if err == nil {
 					t.Fatalf("selected unavailable %+v", got)
@@ -171,7 +173,7 @@ func TestNodeFreshnessUsesKVTime(t *testing.T) {
 			r.nodes[n.ID] = n
 			install(t, r, store, initialRoute())
 
-			_, err := r.Select(context.Background(), "meeting", true)
+			_, err := r.Select(context.Background(), "meeting")
 			if (err == nil) != tc.good {
 				t.Fatalf("err=%v", err)
 			}

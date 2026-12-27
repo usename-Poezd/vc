@@ -97,8 +97,8 @@ func (c *Controller) Close() {
 }
 
 func makeCommand(d desired, now time.Time, sign func(string, string, string, time.Time) (string, error)) (command, error) {
-	cmd := command{Version: 1, Meeting: d.Meeting, Node: d.Node, Recording: d.Recording,
-		Scenario: d.Scenario, Started: d.Started.UTC().Format(time.RFC3339Nano),
+	cmd := command{Version: 2, Meeting: d.Meeting, Node: d.Node, Recording: d.Recording,
+		Started: d.Started.UTC().Format(time.RFC3339Nano),
 		Issued: now.UTC().Format(time.RFC3339Nano)}
 
 	switch d.Phase {
@@ -216,5 +216,5 @@ func (c *Controller) verify(ctx context.Context, update status, d desired, now t
 		return errInvalid
 	}
 
-	return validateEvent(msg.Data, update, d.Scenario, *d.Ended, now)
+	return validateEvent(msg.Data, update, *d.Ended, now)
 }

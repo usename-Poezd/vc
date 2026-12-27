@@ -28,7 +28,7 @@ func TestBridgeStatusCASFailureAndRestart(t *testing.T) {
 	}
 
 	store.getErr = nil
-	gotBeforeWrite, errBeforeWrite := r.Select(context.Background(), "meeting", false)
+	gotBeforeWrite, errBeforeWrite := r.Select(context.Background(), "meeting")
 	if errBeforeWrite != nil || gotBeforeWrite.ID != "origin-a" {
 		t.Fatal("route read failure retained old bridge ready")
 	}
@@ -38,7 +38,7 @@ func TestBridgeStatusCASFailureAndRestart(t *testing.T) {
 		t.Fatal("lost persistence failure")
 	}
 
-	got, err := r.Select(context.Background(), "meeting", false)
+	got, err := r.Select(context.Background(), "meeting")
 	if err != nil || got.ID != "origin-a" {
 		t.Fatalf("old ready survived restart: %+v %v", got, err)
 	}
@@ -68,18 +68,18 @@ func TestBridgeStatusCASFailureAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	got, err = r.Select(context.Background(), "meeting", false)
+	got, err = r.Select(context.Background(), "meeting")
 	if err != nil || got.ID != "edge-a" {
 		t.Fatalf("new instance not ready: %+v %v", got, err)
 	}
 
 	r.reconnects = func() uint64 { return 1 }
-	if _, err := r.Select(context.Background(), "meeting", false); err == nil {
+	if _, err := r.Select(context.Background(), "meeting"); err == nil {
 		t.Fatal("reconnect trusted old registry epoch")
 	}
 
 	r.epoch = 1
-	got, err = r.Select(context.Background(), "meeting", false)
+	got, err = r.Select(context.Background(), "meeting")
 	if err != nil || got.ID != "origin-a" {
 		t.Fatalf("reconnect reused persisted ready: %+v %v", got, err)
 	}

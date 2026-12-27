@@ -5,7 +5,7 @@ import { load } from './helpers.mjs';
 const { Api, RequestError } = await load('api');
 const meeting = { meeting_id: 'lecture' };
 
-test('hand withdrawal and approval accept empty 204 responses', async () => {
+test('hand withdrawal and per-source permissions accept empty 204 responses', async () => {
   const previous = globalThis.fetch;
   const requests = [];
   globalThis.fetch = async (url, options) => {
@@ -15,10 +15,10 @@ test('hand withdrawal and approval accept empty 204 responses', async () => {
   try {
     const api = new Api('test-pass');
     await api.hand(meeting, false);
-    await api.approve(meeting, 'student');
+    assert.equal(await api.setPermission(meeting, 'student', 'PA_student', 'microphone', false), undefined);
     assert.deepEqual(requests, [
       ['/v1/meetings/lecture/hand', 'DELETE'],
-      ['/v1/meetings/lecture/participants/student/approve', 'POST'],
+      ['/v1/meetings/lecture/participants/student/permissions', 'PATCH'],
     ]);
   } finally {
     globalThis.fetch = previous;
@@ -40,12 +40,12 @@ test('participation read aborts with the call lifetime', async () => {
   }
 });
 
-test('API errors retain HTTP status so an expired pass and denied speaker grant stay distinct', async () => {
+test('API errors retain HTTP status so an expired pass and denied entry stay distinct', async () => {
   const previous = globalThis.fetch;
   try {
     for (const status of [401, 403, 503]) {
       globalThis.fetch = async () => new Response(JSON.stringify({ error: { message: 'Отказ' } }), { status });
-      await assert.rejects(new Api('test-pass').join(meeting, 'speaker'), error => {
+      await assert.rejects(new Api('test-pass').join(meeting), error => {
         assert.equal(error instanceof RequestError, true);
         assert.equal(error.status, status);
         assert.equal(error.expired, status === 401);
@@ -57,7 +57,7 @@ test('API errors retain HTTP status so an expired pass and denied speaker grant 
   }
 });
 
-test('create keeps mode separate from scenario and audio uses the API pass and joined node', async () => {
+test('create sends complete defaults, join sends only an empty object, and audio uses the joined node', async () => {
   const previous = globalThis.fetch;
   const requests = [];
   globalThis.fetch = async (url, options) => {
@@ -66,16 +66,35 @@ test('create keeps mode separate from scenario and audio uses the API pass and j
   };
   try {
     const api = new Api('api-pass');
-    await api.create('Обсуждение', 'lecture', 'conference');
-    await api.create('Лекция', 'lecture', 'webinar');
+    await api.create('Обсуждение', { microphone: false, camera: true, screen: false });
+    await api.join(meeting);
     assert.deepEqual(await api.audio(meeting, 'edge-2', 'PA_edge'), {
       audio_mode: 'native', expires_at: '2026-12-26T14:00:15Z',
     });
     assert.deepEqual(requests, [
-      { url: '/v1/meetings', method: 'POST', body: { title: 'Обсуждение', scenario: 'lecture', mode: 'conference' }, auth: 'Bearer api-pass' },
-      { url: '/v1/meetings', method: 'POST', body: { title: 'Лекция', scenario: 'lecture', mode: 'webinar' }, auth: 'Bearer api-pass' },
+      { url: '/v1/meetings', method: 'POST', body: { title: 'Обсуждение', default_permissions: { microphone: false, camera: true, screen: false } }, auth: 'Bearer api-pass' },
+      { url: '/v1/meetings/lecture/join', method: 'POST', body: {}, auth: 'Bearer api-pass' },
       { url: '/v1/meetings/lecture/audio', method: 'POST', body: { node_id: 'edge-2', participant_sid: 'PA_edge' }, auth: 'Bearer api-pass' },
     ]);
+  } finally { globalThis.fetch = previous; }
+});
+
+test('permission PATCH sends one explicit boolean and returns pending without manufacturing success', async () => {
+  const previous = globalThis.fetch;
+  const lifetime = new AbortController();
+  let request;
+  globalThis.fetch = async (url, options) => {
+    request = { url, ...options };
+    return Response.json({ pending: true }, { status: 202 });
+  };
+  try {
+    const result = await new Api('pass').setPermission(meeting, 'student/a', 'PA_current', 'screen', false, lifetime.signal);
+    assert.deepEqual(result, { pending: true });
+    assert.equal(request.url, '/v1/meetings/lecture/participants/student%2Fa/permissions');
+    assert.equal(request.method, 'PATCH');
+    assert.deepEqual(JSON.parse(request.body), { participant_sid: 'PA_current', source: 'screen', allowed: false });
+    lifetime.abort();
+    assert.equal(request.signal.aborted, true);
   } finally { globalThis.fetch = previous; }
 });
 

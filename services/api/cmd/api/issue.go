@@ -16,7 +16,7 @@ func issueToken(key tokens.AccessKey, args []string) error {
 	flags := flag.NewFlagSet("issue-token", flag.ContinueOnError)
 	flags.StringVar(&p.UserID, "user", "", "user ID")
 	flags.BoolVar(&p.Organizer, "organizer", false, "allow creating and managing own meetings")
-	flags.StringVar(&p.MeetingID, "meeting", "", "invite viewer to one meeting")
+	flags.StringVar(&p.MeetingID, "meeting", "", "invite participant to one meeting")
 
 	if err := flags.Parse(args); err != nil {
 		return err

@@ -122,34 +122,22 @@ func TestNativeAudioRejectsInvalidTargetsBeforeNATS(t *testing.T) {
 }
 
 func TestJoinAlwaysAdvertisesNativeAudio(t *testing.T) {
-		for _, mode := range []string{"conference", "webinar"} {
-			for _, speaker := range []bool{false, true} {
-				routes := &placementRoutes{}
-				p := Placement{RoutePlanner: routes, Keys: map[string]LiveKitKey{
-					"origin": {"origin-key", []byte("origin secret")}, "edge": {"edge-key", []byte("edge secret")},
-				}}
-				connection, err := p.Join(context.Background(), "meeting", "user", speaker, mode)
-				if err != nil {
-					t.Fatal(err)
-				}
-				data, err := json.Marshal(connection)
-				if err != nil {
-					t.Fatal(err)
-				}
-				var fields map[string]json.RawMessage
-				if err := json.Unmarshal(data, &fields); err != nil {
-					t.Fatal(err)
-				}
-				if string(fields["audio_mode"]) != `"native"` {
-					t.Fatal("native join omitted its mode")
-				}
-				wantNode := "edge"
-				if mode == "webinar" && speaker {
-					wantNode = "origin"
-				}
-				if connection.NodeID != wantNode || connection.CanPublish != speaker {
-					t.Fatal("audio mode changed role-based placement or publish grants")
-				}
-			}
-		}
+	p := Placement{RoutePlanner: &placementRoutes{}, Keys: map[string]LiveKitKey{
+		"edge": {"edge-key", []byte("edge secret")},
+	}}
+	connection, err := p.Join(context.Background(), "meeting", "user", "join_123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(connection)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		t.Fatal(err)
+	}
+	if string(fields["audio_mode"]) != `"native"` || connection.NodeID != "edge" || fields["can_publish"] != nil {
+		t.Fatal("join lost native audio or exposed stale publishing permissions")
+	}
 }

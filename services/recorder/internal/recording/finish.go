@@ -14,7 +14,7 @@ import (
 
 func (s *checkpoint) manifest() ([]byte, error) {
 	m := manifest{
-		Meeting: s.Meeting, Scenario: s.Scenario, Started: s.Started,
+		Version: 2, Meeting: s.Meeting, Started: s.Started,
 		Duration: s.Stopped.Sub(s.Started).Milliseconds(), Tracks: make([]track, 0, len(s.Segments)),
 	}
 
@@ -55,8 +55,8 @@ func (j *job) finish() error {
 	}
 
 	data, err := json.Marshal(event{
-		Version: 1, Type: "meetings.recorded", ID: s.ID, Meeting: s.Meeting,
-		Scenario: s.Scenario, Occurred: s.PublishedAt, Key: "recordings/" + key,
+		Version: 2, Type: "meetings.recorded", ID: s.ID, Meeting: s.Meeting,
+		Occurred: s.PublishedAt, Key: "recordings/" + key,
 	})
 	if err != nil {
 		return err

@@ -33,11 +33,11 @@ type Bus struct {
 	nc   *nats.Conn
 	node string
 
-	mu      sync.Mutex
-	closed  bool
-	grants  map[grantKey]*registration
-	rooms   map[string]*Levels
-	workers sync.WaitGroup
+	mu          sync.Mutex
+	closed      bool
+	grants      map[grantKey]*registration
+	permissions map[grantKey]*PermissionSession
+	workers     sync.WaitGroup
 }
 
 // ValidID accepts one bounded room, user, or node identifier, not a subject path.
@@ -78,6 +78,7 @@ func Connect(node, endpoint, password, ca string) (*Bus, error) {
 	user := "audio-" + node
 	opts := []nats.Option{
 		nats.Name(user), nats.UserInfo(user, password), nats.NoEcho(),
+		nats.CustomInboxPrefix("_INBOX.permissions." + node),
 		nats.MaxReconnects(-1), nats.ReconnectBufSize(-1), nats.ReconnectWait(time.Second),
 		nats.Timeout(2 * time.Second), nats.PingInterval(2 * time.Second), nats.MaxPingsOutstanding(2),
 	}
@@ -92,6 +93,7 @@ func Connect(node, endpoint, password, ca string) (*Bus, error) {
 	}
 	b := &Bus{nc: nc, node: node, grants: make(map[grantKey]*registration)}
 	if _, err = nc.Subscribe("audio."+node+".grant", b.handleGrant); err == nil {
+		_, err = nc.Subscribe("permissions."+node+".set", b.handlePermission)
 	}
 	if err == nil {
 		err = nc.FlushTimeout(2 * time.Second)
@@ -156,6 +158,8 @@ func (b *Bus) Close() {
 	for _, r := range grants {
 		r.disable()
 	}
+	for _, s := range permissions {
+		s.Close()
 	}
 	if b.nc != nil {
 		b.nc.Close()

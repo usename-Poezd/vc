@@ -12,7 +12,6 @@ type desired struct {
 	Meeting   string
 	Node      string
 	Recording string
-	Scenario  string
 
 	Phase    string
 	State    string
@@ -30,7 +29,7 @@ type sqlStore struct{ db database }
 
 func (s sqlStore) pending(ctx context.Context) ([]desired, error) {
 	rows, err := s.db.Query(ctx, `SELECT meeting_id, recording_node_id, recording_id::text,
-		scenario, meeting_state, recording_state, started_at, ended_at, recording_observed_at
+		meeting_state, recording_state, started_at, ended_at, recording_observed_at
 		FROM meetings WHERE recording_id IS NOT NULL AND meeting_state IN ('live', 'ended')
 		AND recording_state IN ('pending', 'recording', 'finalizing') ORDER BY meeting_id`)
 	if err != nil {
@@ -41,7 +40,7 @@ func (s sqlStore) pending(ctx context.Context) ([]desired, error) {
 	var result []desired
 	for rows.Next() {
 		var d desired
-		if err := rows.Scan(&d.Meeting, &d.Node, &d.Recording, &d.Scenario, &d.Phase, &d.State,
+		if err := rows.Scan(&d.Meeting, &d.Node, &d.Recording, &d.Phase, &d.State,
 			&d.Started, &d.Ended, &d.Observed); err != nil {
 			return nil, err
 		}
@@ -91,9 +90,9 @@ func (s sqlStore) apply(ctx context.Context, update status, now time.Time, verif
 
 	var d desired
 	err = tx.QueryRow(ctx, `SELECT meeting_id, recording_node_id, recording_id::text,
-		scenario, meeting_state, recording_state, started_at, ended_at, recording_observed_at
+		meeting_state, recording_state, started_at, ended_at, recording_observed_at
 		FROM meetings WHERE meeting_id = $1 AND recording_id IS NOT NULL FOR UPDATE`, update.Meeting).
-		Scan(&d.Meeting, &d.Node, &d.Recording, &d.Scenario, &d.Phase, &d.State, &d.Started, &d.Ended, &d.Observed)
+		Scan(&d.Meeting, &d.Node, &d.Recording, &d.Phase, &d.State, &d.Started, &d.Ended, &d.Observed)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil
 	}

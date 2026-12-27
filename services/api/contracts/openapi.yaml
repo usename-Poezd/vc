@@ -2,12 +2,12 @@ openapi: 3.1.0
 x-owner: api
 info:
   title: REST API автономной ВКС
-  version: 1.0.0
+  version: 2.0.0
   description: >-
-    На этапе 2 реализованы встречи, join, hand и approve. Результаты и WebSocket
-    описаны для следующих этапов. Все операции требуют API Bearer JWT доверенного
+    Встречи используют единый вход и отдельные права микрофона, камеры и показа экрана.
+    Все операции требуют API Bearer JWT доверенного
     издателя и проверки доступа к встрече; LiveKit JWT не заменяет API JWT.
-    В webinar право speaker проверяется сервером; в conference оно доступно каждому участнику.
+    Единый вход не принимает роль; разрешения источников подтверждает SFU.
     Время UTC, таймкоды в миллисекундах от начала встречи. Независимые состояния
     не сворачиваются в один статус. Результаты media, ASR и AI доступны независимо.
     Только API владеет PostgreSQL и миграциями: импортирует JSON-результаты из RustFS
@@ -40,8 +40,12 @@ paths:
       summary: Создать встречу в начальных состояниях
       description: >-
         meeting_id назначает API. meeting_state=scheduled; остальные три состояния=pending.
-        title, scenario и mode неизменны. mode=conference или webinar независим от scenario;
-        отсутствие mode сохраняет webinar. Создание требует права организатора.
+        title и default_permissions неизменны. Обязателен только title; без
+        default_permissions микрофон, камера и показ экрана запрещены. Если объект
+        указан, обязательны ровно три boolean: microphone, camera, screen, без null.
+        Разрешение позволяет участнику самому включить источник, но не включает устройство.
+        Полный default_permissions возвращается во всех представлениях встречи.
+        Старые поля mode и scenario не принимаются. Создание требует права организатора.
       requestBody:
         required: true
         content:
@@ -130,16 +134,22 @@ paths:
       operationId: joinMeeting
       summary: Выдать короткоживущий JWT и адрес выбранного SFU
       description: >-
-        Только live. В conference любой участник может запросить speaker и попасть на Origin
-        или готовый Edge. В webinar speaker доступен только владельцу или одобренному
-        участнику и всегда направляется на Origin; зритель — Origin или готовый Edge.
-        Каждый успешный join сохраняет последнюю ноду пользователя для выдачи audio.
+        Только live, с обычной проверкой доступа. Тело строго {}; null, role, user_id
+        и переданные клиентом права отклоняются с 400 invalid_request.
+        Участник получает один короткоживущий LiveKit JWT выбранного Origin или
+        подтверждённого прямого Edge. Это не персональный пропуск REST.
+        Для всех, включая владельца, начальные grants: canPublish=false,
+        canSubscribe=true, canPublishData=false, canUpdateOwnMetadata=false.
+        Подписанный attributes.vks_join_id обозначает текущий вход, но не даёт прав.
+        SFU подтверждает сессию и определяет доступность источников без повторного join.
+        Каждый успешный join сохраняет ноду и новый идентификатор входа пользователя;
+        результат выдаётся только после commit. Ошибка маршрута или SQL не меняет прежний вход.
         Используется собственная сборка обеих SFU: ответ всегда содержит audio_mode=native,
         пять стабильных Opus-слотов доступны в основной комнате через одно клиентское
         соединение. Внешнего Audio, второй комнаты и переключателя режима нет.
         Перед каждой выдачей проверяются возраст KV nodes (<10 с по времени KV), online,
         sfu_healthy, известная достаточная ёмкость и непросроченная готовность всей цепочки.
-        При отсутствии маршрута 503, не выдавать JWT на неподходящую ноду.
+        При отсутствии маршрута 503 no_capacity, не выдавать JWT на неподходящую ноду.
         Ответ содержит Cache-Control: no-store; токены не журналируются.
       requestBody:
         required: true
@@ -198,24 +208,25 @@ paths:
       - $ref: '#/components/parameters/MeetingId'
     get:
       operationId: getParticipation
-      summary: Получить собственное разрешение выступить и руки для ведущего
+      summary: Получить собственное состояние, поднятые руки и список для владельца
       description: >-
-        Только live, с обычной проверкой доступа к встрече и наличием собственной
-        строки участника после успешного join. Отсутствие участия — 403.
-        is_host вычисляется по владельцу встречи, а не только по роли API JWT.
-        self содержит только состояние вызывающего пользователя; для ведущего
-        can_publish=true независимо от сохранённого разрешения участника.
-        В conference can_publish=true для всех присоединившихся, pending_hands отсутствует.
-        pending_hands возвращается только ведущему и содержит только поднятые,
-        ещё не одобренные руки других участников; у зрителей поле отсутствует.
-        Непустой user_id или иной query-параметр не меняет вызывающего пользователя.
-        Ответ не выдаёт LiveKit JWT: для выступления нужен новый POST join со
-        значением speaker. Клиент опрашивает REST только во время звонка;
-        одобрение не включает устройства и не разрывает соединение зрителя.
-        Ответ Cache-Control: no-store.
+        Только live, с обычной проверкой доступа и собственной строкой с join_id
+        после успешного join; первый GET может опередить подтверждение ACTIVE от SFU.
+        Отсутствие участия — 403. is_host требует проверенного организатора и владельца.
+        self содержит только user_id и hand_raised вызывающего пользователя.
+        raised_hands видны всем независимо от разрешений, включая собственную руку
+        и руку владельца. Руки не дают прав и не требуются для изменения прав.
+        Только владельцу обязательно возвращается participants с остальными
+        подтверждёнными участниками, в том числе без медиадорожек: user_id,
+        participant_sid, permissions и pending. pending означает, что применённая
+        ревизия меньше желаемой. Активны только SID с last_seen_at строго новее now()-15 с.
+        Оба списка сортируются по user_id, пустые списки — []; ошибка чтения не отдаёт
+        частичный список. Гость не получает чужие права, JWT, join_id или адреса.
+        Query-параметры не меняют вызывающего пользователя. Клиент опрашивает REST
+        только во время звонка. Ответ Cache-Control: no-store.
       responses:
         '200':
-          description: Собственное состояние и, только для ведущего, ожидающие руки
+          description: Собственное состояние, поднятые руки и, только для владельца, права остальных
           headers:
             Cache-Control:
               schema:
@@ -236,7 +247,10 @@ paths:
     put:
       operationId: raiseHand
       summary: Поднять собственную руку
-      description: Идемпотентно; только участник активной встречи, user_id берётся из API JWT.
+      description: >-
+        Идемпотентно; каждый участник live, включая владельца, с собственной строкой
+        с join_id после успешного join. user_id берётся из API JWT; доступные источники
+        не ограничивают руку и рука не даёт прав публикации.
       responses:
         '200':
           description: Рука поднята
@@ -249,12 +263,15 @@ paths:
     delete:
       operationId: lowerHand
       summary: Опустить собственную руку
+      description: >-
+        Каждый участник live, включая владельца, с собственной строкой с join_id.
+        Руку опускает сам участник или новый ручной join, но не изменение прав.
       responses:
         '204':
           description: Рука опущена, включая повторный запрос
         default:
           $ref: '#/components/responses/Error'
-  /meetings/{meeting_id}/participants/{user_id}/approve:
+  /meetings/{meeting_id}/participants/{user_id}/permissions:
     parameters:
       - $ref: '#/components/parameters/MeetingId'
       - name: user_id
@@ -262,16 +279,68 @@ paths:
         required: true
         schema:
           $ref: ../../../contracts/schemas/common.schema.json#/$defs/id
-    post:
-      operationId: approveSpeaker
-      summary: Одобрить выступление зрителя
+    patch:
+      operationId: setPermission
+      summary: Изменить одно право публикации текущего участника
       description: >-
-        Только ведущий. Сохраняет разрешение canPublish для целевого участника и опускает
-        его руку. Повтор идемпотентен. Участник получает новый Origin JWT собственным
-        POST join с role=speaker; токен участника ведущему не возвращается.
+        Только проверенный организатор-владелец и только live; не себе и не служебной
+        идентичности. participant_sid должен совпадать с подтверждённым текущим SID
+        адресата с last_seen_at строго новее now()-15 с. Тело задаёт ровно один source
+        и обязательный boolean allowed, включая false; null, пропуск и лишние поля запрещены.
+        Повтор того же значения идемпотентен; изменение увеличивает ревизию.
+        После commit API немедленно отправляет полный снимок на последнюю подтверждённую
+        ноду адресата, без выбора нового маршрута, нового JWT, join или смены соединения.
+        Разрешение только разблокирует самостоятельное включение источника; запрет прекращает
+        передачу этого источника. Подписки и рука не меняются.
+        Только ok от SFU и фиксация подтверждения для тех же join_id, SID и ревизии дают 204.
+        Сменившийся вход или ревизия после ответа — 409, перечитать список.
+        Потерянный ответ, denied после commit или ошибка фиксации подтверждения — 202:
+        желаемые права уже сохранены, следующая sync доставит их; отката прав нет.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: schemas/rest.schema.json#/$defs/set_permission
       responses:
         '204':
-          description: Разрешение сохранено
+          description: Желаемые права сохранены и применение текущему SID подтверждено
+        '202':
+          description: Права сохранены, подтверждение применения ожидается
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/permission_pending
+        '400':
+          description: Неверное тело, источник, SID или лишние поля — invalid_request
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '403':
+          description: Вызывающий не владелец или изменяет собственные права
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '404':
+          description: Встреча невидима или адресат отсутствует
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '409':
+          description: Встреча не live, SID исчез или заменён, либо вход или ревизия изменились
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '503':
+          description: Ошибка SQL до commit — dependency_unavailable, команда SFU не отправлена
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
         default:
           $ref: '#/components/responses/Error'
   /meetings/{meeting_id}/recording:

@@ -2,7 +2,7 @@ asyncapi: 3.0.0
 x-owner: api
 info:
   title: NATS-контракты автономной ВКС
-  version: 1.0.0
+  version: 2.0.0
   description: >-
     JSON UTF-8. Этап 2 использует KV nodes и room_routes; этап 3 добавляет
     Core-команды и статусы Go Media Recorder на Origin и двунаправленного Bridge на Edge.
@@ -109,6 +109,56 @@ channels:
         type: string
         enum: [ok, denied]
       description: Ровно ASCII-байты ok или denied без кавычек, JSON и перевода строки.
+  permissionSync:
+    address: permissions.{node_id}.sync
+    description: >-
+      Core request SFU → API сразу при ACTIVE и раз в 5 с, таймаут 1 с.
+      API сверяет текущие live, meeting_id, user_id, node_id, join_id и SID,
+      подтверждает присутствие независимо от дорожек и срока REST-пропуска.
+      UTC RFC3339Nano, возраст запроса строго менее 1 с, без будущего времени.
+      Неизвестные/повторные ключи, null, неверные ID/SID и размер свыше 4096 байт
+      отклоняются. Ошибка БД не подменяется отзывом denied.
+    parameters:
+      node_id:
+        description: Настроенная нода SFU; один токен common id
+    messages:
+      sync:
+        $ref: '#/components/messages/PermissionSync'
+    x-transport: core
+    x-publisher: audio-{node_id}
+    x-consumer: api
+    x-queue-group: meeting-permissions
+    x-reply:
+      contentType: application/json
+      schema:
+        oneOf:
+          - $ref: schemas/permissions.schema.json#/$defs/snapshot
+          - type: string
+            const: denied
+      description: Снимок JSON либо точные ASCII-байты denied без кавычек и перевода строки.
+  permissionSet:
+    address: permissions.{node_id}.set
+    description: >-
+      Немедленный Core request API → текущая подтверждённая нода участника
+      после SQL commit; таймаут 1 с. Узел сериализует применение со sync и
+      истечением срока; ok только после применения текущему SID, включая
+      идемпотентный повтор. Разрешение не включает устройство автоматически.
+      JWT, новые входы, маршрутизация и второе соединение не используются.
+    parameters:
+      node_id:
+        description: Последняя подтверждённая нода адресата, не нода владельца
+    messages:
+      snapshot:
+        $ref: '#/components/messages/PermissionSnapshot'
+    x-transport: core
+    x-publisher: api
+    x-consumer: audio-{node_id}
+    x-reply:
+      contentType: text/plain
+      schema:
+        type: string
+        enum: [ok, denied]
+      description: Ровно ASCII-байты ok или denied без кавычек, JSON и перевода строки.
   recorderCommand:
     address: recorder.{node_id}.cmd
     parameters:
@@ -176,6 +226,14 @@ components:
       x-owner: api
       payload:
         $ref: schemas/audio.schema.json#/$defs/grant
+    PermissionSync:
+      x-owner: audio-{node_id}
+      payload:
+        $ref: schemas/permissions.schema.json#/$defs/sync
+    PermissionSnapshot:
+      x-owner: api
+      payload:
+        $ref: schemas/permissions.schema.json#/$defs/snapshot
     RecorderCommand:
       x-owner: api
       payload:
@@ -230,7 +288,10 @@ x-jetstream:
     - Воркеры продлевают AckWait через InProgress до истечения 120 с; API при долгом импорте S3 продлевает свой AckWait до истечения 60 с.
     - Воркер сохраняет S3-объект до публикации следующего события, его PubAck — до Ack входного сообщения. ASR и AI не записывают PostgreSQL.
     - Только воркеры после третьей ошибки сначала получают PubAck meetings.dlq, затем Term исходного сообщения; API DLQ не публикует и не перепубликует.
-    - API валидирует S3-объект и соответствие meeting_id, scenario, ревизий, ключа и segment_count; commit результата, состояния и event_id в PostgreSQL выполняется до Ack.
+    - API валидирует S3-объект и соответствие meeting_id, ревизий, ключа и segment_count; commit результата, состояния и event_id в PostgreSQL выполняется до Ack.
+    - Новые команды Recorder, манифесты, S3-транскрипты, отчёты и события recorded/transcribed/analyzed/dlq имеют version=2 без scenario; source_event в DLQ также версии 2. meetings.media_ready и статусы Recorder сохраняют version=1.
+    - Совместная работа старого и нового форматов не поддерживается. До миграции закрыть новые входы, завершить встречи и принять подтверждения записи прежним стеком, затем остановить писателей и сохранить БД, spool и границу JetStream. Незавершённую запись или PublishedAt без Seq восстановить прежним стеком, не имитировать успех.
+    - Завершённые старые журналы, S3-объекты, события, SQL-история DLQ и результаты остаются архивом прежней версии без перезаписи, удаления, повторной обработки или новых событий от их имени. Обновлённые ACL, обе SFU, API, Recorder и web запускаются вместе после миграции; новые встречи получают новые ID.
     - Повтор event_id после commit подтверждается без повторных изменений; меньшие ревизии не перезаписывают новые, ошибочные или непрочитанные результаты не получают успешный Ack.
     - API max_deliver=-1 не ограничивает число повторных доставок при сбоях S3/PostgreSQL только в пределах хранения MEETINGS (7 суток), а не бессрочно; DLQ также сохраняется транзакционно до Ack, не откатывает более новые готовые результаты.
     - Recorder использует recording_id как event_id и Nats-Msg-Id meetings.recorded; после завершения S3 raw/manifest получает PubAck с stream=MEETINGS и положительным seq, только затем публикует Core recorded со stream_seq=seq.
@@ -247,8 +308,9 @@ x-recorder:
   start_lease_seconds: 10
   x-rules:
     - API задаёт постоянный recording_id (UUID, одновременно event_id) только новым встречам; старые встречи v3 без идентификатора записи не запускаются задним числом.
-    - Команда version=1 обязательно содержит meeting_id, node_id, recording_id, scenario, started_at, action, issued_at. started_at берётся из SQL и сериализуется в UTC RFC 3339; его нельзя заменять временем подключения Recorder.
-    - Только start содержит token, только stop содержит ended_at из SQL в UTC RFC 3339; ended_at >= started_at. Повторы не меняют идентичность, scenario, started_at и ended_at.
+    - Команда version=2 обязательно содержит meeting_id, node_id, recording_id, started_at, action, issued_at; прежний scenario запрещён. started_at берётся из SQL и сериализуется в UTC RFC 3339; его нельзя заменять временем подключения Recorder.
+    - Только start содержит token, только stop содержит ended_at из SQL в UTC RFC 3339; ended_at >= started_at. Повторы не меняют идентичность, started_at и ended_at.
+    - Журнал state.json имеет version=2; версия проверяется до сопоставления записи. Неверный или старый журнал вызывает отказ, а не создание новой записи поверх прежней; recorded и failed остаются терминальными.
     - API повторяет актуальную команду раз в 1 с с новым issued_at; start при необходимости получает новый короткий LiveKit JWT. JWT разрешает только подписку в комнате meeting_id на Origin, hidden=true, recorder=true, canSubscribe=true, canPublish=false, canPublishData=false; служебный sub содержит ':' и недоступен пользовательским ID API.
     - JWT остаётся только в памяти и Core start; запрещены JWT в логах, JetStream, KV и файлах. Ошибки и статусы не содержат JWT.
     - Recorder сверяет subject, node_id своего Origin и неизменные метаданные записи; принимает команду только при 0 <= now-issued_at < 10 с. Будущая или устаревшая команда не продлевает lease и не вызывает побочных эффектов.
@@ -285,7 +347,7 @@ x-audio:
     payload:
       $ref: schemas/audio.schema.json#/$defs/slots
   x-rules:
-    - Join всегда содержит audio_mode=native; API сохраняет проверки speaker/viewer и webinar/conference.
+    - Единый join принимает только {}; ответ всегда содержит audio_mode=native. Аудиоразрешение управляет только прослушиванием Top-5, не публикацией источников.
     - POST /audio содержит node_id последнего успешного join и participant_sid текущего room.localParticipant.sid. API проверяет live, доступ и факт join.
     - 'API отправляет audio.<node_id>.grant с UTC-секундами и lease ровно 15 с. Только exact ok даёт REST {audio_mode: native, expires_at: RFC3339 UTC} без token; denied даёт 403, timeout/ошибка/неизвестный ответ — 503.'
     - SFU принимает grant только для текущего участника с совпадением node_id, meeting_id, user_id и participant_sid. Просроченный, будущий или чужой SID отклоняется; повторы идемпотентны, старое разрешение не продлевает новое.
@@ -326,7 +388,7 @@ x-s3:
   x-rules:
     - В JSON-объекте revision равен transcript_revision или report_revision соответствующего события и положительному числу в ключе.
     - Ревизии монотонны в пределах встречи и вида артефакта; новая ревизия получает новый ключ. Опубликованные объекты неизменяемы.
-    - AI читает полный S3-транскрипт по transcript_key и scenario события, а не REST или PostgreSQL.
+    - AI читает полный S3-транскрипт по transcript_key события, а не REST или PostgreSQL. Отчёт имеет единый content с обязательными массивами topics, questions и quotes; вопросы и цитаты подтверждаются исходным транскриптом, пустые массивы допустимы.
     - API — единственный владелец PostgreSQL и миграций, импортирует результат после валидации из S3; воркеры не подключаются к БД.
 x-kv:
   nodes:

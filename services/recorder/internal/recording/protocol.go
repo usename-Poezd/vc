@@ -24,7 +24,6 @@ type command struct {
 	identity
 	Version  int       `json:"version"`
 	Action   string    `json:"action"`
-	Scenario string    `json:"scenario"`
 	Started  time.Time `json:"started_at"`
 	Issued   time.Time `json:"issued_at"`
 
@@ -45,14 +44,13 @@ type event struct {
 	Type     string    `json:"type"`
 	ID       string    `json:"event_id"`
 	Meeting  string    `json:"meeting_id"`
-	Scenario string    `json:"scenario"`
 	Occurred time.Time `json:"occurred_at"`
 	Key      string    `json:"manifest_key"`
 }
 
 type manifest struct {
+	Version  int       `json:"version"`
 	Meeting  string    `json:"meeting_id"`
-	Scenario string    `json:"scenario"`
 	Started  time.Time `json:"started_at"`
 	Duration int64     `json:"duration_ms"`
 	Tracks   []track   `json:"tracks"`
@@ -86,7 +84,7 @@ func parse(data []byte, node string, now time.Time) (command, bool) {
 	fields := map[string]any{
 		"version": &c.Version, "meeting_id": &c.Meeting, "recording_id": &c.ID,
 		"node_id": &c.Node, "issued_at": &c.Issued, "started_at": &c.Started,
-		"scenario": &c.Scenario, "action": &c.Action, "token": &c.Token, "ended_at": &c.Ended,
+		"action": &c.Action, "token": &c.Token, "ended_at": &c.Ended,
 	}
 	for d.More() {
 		key, err := d.Token()
@@ -101,10 +99,7 @@ func parse(data []byte, node string, now time.Time) (command, bool) {
 	}
 
 	id, err := uuid.Parse(c.ID)
-	if err != nil || id.String() != c.ID || c.Version != 1 || c.Node != node || !validID.MatchString(c.Meeting) {
-		return c, false
-	}
-	if c.Scenario != "lecture" && c.Scenario != "hr_interview" {
+	if err != nil || id.String() != c.ID || c.Version != 2 || c.Node != node || !validID.MatchString(c.Meeting) {
 		return c, false
 	}
 

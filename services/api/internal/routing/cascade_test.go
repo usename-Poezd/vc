@@ -84,11 +84,8 @@ func TestCascadeThresholdReadyGateAndAdditionalCapacity(t *testing.T) {
 	if first.Node != "edge-a" || first.UpstreamNode != "origin-a" || first.Operation != "start" || first.Generation != 1 {
 		t.Fatalf("wrong initial placement: %+v", first)
 	}
-	for _, speaker := range []bool{false, true} {
-		n, err := r.Select(context.Background(), "meeting", speaker)
-		if err != nil || n.ID != "origin-a" {
-			t.Fatal("unconfirmed Edge received a participant")
-		}
+	if n, err := r.Select(context.Background(), "meeting"); err != nil || n.ID != "origin-a" {
+		t.Fatal("unconfirmed Edge received a participant")
 	}
 
 	reconcileBridge(t, c, true)
@@ -96,13 +93,9 @@ func TestCascadeThresholdReadyGateAndAdditionalCapacity(t *testing.T) {
 		t.Fatal("lost Core delivery created another command or Edge")
 	}
 	ackBridge(t, r, storedRoute(t, r, store).Edges[0], "ready")
-	viewer, err := r.Select(context.Background(), "meeting", false)
+	viewer, err := r.Select(context.Background(), "meeting")
 	if err != nil || viewer.ID != "edge-a" {
 		t.Fatalf("ready Edge not selected: %+v %v", viewer, err)
-	}
-	speaker, err := r.Select(context.Background(), "meeting", true)
-	if err != nil || speaker.ID != "origin-a" {
-		t.Fatal("speaker left the Origin")
 	}
 
 	r.nodes["edge-a"] = healthy("edge-a", "edge", 70)
@@ -214,7 +207,7 @@ func TestCascadeProactivelyRecoversAPIRestartAndFailedSession(t *testing.T) {
 	if len(*sent) != 1 || (*sent)[0].Command != commandID || (*sent)[0].Generation != 1 {
 		t.Fatal("API restart did not resend existing intent without a viewer")
 	}
-	n, err := r.Select(context.Background(), "meeting", false)
+	n, err := r.Select(context.Background(), "meeting")
 	if err != nil || n.ID != "origin-a" {
 		t.Fatal("API restart trusted persisted ready")
 	}
@@ -269,7 +262,7 @@ func TestCascadeStopSurvivesPublishFailureAndAPIRestart(t *testing.T) {
 	if stopping.Generation != 2 || stopping.Command == commandID || stopping.State != "stopped" || stopping.Instance != "" {
 		t.Fatal("stop was not durably fenced before publication")
 	}
-	n, err := r.Select(context.Background(), "meeting", false)
+	n, err := r.Select(context.Background(), "meeting")
 	if err != nil || n.ID != "origin-a" {
 		t.Fatal("stopped intent retained its old assignment")
 	}

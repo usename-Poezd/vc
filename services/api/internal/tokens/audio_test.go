@@ -35,50 +35,37 @@ func (b *audioBroker) RequestWithContext(ctx context.Context, subject string, da
 
 type placementRoutes struct {
 	RoutePlanner
-	originOnly bool
 }
 
-func (r *placementRoutes) Select(_ context.Context, _ string, originOnly bool) (routing.Node, error) {
-	r.originOnly = originOnly
-	if originOnly {
-		return routing.Node{ID: "origin", URL: "ws://origin"}, nil
-	}
+func (r *placementRoutes) Select(_ context.Context, _ string) (routing.Node, error) {
 	return routing.Node{ID: "edge", URL: "ws://edge"}, nil
 }
 
-func TestConferenceSpeakerCanUseEdgeWithoutLosingPublishGrants(t *testing.T) {
-	for _, tc := range []struct {
-		name, mode string
-		speaker    bool
-		wantNode   string
-	}{
-		{"conference speaker", "conference", true, "edge"},
-		{"conference viewer", "conference", false, "edge"},
-		{"webinar speaker", "webinar", true, "origin"},
-		{"webinar viewer", "webinar", false, "edge"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			routes := &placementRoutes{}
-			p := Placement{RoutePlanner: routes, Keys: map[string]LiveKitKey{
-				"origin": {"origin-key", []byte("origin secret")}, "edge": {"edge-key", []byte("edge secret")},
-			}}
-			conn, err := p.Join(context.Background(), "meeting", "user", tc.speaker, tc.mode)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if conn.NodeID != tc.wantNode || conn.CanPublish != tc.speaker {
-				t.Fatal("conference routing changed the user's publishing role")
-			}
-			key := p.Keys[tc.wantNode]
-			token, err := jwt.Parse(conn.Token, func(*jwt.Token) (any, error) { return key.Secret, nil },
-				jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer(key.APIKey), jwt.WithSubject("user"))
-			if err != nil {
-				t.Fatal("connection JWT was not signed by selected SFU")
-			}
-			video := token.Claims.(jwt.MapClaims)["video"].(map[string]any)
-			if video["canPublish"] != tc.speaker || video["canSubscribe"] != true || video["canPublishData"] != false {
-				t.Fatal("ordinary participant received unsafe grants")
-			}
-		})
+func TestJoinUsesEdgeWithClosedSessionBoundGrants(t *testing.T) {
+	routes := &placementRoutes{}
+	p := Placement{RoutePlanner: routes, Keys: map[string]LiveKitKey{
+		"origin": {"origin-key", []byte("origin secret")}, "edge": {"edge-key", []byte("edge secret")},
+	}}
+	conn, err := p.Join(context.Background(), "meeting", "user", "join_123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if conn.NodeID != "edge" {
+		t.Fatal("participant did not use the shared route")
+	}
+	key := p.Keys["edge"]
+	token, err := jwt.Parse(conn.Token, func(*jwt.Token) (any, error) { return key.Secret, nil },
+		jwt.WithValidMethods([]string{"HS256"}), jwt.WithIssuer(key.APIKey), jwt.WithSubject("user"))
+	if err != nil {
+		t.Fatal("connection JWT was not signed by selected SFU")
+	}
+	claims := token.Claims.(jwt.MapClaims)
+	video := claims["video"].(map[string]any)
+	if video["canPublish"] != false || video["canSubscribe"] != true || video["canPublishData"] != false || video["canUpdateOwnMetadata"] != false {
+		t.Fatal("ordinary participant received unsafe grants")
+	}
+	attributes := claims["attributes"].(map[string]any)
+	if len(attributes) != 1 || attributes["vks_join_id"] != "join_123" {
+		t.Fatal("JWT lost its session binding")
 	}
 }

@@ -3,10 +3,10 @@
   "title": "Итоговый манифест поканальной записи",
   "x-owner": "recorder",
   "type": "object", "additionalProperties": false,
-  "required": ["meeting_id", "scenario", "started_at", "duration_ms", "tracks"],
+  "required": ["version", "meeting_id", "started_at", "duration_ms", "tracks"],
   "properties": {
+    "version": {"const": 2},
     "meeting_id": {"$ref": "common.schema.json#/$defs/id"},
-    "scenario": {"$ref": "common.schema.json#/$defs/scenario"},
     "started_at": {"$ref": "common.schema.json#/$defs/timestamp"},
     "duration_ms": {"type": "integer", "minimum": 0},
     "tracks": {"type": "array", "items": {"$ref": "#/$defs/track"}, "description": "Каждое переподключение создаёт отдельный сегмент. Разрешены два логических видеоканала: экран и камера; одновременно не более одного каждого вида. Число сегментов после переподключений не ограничивается двумя. Пустая встреча допустима; временное перекрытие каналов контролирует рекордер."}

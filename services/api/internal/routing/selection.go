@@ -5,11 +5,11 @@ import (
 )
 
 // selectRoute и помощники выбора вызываются под блокировкой чтения реестра.
-func (r *Router) selectRoute(v route, speaker bool, now time.Time) (Node, error) {
+func (r *Router) selectRoute(v route, originOnly bool, now time.Time) (Node, error) {
 	origin, originExists := r.nodes[v.Origin]
 	originOK := originExists && origin.Role == "origin" && r.usable(origin, now)
 
-	if speaker {
+	if originOnly {
 		if originOK {
 			return Node{ID: origin.ID, URL: origin.URL}, nil
 		}
@@ -33,36 +33,16 @@ func (r *Router) selectRoute(v route, speaker bool, now time.Time) (Node, error)
 }
 
 func (r *Router) bestEdge(v *route, originOK bool, now time.Time) nodeRecord {
-	byID := make(map[string]edge, len(v.Edges))
-	for _, e := range v.Edges {
-		byID[e.Node] = e
-	}
-
-	// Сохранённый граф уже проверен на циклы. Кешируем доступность цепочек,
-	// чтобы не обходить общих предков повторно.
-	eligible := map[string]bool{v.Origin: originOK}
-	known := map[string]bool{v.Origin: true}
-
 	var best nodeRecord
+	if !originOK {
+		return best
+	}
 	for _, e := range v.Edges {
-		current := e.Node
-		var path []string
-		for !known[current] {
-			path = append(path, current)
-			current = byID[current].Upstream
+		if e.Upstream != v.Origin {
+			continue
 		}
-
-		upstreamOK := eligible[current]
-		for i := len(path) - 1; i >= 0; i-- {
-			id := path[i]
-			n, exists := r.nodes[id]
-			upstreamOK = upstreamOK && exists && n.Role == "edge" && r.usable(n, now) && r.edgeReady(v.Meeting, byID[id], now)
-			known[id] = true
-			eligible[id] = upstreamOK
-		}
-
-		n := r.nodes[e.Node]
-		if eligible[e.Node] && better(n, best) {
+		n, exists := r.nodes[e.Node]
+		if exists && n.Role == "edge" && r.usable(n, now) && r.edgeReady(v.Meeting, e, now) && better(n, best) {
 			best = n
 		}
 	}

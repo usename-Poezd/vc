@@ -68,7 +68,7 @@ func New(db *pgxpool.Pool, placement Placement, authenticate func(*http.Request)
 	mux.HandleFunc("GET /v1/meetings/{meeting_id}/participation", h.wrap(h.participation))
 	mux.HandleFunc("PUT /v1/meetings/{meeting_id}/hand", h.wrap(h.hand(true)))
 	mux.HandleFunc("DELETE /v1/meetings/{meeting_id}/hand", h.wrap(h.hand(false)))
-	mux.HandleFunc("POST /v1/meetings/{meeting_id}/participants/{user_id}/approve", h.wrap(h.approve))
+	mux.HandleFunc("PATCH /v1/meetings/{meeting_id}/participants/{user_id}/permissions", h.wrap(h.setPermission))
 
 	return mux
 }

@@ -18,25 +18,25 @@ type LiveKitKey struct {
 // RoutePlanner проверяет доступность маршрута перед выдачей подключения.
 type RoutePlanner interface {
 	Start(context.Context, string) (string, error)
-	Select(context.Context, string, bool) (routing.Node, error)
+	Select(context.Context, string) (routing.Node, error)
 }
 
 // Placement связывает выбор маршрута с выдачей токена для конкретной ноды.
 // Список доверенных нод и их ключи задаёт оператор, а не телеметрия агента.
 type Placement struct {
 	RoutePlanner
-	Keys        map[string]LiveKitKey
-	AudioNATS   CorePublisher
+	Keys      map[string]LiveKitKey
+	AudioNATS CorePublisher
 }
 
-// Join повторно проверяет маршрут при каждом входе, в том числе после смены роли.
-func (p Placement) Join(ctx context.Context, meetingID, userID string, speaker bool, mode string) (meetings.Connection, error) {
-	node, err := p.Select(ctx, meetingID, speaker && mode != "conference")
+// Join повторно проверяет маршрут при каждом ручном входе.
+func (p Placement) Join(ctx context.Context, meetingID, userID, joinID string) (meetings.Connection, error) {
+	node, err := p.Select(ctx, meetingID)
 	if err != nil {
 		return meetings.Connection{}, err
 	}
 
-	connection, err := p.Keys[node.ID].connection(node, meetingID, userID, speaker)
+	connection, err := p.Keys[node.ID].connection(node, meetingID, userID, joinID)
 	if err == nil {
 		connection.AudioMode = "native"
 	}
@@ -89,25 +89,26 @@ func (k LiveKitKey) BridgeToken(room, edgeID string, now time.Time) (string, err
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(k.Secret)
 }
 
-func (k LiveKitKey) connection(node routing.Node, room, user string, publish bool) (meetings.Connection, error) {
+func (k LiveKitKey) connection(node routing.Node, room, user, joinID string) (meetings.Connection, error) {
 	// В JWT время задаётся в секундах. Вернём клиенту ту же границу без долей секунды.
 	now := time.Now().UTC().Truncate(time.Second)
 	expires := now.Add(time.Minute)
 
 	claims := jwt.MapClaims{
-		"iss": k.APIKey,
-		"sub": user,
-		"nbf": now.Unix(),
-		"exp": expires.Unix(),
+		"iss":        k.APIKey,
+		"sub":        user,
+		"nbf":        now.Unix(),
+		"exp":        expires.Unix(),
+		"attributes": jwt.MapClaims{"vks_join_id": joinID},
 		"video": jwt.MapClaims{
 			"room":         room,
 			"roomJoin":     true,
 			"canSubscribe": true,
 
-			// Пропущенное разрешение LiveKit может считать выданным.
-			// Для зрителя важно передать именно false.
-			"canPublish":     publish,
-			"canPublishData": false,
+			// Публикация закрыта до подтверждения текущей сессии SFU.
+			"canPublish":           false,
+			"canPublishData":       false,
+			"canUpdateOwnMetadata": false,
 		},
 	}
 
@@ -117,12 +118,11 @@ func (k LiveKitKey) connection(node routing.Node, room, user string, publish boo
 	}
 
 	return meetings.Connection{
-		MeetingID:  room,
-		RoomName:   room,
-		NodeID:     node.ID,
-		WSURL:      node.URL,
-		Token:      token,
-		ExpiresAt:  expires,
-		CanPublish: publish,
+		MeetingID: room,
+		RoomName:  room,
+		NodeID:    node.ID,
+		WSURL:     node.URL,
+		Token:     token,
+		ExpiresAt: expires,
 	}, nil
 }

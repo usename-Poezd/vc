@@ -3,9 +3,15 @@
   "description": "Межсервисные семантические примеры, не JSON Schema-тесты. event_case и artifact_case ссылаются по name на cases.json рядом с этим файлом. Сначала взять instance указанного случая, затем применить event_patch/artifact_patch как JSON Merge Patch (RFC 7396); ключи, не указанные в patch, сохраняются, массивы заменяются целиком. Полученные event и artifact должны проходить структурные схемы из cases.json; valid задаёт ожидаемый результат дополнительных проверок потребителя, reason объясняет правило. object_key — фактический Key запроса S3 в бакете recordings; если он отсутствует, Key выводится из логического ключа события удалением ровно начального recordings/. Эти сравнения полей, таймкодов и содержимого не выражаются стандартным Draft 2020-12.",
   "cases": [
     {
-      "name": "accept-full-transcript", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 1}, "object_key": "mtg_9f2a1c/transcripts/1.json", "valid": true,
-      "reason": "Идентификатор, сценарий, ревизия, число сегментов и логический/фактический ключ совпадают."
+      "name": "accept-full-transcript",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 1
+      },
+      "object_key": "mtg_9f2a1c/transcripts/1.json",
+      "valid": true,
+      "reason": "Идентификатор, ревизия, число сегментов и логический/фактический ключ совпадают."
     },
     {
       "name": "accept-silence", "event_case": "transcribed-silence", "artifact_case": "s3-transcript-silence",
@@ -13,73 +19,228 @@
       "reason": "Пустой полный транскрипт — успешный результат, segment_count=0."
     },
     {
-      "name": "accept-scenario-report", "event_case": "analyzed-lecture", "artifact_case": "s3-report-lecture",
-      "object_key": "mtg_lecture/reports/2.json", "valid": true,
-      "reason": "report_revision события равен revision объекта и номеру ключа; transcript_revision и scenario совпадают."
+      "name": "accept-meeting-report",
+      "event_case": "analyzed-meeting",
+      "artifact_case": "s3-report-meeting",
+      "object_key": "mtg_lecture/reports/2.json",
+      "valid": true,
+      "reason": "report_revision события равен revision объекта и номеру ключа; transcript_revision и meeting_id совпадают."
     },
     {
-      "name": "reject-segment-count-mismatch", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "valid": false, "reason": "segment_count=234, но массив содержит один сегмент; частичный импорт недопустим."
+      "name": "reject-segment-count-mismatch",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "valid": false,
+      "reason": "segment_count=234, но массив содержит один сегмент; частичный импорт недопустим."
     },
     {
-      "name": "reject-artifact-meeting-mismatch", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 1}, "artifact_patch": {"meeting_id": "mtg_other"}, "valid": false,
+      "name": "reject-artifact-meeting-mismatch",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 1
+      },
+      "artifact_patch": {
+        "meeting_id": "mtg_other"
+      },
+      "valid": false,
       "reason": "Нельзя импортировать объект другой встречи, даже если его структура валидна."
     },
     {
-      "name": "reject-artifact-scenario-mismatch", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 1}, "artifact_patch": {"scenario": "lecture"}, "valid": false,
-      "reason": "Сценарий объекта обязан совпадать с событием и исходной встречей."
-    },
-    {
-      "name": "reject-transcript-revision-mismatch", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 1}, "artifact_patch": {"revision": 2}, "valid": false,
+      "name": "reject-transcript-revision-mismatch",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 1
+      },
+      "artifact_patch": {
+        "revision": 2
+      },
+      "valid": false,
       "reason": "transcript_revision=1 и ключ /1.json не соответствуют revision=2 объекта."
     },
     {
-      "name": "reject-transcript-key-revision-mismatch", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 1, "transcript_key": "recordings/mtg_9f2a1c/transcripts/2.json"}, "valid": false,
+      "name": "reject-transcript-key-revision-mismatch",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 1,
+        "transcript_key": "recordings/mtg_9f2a1c/transcripts/2.json"
+      },
+      "valid": false,
       "reason": "Ключ структурно допустим, но его ревизия не соответствует событию и объекту."
     },
     {
-      "name": "reject-key-meeting-mismatch", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 1, "transcript_key": "recordings/mtg_other/transcripts/1.json"}, "valid": false,
+      "name": "reject-key-meeting-mismatch",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 1,
+        "transcript_key": "recordings/mtg_other/transcripts/1.json"
+      },
+      "valid": false,
       "reason": "Встреча в логическом ключе обязана совпадать с meeting_id."
     },
     {
-      "name": "reject-bucket-in-object-key", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 1}, "object_key": "recordings/mtg_9f2a1c/transcripts/1.json", "valid": false,
+      "name": "reject-bucket-in-object-key",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 1
+      },
+      "object_key": "recordings/mtg_9f2a1c/transcripts/1.json",
+      "valid": false,
       "reason": "В S3 Key не должно быть начального recordings/; это имя бакета."
     },
     {
-      "name": "reject-inverted-segment-time", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 1}, "artifact_patch": {"segments": [{"segment_id": "seg_001", "user_id": "u_cand_2", "display_name": "Иван (Кандидат)", "start_ms": 51200, "end_ms": 48500, "text": "Я использовал Go для обработки событий."}]},
-      "valid": false, "reason": "Неотрицательные таймкоды всё равно обязаны удовлетворять end_ms >= start_ms."
+      "name": "reject-inverted-segment-time",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 1
+      },
+      "artifact_patch": {
+        "segments": [
+          {
+            "segment_id": "seg_001",
+            "user_id": "u_cand_2",
+            "display_name": "Иван (Кандидат)",
+            "start_ms": 51200,
+            "end_ms": 48500,
+            "text": "Я использовал Go для обработки событий."
+          }
+        ]
+      },
+      "valid": false,
+      "reason": "Неотрицательные таймкоды всё равно обязаны удовлетворять end_ms >= start_ms."
     },
     {
-      "name": "reject-duplicate-segment-id", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 2}, "artifact_patch": {"segments": [{"segment_id": "seg_001", "user_id": "u_cand_2", "display_name": "Иван (Кандидат)", "start_ms": 48500, "end_ms": 51200, "text": "Первый ответ."}, {"segment_id": "seg_001", "user_id": "u_cand_2", "display_name": "Иван (Кандидат)", "start_ms": 52000, "end_ms": 53000, "text": "Второй ответ."}]},
-      "valid": false, "reason": "segment_id уникален внутри ревизии, а не только весь JSON сегмента."
+      "name": "reject-duplicate-segment-id",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 2
+      },
+      "artifact_patch": {
+        "segments": [
+          {
+            "segment_id": "seg_001",
+            "user_id": "u_cand_2",
+            "display_name": "Иван (Кандидат)",
+            "start_ms": 48500,
+            "end_ms": 51200,
+            "text": "Первый ответ."
+          },
+          {
+            "segment_id": "seg_001",
+            "user_id": "u_cand_2",
+            "display_name": "Иван (Кандидат)",
+            "start_ms": 52000,
+            "end_ms": 53000,
+            "text": "Второй ответ."
+          }
+        ]
+      },
+      "valid": false,
+      "reason": "segment_id уникален внутри ревизии, а не только весь JSON сегмента."
     },
     {
-      "name": "reject-unsorted-segments", "event_case": "transcribed", "artifact_case": "s3-transcript-interview",
-      "event_patch": {"segment_count": 2}, "artifact_patch": {"segments": [{"segment_id": "seg_002", "user_id": "u_cand_2", "display_name": "Иван (Кандидат)", "start_ms": 52000, "end_ms": 53000, "text": "Второй ответ."}, {"segment_id": "seg_001", "user_id": "u_cand_2", "display_name": "Иван (Кандидат)", "start_ms": 48500, "end_ms": 51200, "text": "Первый ответ."}]},
-      "valid": false, "reason": "Полный транскрипт отсортирован по (start_ms, segment_id)."
+      "name": "reject-unsorted-segments",
+      "event_case": "transcribed",
+      "artifact_case": "s3-transcript-meeting",
+      "event_patch": {
+        "segment_count": 2
+      },
+      "artifact_patch": {
+        "segments": [
+          {
+            "segment_id": "seg_002",
+            "user_id": "u_cand_2",
+            "display_name": "Иван (Кандидат)",
+            "start_ms": 52000,
+            "end_ms": 53000,
+            "text": "Второй ответ."
+          },
+          {
+            "segment_id": "seg_001",
+            "user_id": "u_cand_2",
+            "display_name": "Иван (Кандидат)",
+            "start_ms": 48500,
+            "end_ms": 51200,
+            "text": "Первый ответ."
+          }
+        ]
+      },
+      "valid": false,
+      "reason": "Полный транскрипт отсортирован по (start_ms, segment_id)."
     },
     {
-      "name": "reject-report-revision-mismatch", "event_case": "analyzed-lecture", "artifact_case": "s3-report-lecture",
-      "artifact_patch": {"revision": 3}, "valid": false,
+      "name": "reject-report-revision-mismatch",
+      "event_case": "analyzed-meeting",
+      "artifact_case": "s3-report-meeting",
+      "artifact_patch": {
+        "revision": 3
+      },
+      "valid": false,
       "reason": "report_revision=2 события и ключа не соответствует revision=3 объекта."
     },
     {
-      "name": "reject-report-transcript-mismatch", "event_case": "analyzed-lecture", "artifact_case": "s3-report-lecture",
-      "artifact_patch": {"transcript_revision": 1}, "valid": false,
+      "name": "reject-report-transcript-mismatch",
+      "event_case": "analyzed-meeting",
+      "artifact_case": "s3-report-meeting",
+      "artifact_patch": {
+        "transcript_revision": 1
+      },
+      "valid": false,
       "reason": "Отчёт другой ревизии транскрипта нельзя связать с событием transcript_revision=2."
     },
     {
-      "name": "reject-report-key-revision-mismatch", "event_case": "analyzed-lecture", "artifact_case": "s3-report-lecture",
-      "event_patch": {"report_key": "recordings/mtg_lecture/reports/3.json"}, "valid": false,
+      "name": "reject-report-key-revision-mismatch",
+      "event_case": "analyzed-meeting",
+      "artifact_case": "s3-report-meeting",
+      "event_patch": {
+        "report_key": "recordings/mtg_lecture/reports/3.json"
+      },
+      "valid": false,
       "reason": "Новая ревизия требует согласованного нового ключа, события и объекта."
+    },
+    {
+      "name": "reject-inverted-topic-time",
+      "event_case": "analyzed-meeting",
+      "artifact_case": "s3-report-meeting",
+      "artifact_patch": {
+        "content": {
+          "topics": [
+            {
+              "title": "Тема",
+              "summary": "Обсуждение",
+              "start_ms": 60000,
+              "end_ms": 0
+            }
+          ]
+        }
+      },
+      "valid": false,
+      "reason": "Для каждой темы end_ms >= start_ms."
+    },
+    {
+      "name": "reject-unverified-quote",
+      "event_case": "analyzed",
+      "artifact_case": "s3-report-quotes",
+      "artifact_patch": {
+        "content": {
+          "quotes": [
+            {
+              "user_id": "u_cand_2",
+              "start_ms": 48500,
+              "end_ms": 51200,
+              "text": "Выдуманная цитата."
+            }
+          ]
+        }
+      },
+      "valid": false,
+      "reason": "Текст цитаты должен подтверждаться указанной ревизией исходного транскрипта."
     }
   ]
 }

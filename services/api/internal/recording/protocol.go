@@ -36,7 +36,6 @@ type command struct {
 	Meeting   string `json:"meeting_id"`
 	Node      string `json:"node_id"`
 	Recording string `json:"recording_id"`
-	Scenario  string `json:"scenario"`
 	Started   string `json:"started_at"`
 
 	Action string `json:"action"`
@@ -63,7 +62,6 @@ type recordedEvent struct {
 	Occurred string `json:"occurred_at"`
 
 	Type     string `json:"type"`
-	Scenario string `json:"scenario"`
 	Manifest string `json:"manifest_key"`
 }
 
@@ -162,16 +160,16 @@ func parseStatus(data []byte, subject string, roles map[string]string, now time.
 	return s, nil
 }
 
-func validateEvent(data []byte, s status, scenario string, ended time.Time, now time.Time) error {
+func validateEvent(data []byte, s status, ended time.Time, now time.Time) error {
 	var event recordedEvent
-	if err := decode(data, &event, "version", "event_id", "meeting_id", "occurred_at", "type", "scenario", "manifest_key"); err != nil {
+	if err := decode(data, &event, "version", "event_id", "meeting_id", "occurred_at", "type", "manifest_key"); err != nil {
 		return err
 	}
 
 	occurred, ok := timestamp(event.Occurred)
-	if !ok || occurred.Before(ended) || occurred.After(now) || event.Version != 1 ||
+	if !ok || occurred.Before(ended) || occurred.After(now) || event.Version != 2 ||
 		event.Type != "meetings.recorded" || event.ID != s.Recording || event.Meeting != s.Meeting ||
-		event.Scenario != scenario || event.Manifest != "recordings/"+s.Meeting+"/manifest.json" {
+		event.Manifest != "recordings/"+s.Meeting+"/manifest.json" {
 		return errInvalid
 	}
 

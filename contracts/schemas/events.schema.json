@@ -8,36 +8,36 @@
     "recorded": {
       "x-owner": "recorder",
       "allOf": [{"$ref": "common.schema.json#/$defs/event_meta"}], "type": "object", "unevaluatedProperties": false,
-      "required": ["type", "scenario", "manifest_key"],
-      "properties": {"type": {"const": "meetings.recorded"}, "scenario": {"$ref": "common.schema.json#/$defs/scenario"}, "manifest_key": {"$ref": "common.schema.json#/$defs/manifest_key"}},
+      "required": ["type", "manifest_key"],
+      "properties": {"version": {"const": 2}, "type": {"const": "meetings.recorded"}, "manifest_key": {"$ref": "common.schema.json#/$defs/manifest_key"}},
       "description": "После сохранения raw и манифеста; media и asr читают независимо разными durable consumers."
     },
     "media_ready": {
       "x-owner": "media",
       "allOf": [{"$ref": "common.schema.json#/$defs/event_meta"}], "type": "object", "unevaluatedProperties": false,
       "required": ["type", "media_key", "duration_ms"],
-      "properties": {"type": {"const": "meetings.media_ready"}, "media_key": {"$ref": "common.schema.json#/$defs/media_key"}, "duration_ms": {"type": "integer", "minimum": 0}},
+      "properties": {"version": {"const": 1}, "type": {"const": "meetings.media_ready"}, "media_key": {"$ref": "common.schema.json#/$defs/media_key"}, "duration_ms": {"type": "integer", "minimum": 0}},
       "description": "После успешной загрузки итогового WebM; не ожидает ASR/AI. Не содержит presigned URL."
     },
     "transcribed": {
       "x-owner": "asr",
       "allOf": [{"$ref": "common.schema.json#/$defs/event_meta"}], "type": "object", "unevaluatedProperties": false,
-      "required": ["type", "scenario", "transcript_revision", "segment_count", "transcript_key"],
-      "properties": {"type": {"const": "meetings.transcribed"}, "scenario": {"$ref": "common.schema.json#/$defs/scenario"}, "transcript_revision": {"$ref": "common.schema.json#/$defs/revision"}, "segment_count": {"type": "integer", "minimum": 0}, "transcript_key": {"$ref": "common.schema.json#/$defs/transcript_key"}},
-      "description": "ASR публикует только после успешной записи полного JSON по artifacts.schema.json#/$defs/transcript в RustFS. transcript_key=recordings/<meeting_id>/transcripts/<transcript_revision>.json; идентификатор, сценарий, ревизия и segment_count сверяются с объектом. Нулевое число сегментов допустимо при тишине. AI читает объект из S3, API валидирует и сохраняет в PostgreSQL до Ack; ASR доступа к БД не имеет. Текст и ПДн в NATS не дублируются."
+      "required": ["type", "transcript_revision", "segment_count", "transcript_key"],
+      "properties": {"version": {"const": 2}, "type": {"const": "meetings.transcribed"}, "transcript_revision": {"$ref": "common.schema.json#/$defs/revision"}, "segment_count": {"type": "integer", "minimum": 0}, "transcript_key": {"$ref": "common.schema.json#/$defs/transcript_key"}},
+      "description": "ASR публикует только после успешной записи полного JSON по artifacts.schema.json#/$defs/transcript в RustFS. transcript_key=recordings/<meeting_id>/transcripts/<transcript_revision>.json; идентификатор, ревизия и segment_count сверяются с объектом. Нулевое число сегментов допустимо при тишине. AI читает объект из S3, API валидирует и сохраняет в PostgreSQL до Ack; ASR доступа к БД не имеет. Текст и ПДн в NATS не дублируются."
     },
     "analyzed": {
       "x-owner": "ai",
       "allOf": [{"$ref": "common.schema.json#/$defs/event_meta"}], "type": "object", "unevaluatedProperties": false,
-      "required": ["type", "scenario", "transcript_revision", "report_revision", "report_key"],
-      "properties": {"type": {"const": "meetings.analyzed"}, "scenario": {"$ref": "common.schema.json#/$defs/scenario"}, "transcript_revision": {"$ref": "common.schema.json#/$defs/revision"}, "report_revision": {"$ref": "common.schema.json#/$defs/revision"}, "report_key": {"$ref": "common.schema.json#/$defs/report_key"}},
-      "description": "AI публикует только после успешной записи JSON по artifacts.schema.json#/$defs/report в RustFS. report_key=recordings/<meeting_id>/reports/<report_revision>.json; идентификатор, сценарий и обе ревизии сверяются с объектом. AI читает исходный транскрипт из S3, не обращаясь к PostgreSQL. API сохраняет валидированный отчёт до Ack. Отчёт по старому транскрипту не делает анализ актуальной ревизии готовым; меньшая report_revision не заменяет новую."
+      "required": ["type", "transcript_revision", "report_revision", "report_key"],
+      "properties": {"version": {"const": 2}, "type": {"const": "meetings.analyzed"}, "transcript_revision": {"$ref": "common.schema.json#/$defs/revision"}, "report_revision": {"$ref": "common.schema.json#/$defs/revision"}, "report_key": {"$ref": "common.schema.json#/$defs/report_key"}},
+      "description": "AI публикует только после успешной записи JSON по artifacts.schema.json#/$defs/report в RustFS. report_key=recordings/<meeting_id>/reports/<report_revision>.json; идентификатор и обе ревизии сверяются с объектом. AI читает исходный транскрипт из S3, не обращаясь к PostgreSQL. API сохраняет валидированный отчёт до Ack. Отчёт по старому транскрипту не делает анализ актуальной ревизии готовым; меньшая report_revision не заменяет новую."
     },
     "dlq": {
       "x-owners": {"media": "media", "asr": "asr", "ai": "ai"},
       "type": "object", "unevaluatedProperties": false,
       "required": ["type", "stage", "consumer", "attempts", "source_event", "error"],
-      "properties": {"type": {"const": "meetings.dlq"}, "stage": {"enum": ["media", "asr", "ai"]}, "consumer": {"enum": ["media", "asr", "ai"]}, "attempts": {"const": 3}, "source_event": {"oneOf": [{"$ref": "#/$defs/recorded"}, {"$ref": "#/$defs/transcribed"}]}, "error": {"$ref": "common.schema.json#/$defs/error"}},
+      "properties": {"version": {"const": 2}, "type": {"const": "meetings.dlq"}, "stage": {"enum": ["media", "asr", "ai"]}, "consumer": {"enum": ["media", "asr", "ai"]}, "attempts": {"const": 3}, "source_event": {"oneOf": [{"$ref": "#/$defs/recorded"}, {"$ref": "#/$defs/transcribed"}]}, "error": {"$ref": "common.schema.json#/$defs/error"}},
       "allOf": [
         {"$ref": "common.schema.json#/$defs/event_meta"},
         {"if": {"properties": {"stage": {"const": "media"}}}, "then": {"properties": {"consumer": {"const": "media"}, "source_event": {"$ref": "#/$defs/recorded"}}}},

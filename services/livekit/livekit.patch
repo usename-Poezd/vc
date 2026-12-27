@@ -126,6 +126,15 @@
  	// send track updates to everyone, especially if track was updated by admin
  	r.broadcastParticipantState(p, broadcastOptions{})
  	if r.onParticipantChanged != nil {
+@@ -1297,5 +1329,8 @@
+ 	switch p.State() {
+ 	case livekit.ParticipantInfo_ACTIVE:
++		if session := sessionFor(p); session != nil {
++			session.startPermissions()
++		}
+ 		// subscribe participant to existing published tracks
+ 		r.subscribeToExistingTracks(p, false)
+ 
 --- a/pkg/rtc/participant.go
 +++ b/pkg/rtc/participant.go
 @@ -326,6 +326,7 @@
@@ -136,6 +145,15 @@
  
  	nextSubscribedDataTrackHandle uint16
  
+@@ -993,7 +994,7 @@
+ 
+ 	p.listener().OnParticipantUpdate(p)
+ 
+-	if onClaimsChanged != nil {
++	if onClaimsChanged != nil && grants.Attributes["vks_join_id"] == "" {
+ 		onClaimsChanged(p)
+ 	}
+ 	return true
 @@ -3088,6 +3089,9 @@
  		batchSize := 0
  		var pkts []rtcp.Packet
@@ -146,6 +164,58 @@
  		for _, subTrack := range subscribedTracks {
  			sr := subTrack.DownTrack().CreateSenderReport()
  			chunks := subTrack.DownTrack().CreateSourceDescriptionChunks()
+--- a/pkg/service/roommanager.go
++++ b/pkg/service/roommanager.go
+@@ -1200,6 +1200,11 @@
+ 	}
+ 
+ 	grants := participant.ClaimGrants()
++	if grants.Attributes["vks_join_id"] != "" {
++		grants = grants.Clone()
++		grants.Video.SetCanPublish(false)
++		grants.Video.SetCanPublishSources(nil)
++	}
+ 
+ 	// Preserve the original token's expiry
+ 	validFor := tokenDefaultTTL
+--- /dev/null
++++ b/pkg/service/permissions_test.go
+@@ -0,0 +1,35 @@
++package service
++
++import (
++	"testing"
++
++	"github.com/livekit/livekit-server/pkg/config"
++	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
++	"github.com/livekit/protocol/auth"
++	"github.com/livekit/protocol/livekit"
++	"github.com/stretchr/testify/require"
++)
++
++func TestPermissionRefreshTokenCannotRestorePublication(t *testing.T) {
++	const key, secret = "key", "secret-secret-secret-secret-secret-secret"
++	manager := &RoomManager{config: &config.Config{Keys: map[string]string{key: secret}}}
++	for _, managed := range []bool{false, true} {
++		grants := &auth.ClaimGrants{Video: &auth.VideoGrant{RoomJoin: true}}
++		grants.Video.SetCanPublish(true)
++		grants.Video.SetCanPublishSources([]livekit.TrackSource{livekit.TrackSource_MICROPHONE})
++		if managed { grants.Attributes = map[string]string{"vks_join_id": "join"} }
++		before := grants.Clone()
++		p := &typesfakes.FakeLocalParticipant{}
++		p.APIKeyReturns(key)
++		p.ClaimGrantsReturns(grants)
++		require.NoError(t, manager.refreshToken(p))
++		token, err := auth.ParseAPIToken(p.SendRefreshTokenArgsForCall(0))
++		require.NoError(t, err)
++		_, refreshed, err := token.Verify(secret)
++		require.NoError(t, err)
++		require.Equal(t, !managed, refreshed.Video.GetCanPublish())
++		if managed { require.Empty(t, refreshed.Video.GetCanPublishSources()) }
++		require.Equal(t, before, grants, "signing must not mutate live grants")
++		require.Equal(t, grants.Attributes, refreshed.Attributes)
++	}
++}
 --- a/pkg/sfu/receiver_base.go
 +++ b/pkg/sfu/receiver_base.go
 @@ -150,6 +150,7 @@

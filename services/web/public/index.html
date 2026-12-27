@@ -37,8 +37,13 @@
       <form id="create" hidden>
         <h2>Новая встреча</h2>
         <label>Название<input id="title" required maxlength="256" placeholder="Тема встречи"></label>
-        <label>Режим<select id="mode"><option value="conference">Конференция</option><option value="webinar">Вебинар</option></select></label>
-        <label>Формат<select id="scenario"><option value="lecture">Лекция</option><option value="hr_interview">Собеседование</option></select></label>
+        <details>
+          <summary>Права при входе</summary>
+          <p>Участники смогут включить выбранные устройства сами</p>
+          <label><input id="default-microphone" type="checkbox"> Микрофон</label>
+          <label><input id="default-camera" type="checkbox"> Камера</label>
+          <label><input id="default-screen" type="checkbox"> Показ экрана</label>
+        </details>
         <button class="primary" type="submit">Создать встречу</button>
       </form>
       <div class="meetings">
@@ -57,15 +62,19 @@
       <div id="stage"></div>
       <section id="requests" hidden aria-labelledby="requests-title">
         <h2 id="requests-title">Поднятые руки</h2>
-        <p id="no-hands">Пока никто не просит слова</p>
+        <p id="no-hands">Пока нет поднятых рук</p>
         <ul id="hands"></ul>
       </section>
+      <section id="participants" hidden aria-labelledby="participants-title">
+        <h2 id="participants-title">Участники</h2>
+        <p id="no-participants">Других участников пока нет</p>
+        <ul id="participant-list"></ul>
+      </section>
       <p id="participation-status" role="status" hidden></p>
+      <p id="media-status" role="status"></p>
       <div class="controls">
         <button id="play" class="primary" hidden>Воспроизвести звук</button>
-        <span id="viewer" hidden>Вы зритель</span>
-        <button id="hand" hidden>Поднять руку</button>
-        <button id="promote" hidden>Выступить</button>
+        <button id="hand">Поднять руку</button>
         <button data-source="microphone"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="9" y="2" width="6" height="13" rx="3"/><path d="M5 11a7 7 0 0 0 14 0m-7 7v4m-3 0h6"/></svg>Микрофон</button>
         <button data-source="camera"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="5" width="14" height="14" rx="3"/><path d="m16 10 6-4v12l-6-4"/></svg>Камера</button>
         <button data-source="screen"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2" y="3" width="20" height="15" rx="2"/><path d="M8 22h8m-4-8V7m-3 3 3-3 3 3"/></svg>Экран</button>

@@ -32,7 +32,7 @@ func validStatus() status {
 }
 
 func validDesired() desired {
-	return desired{Meeting: "meeting", Node: "origin-1", Recording: testID, Scenario: "lecture",
+	return desired{Meeting: "meeting", Node: "origin-1", Recording: testID,
 		Phase: "live", State: "pending", Started: testNow.Add(-time.Minute)}
 }
 
@@ -174,7 +174,7 @@ func TestCommandsFollowSQLStateAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if first.Action != "start" || first.Token == "" || first.Ended != "" || first.Started != stamp(d.Started) ||
+	if first.Version != 2 || second.Version != 2 || first.Action != "start" || first.Token == "" || first.Ended != "" || first.Started != stamp(d.Started) ||
 		second.Recording != first.Recording || second.Token == first.Token || !signedAt.Equal(testNow.Add(time.Second)) {
 		t.Fatal("reconciliation did not preserve SQL identity and refresh credentials")
 	}
@@ -187,7 +187,7 @@ func TestCommandsFollowSQLStateAfterRestart(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stop.Action != "stop" || stop.Token != "" || stop.Ended != stamp(*d.Ended) || stop.Recording != first.Recording {
+	if stop.Version != 2 || stop.Action != "stop" || stop.Token != "" || stop.Ended != stamp(*d.Ended) || stop.Recording != first.Recording {
 		t.Fatal("stop lost SQL binding or contained credentials")
 	}
 }

@@ -11,7 +11,7 @@ make config
 make up
 ```
 
-При переходе с прежнего стенда сначала завершите встречи и запись, затем выполните `make down` и `make up`. Не добавляйте `-v`: данные сохраняются. `make up` использует `--remove-orphans`, чтобы убрать оставшиеся контейнеры внешнего Audio. API, Origin, Edge и веб-клиент обновляются вместе.
+Существующий стенд требует [единого несовместимого переключения](infrastructure.md#переход-на-единые-права-и-формат-2): закрыть новые входы, прежним стеком завершить встречи, записи и квитанции, остановить писателей, сохранить БД/spool и границу JetStream. Up не допускает `live` и незавершённые записи; архивы не переписываются. ACL, API, обе SFU, Recorder и web обновляются вместе. `Down` возвращает форму, не исходные данные. Не добавляйте `-v`; `make up` использует `--remove-orphans`.
 
 Обе SFU подключены к NATS через отдельную внутреннюю сеть `audio-control`, не к сети хранилищ `private`. Пароли `NATS_AUDIO_ORIGIN_PASSWORD` / `NATS_AUDIO_EDGE_PASSWORD` относятся к grants и синхронизации прав публикации внутри SFU. На отдельных хостах конфигурации `compose.origin-host.yaml` / `compose.edge-host.yaml` передают SFU адрес NATS через TLS и CA. Синхронизируйте часы узлов и API.
 
@@ -19,9 +19,15 @@ make up
 
 - Один `Room.connect` на встречу. Пять постоянных Opus-публикаций `slot:0`…`slot:4` объявляются виртуальным издателем `audio:slots` только конкретному получателю. Он не является сетевым участником, не включается в людей, каскад и запись.
 - `join` возвращает `audio_mode: "native"`. В `/audio` клиент передаёт `node_id` и текущий `participant_sid`; успех — `audio_mode: "native"` и `expires_at`, не JWT.
-- API проверяет встречу, пользователя и последнюю ноду, ждёт подтверждения SFU по NATS Core `audio.<node_id>.grant`. Разрешение действует 15 с и обновляется каждые 5 с. При разрыве NATS доступ ограничен оставшимся сроком. После reconnect нужен актуальный SID.
+- Это разрешение **слушать**, не публиковать. API проверяет встречу, пользователя и последнюю ноду, ждёт подтверждения SFU по NATS Core `audio.<node_id>.grant`. Разрешение действует 15 с и обновляется каждые 5 с. При разрыве NATS доступ ограничен оставшимся сроком. После reconnect нужен актуальный SID.
 - Истечение разрешения останавливает RTP и карты, очищает очередь и подсветку. Доступа к оригиналам вместо слотов нет. Обычным пользователям SFU запрещает прямые подписки на исходные микрофоны; Bridge и Recorder получают оригиналы.
 - Reliable-карта `audio.slots` имеет формат `{"sources":["alice","bob","","",""]}`. Отправляется при назначении, изменении, восстановлении и каждые 2 с, включая тишину. Data и RTP не синхронны; карта не является проверкой прав.
+
+### Публикация независимо от прослушивания
+
+Участник входит без публикационных прав, включая владельца: подписанный `vks_join_id` связывает транспорт с REST-входом. SFU сразу при ACTIVE и раз в 5 с отправляет `permissions.<node_id>.sync`, API немедленно доставляет изменения владельца через `.set`; request/reply ограничен 1 с, снимок действует 15 с. `denied` немедленно отзывает права, отсутствие подтверждений — по сроку снимка. Привязка к ноде, встрече, пользователю, входу, SID и ревизии исключает применение запоздалого состояния к другой сессии.
+
+Разрешаются отдельно только микрофон, камера и экран без системного звука. Разрешение не включает устройство; отзыв прекращает источник, не подписки. Нет второго `join/connect`, замены узла или звонка. Руки доступны всем; управление другими — владельцу. [Defaults, повторный вход и HTTP-исходы](api.md#пример-на-локальном-стенде).
 
 ## Выбор и маршрутизация
 
@@ -37,7 +43,7 @@ Opus не декодируется, не смешивается и не пере
 
 В [livekit-go.sh](services/livekit/livekit-go.sh) закреплены `github.com/livekit/livekit-server@v1.14.1`, ревизия и контрольная сумма исходников. Скрипт работает во временном каталоге, не изменяя кэш Go. Базовые образы [Dockerfile](services/livekit/Dockerfile) закреплены по digest.
 
-[Патч](services/livekit/livekit.patch) затрагивает четыре файла upstream: запуск, комнату, участника и приём RTP. [Адаптер RTC](services/livekit/rtc/) и [маршрутизация с NATS](services/livekit/top5/) добавляются отдельными файлами. [Селектор и шкала RTP](services/bridge/internal/audio/selector.go) берутся при сборке без второй копии в Git. Патч клиентского SDK Bridge независим.
+[Патч](services/livekit/livekit.patch) изменяет точки запуска, комнату, участника, приём RTP и обновление SDK-токена в RoomManager. Для управляемого входа изменение прав не вызывает выпуск нового JWT, но сохраняет SDK-уведомление. Продление токена клонирует grants с запретом публикации; живые права не меняются при подписи, новый транспорт ждёт sync, старый JWT не возвращает отозванный источник. [Адаптер RTC](services/livekit/rtc/) и [маршрутизация с NATS](services/livekit/top5/) добавляются отдельными файлами. [Селектор и шкала RTP](services/bridge/internal/audio/selector.go) берутся при сборке без второй копии в Git. Патч клиентского SDK Bridge независим.
 
 Для нового релиза:
 
@@ -47,10 +53,10 @@ Opus не декодируется, не смешивается и не пере
 
 ```sh
 services/livekit/livekit-go.sh test -race ./pkg/top5
-services/livekit/livekit-go.sh test ./pkg/rtc -run '^(TestRoomJoin|TestResumeUsesFallbackLearnedOnReconnect|TestJoinWatchdogRegistersCloseCleanup|TestJoinedState)$'
+services/livekit/livekit-go.sh test -race ./pkg/rtc -run '^(TestPermission.*|TestRoomJoin|TestResumeUsesFallbackLearnedOnReconnect|TestJoinWatchdogRegistersCloseCleanup|TestJoinedState)$'
 (cd services/bridge && sh sdk-go.sh test ./internal/audio ./internal/media ./internal/control)
 (cd services/api && go test ./internal/tokens ./internal/meetings ./cmd/api)
-(cd services/web && npm run check && node --test test/*.test.mjs)
+(cd services/web && node --test test/{api,main,room,media,audio,stage}.test.mjs && npm run build)
 docker compose build livekit-origin livekit-edge
 ```
 

@@ -1,0 +1,41 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Права публикации текущей сессии SFU",
+  "x-owner": "api",
+  "$ref": "#/$defs/snapshot",
+  "$defs": {
+    "core": {
+      "type": "object",
+      "required": ["version", "node_id", "meeting_id", "user_id", "join_id", "participant_sid", "issued_at"],
+      "properties": {
+        "version": {"const": 1},
+        "node_id": {"$ref": "common.schema.json#/$defs/id"},
+        "meeting_id": {"$ref": "common.schema.json#/$defs/id"},
+        "user_id": {"$ref": "common.schema.json#/$defs/id"},
+        "join_id": {"$ref": "common.schema.json#/$defs/id"},
+        "participant_sid": {"type": "string", "pattern": "^PA_[A-Za-z0-9]+$", "maxLength": 128},
+        "issued_at": {"$ref": "common.schema.json#/$defs/timestamp"}
+      }
+    },
+    "sync": {
+      "allOf": [{"$ref": "#/$defs/core"}],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": ["applied_revision"],
+      "properties": {"applied_revision": {"type": "integer", "minimum": 0}},
+      "description": "SFU → API: permissions.<node_id>.sync, Core request/reply, таймаут 1 с, сразу при ACTIVE и затем каждые 5 с без параллельных запросов одной сессии. До первого применения applied_revision=0. Строго сверять subject, настроенную ноду, ID и SID, точные ключи, отсутствие дубликатов/null и размер UTF-8 не более 4096 байт. issued_at — UTC RFC3339Nano, 0 <= now-issued_at < 1 с. API подтверждает live и текущие meeting_id/user_id/node_id/join_id; запоздалая сессия не вытесняет новую. Ответ — snapshot либо точные ASCII-байты denied; некорректный запрос или сбой БД не выдаёт разрешений и не подменяется отзывом denied. Без JWT и ключей."
+    },
+    "snapshot": {
+      "allOf": [{"$ref": "#/$defs/core"}],
+      "type": "object",
+      "unevaluatedProperties": false,
+      "required": ["revision", "permissions", "expires_at"],
+      "properties": {
+        "revision": {"$ref": "common.schema.json#/$defs/revision"},
+        "permissions": {"$ref": "common.schema.json#/$defs/media_permissions"},
+        "expires_at": {"$ref": "common.schema.json#/$defs/timestamp"}
+      },
+      "description": "API → SFU: ответ sync или немедленный permissions.<node_id>.set после commit. Те же строгие проверки JSON, subject/ноды/сессии и ограничения 4096 байт. issued_at <= now < expires_at, expires_at ровно issued_at+15 с. Меньшая ревизия или иные права с той же ревизией отклоняются; повтор только продлевает срок вперёд. После применения set отвечает ровно ASCII ok, иначе denied, без JSON и перевода строки; таймаут 1 с. denied на sync отзывает публикацию немедленно, отсутствие подтверждения — по сроку последнего снимка. Номер ревизии сохраняется после отзыва, свежий снимок того же номера повторно применяется после восстановления. Разрешение только разблокирует самостоятельное включение источника, не включает захват; отзыв останавливает соответствующую публикацию, не подписки и не соединение."
+    }
+  }
+}

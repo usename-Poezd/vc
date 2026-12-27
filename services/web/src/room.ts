@@ -7,10 +7,12 @@ const status = document.querySelector<HTMLElement>('#status')!;
 const play = document.querySelector<HTMLButtonElement>('#play')!;
 const leave = document.querySelector<HTMLButtonElement>('#leave')!;
 const hand = document.querySelector<HTMLButtonElement>('#hand')!;
-const promote = document.querySelector<HTMLButtonElement>('#promote')!;
+const participants = document.querySelector<HTMLElement>('#participants')!;
+const participantList = document.querySelector<HTMLElement>('#participant-list')!;
 const requests = document.querySelector<HTMLElement>('#requests')!;
 const hands = document.querySelector<HTMLElement>('#hands')!;
 const participationStatus = document.querySelector<HTMLElement>('#participation-status')!;
+const mediaStatus = document.querySelector<HTMLElement>('#media-status')!;
 const devices = panel.querySelectorAll<HTMLButtonElement>('[data-source]');
 
 const names: Record<Source, string> = {
@@ -29,10 +31,8 @@ export async function enterRoom(
 ) {
   let closed = false;
   let connected = false;
-  let transferring = false;
   let controlBusy = false;
   let apiAvailable = true;
-  const conference = meeting.mode === 'conference';
   let expiredMessage = '';
   let audioMessage = '';
   let audioTimer: number | undefined;
@@ -42,88 +42,112 @@ export async function enterRoom(
   let state: Participation | undefined;
   let pollTimer: number | undefined;
   let participationMessage = '';
-  let candidate: Call | undefined;
-  let current = connection;
   const lifetime = new AbortController();
-  const pending = new Set<Source>();
-  const approvals = new Map<string, { element: HTMLElement; button: HTMLButtonElement }>();
-  let root = document.createElement('div');
+  const pending = new Map<Source, number>();
+  let deviceAttempt = 0;
+  const rows = new Map<string, {
+    element: HTMLElement; sid: string; label: HTMLElement;
+    buttons: Map<Source, HTMLButtonElement>;
+  }>();
+  const handRows = new Map<string, HTMLElement>();
+  const root = document.createElement('div');
   root.className = 'media-stage';
   stage.replaceChildren(root);
   hands.replaceChildren();
+  participantList.replaceChildren();
+  mediaStatus.textContent = '';
 
-  function createCall(target: HTMLElement): Call {
-    const instance = new Call(target, () => {
-      if (call === instance) update();
-    }, () => {
-      if (call === instance) void close('Соединение прервано. Войдите во встречу повторно.');
-    }, message => {
-      if (!closed && call === instance) report(message);
-    }, () => {
-      if (!closed && call === instance) resetAudio();
-    });
-    return instance;
-  }
-
-  let call = createCall(root);
+  const call = new Call(root, update, () => {
+    void close('Соединение прервано. Войдите во встречу повторно.');
+  }, message => {
+    if (!closed) report(message);
+  }, () => {
+    if (!closed) resetAudio();
+  }, message => {
+    if (!closed) mediaStatus.textContent = message;
+  });
 
   function update() {
     if (closed) return;
 
-    const speaker = current.can_publish;
-    status.textContent = transferring ? (conference ? 'Смена роли…' : 'Переход на Origin…') : !connected ? 'Подключение…' : call.reconnecting
-      ? 'Восстановление связи…' : `${current.node_id} · Участников: ${call.count}`;
+    status.textContent = !connected ? 'Подключение…' : call.reconnecting
+      ? 'Восстановление связи…' : `${connection.node_id} · Участников: ${call.count}`;
     play.hidden = !connected || !call.blockedAudio;
-    document.querySelector<HTMLElement>('#viewer')!.hidden = speaker;
 
     for (const button of devices) {
       const source = button.dataset.source as Source;
       const active = call.enabled(source);
-      button.hidden = !speaker;
-      button.disabled = !connected || transferring || call.reconnecting || pending.has(source);
+      if (!call.allowed(source)) pending.delete(source);
+      button.hidden = false;
+      button.disabled = !connected || call.reconnecting || pending.has(source) || !call.allowed(source);
       button.setAttribute('aria-pressed', String(active));
-      button.title = `${active ? 'Выключить' : 'Включить'} ${names[source]}`;
+      button.title = call.allowed(source) ? `${active ? 'Выключить' : 'Включить'} ${names[source]}` : 'Запрещено организатором';
     }
 
-    const disabled = !connected || transferring || controlBusy || !apiAvailable || (!conference && !state);
-    hand.hidden = conference || speaker || !!state?.is_host || !!state?.self.can_publish;
+    const disabled = !connected || controlBusy || !apiAvailable || !state;
+    hand.hidden = false;
     hand.disabled = disabled;
     hand.textContent = state?.self.hand_raised ? 'Опустить руку' : 'Поднять руку';
-    promote.hidden = speaker || (!conference && !state?.self.can_publish);
-    promote.disabled = disabled;
-    participationStatus.textContent = expiredMessage || audioMessage || participationMessage || (!speaker && state?.self.can_publish
-      ? 'Выступление разрешено. Перейдите на Origin; устройства останутся выключены.'
-      : !speaker && state?.self.hand_raised ? 'Рука поднята. Ожидайте разрешения ведущего.' : '');
+    participationStatus.textContent = expiredMessage || audioMessage || participationMessage;
     participationStatus.hidden = !participationStatus.textContent;
-    requests.hidden = conference || !state?.is_host;
+    requests.hidden = false;
+    participants.hidden = !state?.is_host;
 
-    const waiting = new Set(state?.pending_hands?.map(item => item.user_id));
-    for (const [id, entry] of approvals) {
-      if (!waiting.has(id)) {
-        entry.element.remove();
-        approvals.delete(id);
-      }
+    const waiting = new Set(state?.raised_hands.map(item => item.user_id));
+    for (const [id, element] of handRows) {
+      if (!waiting.has(id)) { element.remove(); handRows.delete(id); }
     }
     for (const id of waiting) {
-      let entry = approvals.get(id);
-      if (!entry) {
-        const element = document.createElement('li');
-        const name = document.createElement('span');
-        name.textContent = id;
-        const button = document.createElement('button');
-        button.textContent = 'Разрешить выступить';
-        button.onclick = () => void control(async () => {
-          await api.approve(meeting, id, lifetime.signal);
-          if (state) state.pending_hands = state.pending_hands?.filter(item => item.user_id !== id);
-        });
-        element.append(name, button);
-        hands.append(element);
-        entry = { element, button };
-        approvals.set(id, entry);
-      }
-      entry.button.disabled = disabled;
+      if (handRows.has(id)) continue;
+      const element = document.createElement('li');
+      element.textContent = id;
+      hands.append(element);
+      handRows.set(id, element);
     }
     document.querySelector<HTMLElement>('#no-hands')!.hidden = waiting.size > 0;
+
+    const people = state?.is_host ? state.participants ?? [] : [];
+    const present = new Set(people.map(person => person.user_id));
+    for (const [id, row] of rows) {
+      if (!present.has(id)) {
+        for (const button of row.buttons.values()) button.onclick = null;
+        row.element.remove();
+        rows.delete(id);
+      }
+    }
+    for (const person of people) {
+      let row = rows.get(person.user_id);
+      if (!row) {
+        const element = document.createElement('li');
+        const label = document.createElement('span');
+        const buttons = new Map<Source, HTMLButtonElement>();
+        element.append(label);
+        for (const source of Object.keys(names) as Source[]) {
+          const button = document.createElement('button');
+          button.onclick = () => void control(async () => {
+            const sid = rows.get(person.user_id)!.sid;
+            const allowed = !state!.participants!.find(item => item.user_id === person.user_id)!.permissions[source];
+            const result = await api.setPermission(meeting, person.user_id, sid, source, allowed, lifetime.signal);
+            if (closed || !apiAvailable) return;
+            const target = state?.participants?.find(item => item.user_id === person.user_id && item.participant_sid === sid);
+            if (target) { target.permissions[source] = allowed; target.pending = !!result?.pending; }
+          });
+          buttons.set(source, button);
+          element.append(button);
+        }
+        row = { element, sid: person.participant_sid, label, buttons };
+        participantList.append(element);
+        rows.set(person.user_id, row);
+      }
+      row.sid = person.participant_sid;
+      row.label.textContent = `${person.user_id}${person.pending ? ' · Ожидаем подтверждения' : ''}`;
+      for (const [source, button] of row.buttons) {
+        button.textContent = `${person.permissions[source] ? 'Запретить' : 'Разрешить'} ${names[source]}`;
+        button.setAttribute('aria-label', `${person.user_id}: ${button.textContent}`);
+        button.disabled = disabled;
+      }
+    }
+    document.querySelector<HTMLElement>('#no-participants')!.hidden = people.length > 0;
   }
 
   function report(message?: string) {
@@ -135,13 +159,13 @@ export async function enterRoom(
     audioLifetime.abort();
     audioLifetime = new AbortController();
     window.clearTimeout(audioTimer);
-    if (start && !closed && connected && !transferring && apiAvailable) void renewAudio(audioVersion);
+    if (start && !closed && connected && apiAvailable) void renewAudio(audioVersion);
   }
 
   async function renewAudio(version: number) {
-    if (closed || version !== audioVersion || !apiAvailable || transferring) return;
+    if (closed || version !== audioVersion || !apiAvailable) return;
     const target = call;
-    const node = current;
+    const node = connection;
     try {
       const sid = target.participantSID;
       if (!sid) throw new Error('Participant session is not ready.');
@@ -180,13 +204,12 @@ export async function enterRoom(
     update();
   }
 
-  // Только активный звонок, один запрос опроса за раз. Ответ, начавшийся до
-  // hand/approve/join, не перезаписывает результат пользовательского действия.
+  // Опрос последовательный; ответ до действия не перезаписывает его результат.
   async function poll() {
-    if (closed || !apiAvailable || conference || (current.can_publish && state && !state.is_host)) return;
+    if (closed || !apiAvailable) return;
+    const version = revision;
     try {
       if (!controlBusy) {
-        const version = revision;
         const next = await api.participation(meeting, lifetime.signal);
         if (closed || !apiAvailable) return;
         if (version === revision) {
@@ -197,7 +220,7 @@ export async function enterRoom(
     } catch (error) {
       if (closed || expiredMessage) return;
       if (error instanceof RequestError && error.expired) apiError(error);
-      else {
+      else if (version === revision) {
         participationMessage = error instanceof RequestError && error.status === 409
           ? 'Встреча завершена. Текущее медиасоединение можно покинуть кнопкой ниже.'
           : 'Не удалось обновить руки и разрешения. Повторяем запрос…';
@@ -218,60 +241,15 @@ export async function enterRoom(
     try {
       await operation();
     } catch (error) {
-      apiError(error);
+      if (!closed && error instanceof RequestError && error.status === 409) {
+        try {
+          const next = await api.participation(meeting, lifetime.signal);
+          if (!closed && apiAvailable) state = next;
+        } catch (refreshError) { apiError(refreshError); }
+      } else apiError(error);
     } finally {
+      revision++;
       controlBusy = false;
-      update();
-    }
-  }
-
-  async function becomeSpeaker() {
-    // Сначала сервер проверяет разрешение и ёмкость. При 403/503 текущее
-    // соединение, звук и плитки остаются совершенно нетронутыми.
-    const next = await api.join(meeting, 'speaker', lifetime.signal);
-    if (closed || !apiAvailable) return;
-    if (!next.can_publish) throw new RequestError('API не разрешил публикацию. Вы остались зрителем.');
-
-    transferring = true;
-    resetAudio(false);
-    const previous = call;
-    const sameNode = current.node_id === next.node_id;
-    const nextRoot = document.createElement('div');
-    nextRoot.className = 'media-stage';
-    const replacement = createCall(nextRoot);
-    candidate = replacement;
-    update();
-    try {
-      // На разных SFU сначала устанавливаем Origin-соединение. На том же SFU
-      // одинаковые identity несовместимы: разрываем старое лишь после fresh join.
-      if (sameNode) {
-        connected = false;
-        await previous.disconnect();
-      }
-      if (closed) return;
-      await replacement.connect(next.ws_url, next.token);
-      if (closed) return;
-      call = replacement;
-      candidate = undefined;
-      current = next;
-      root = nextRoot;
-      stage.replaceChildren(root);
-      connected = true;
-      await previous.disconnect();
-      if (!closed) report('Вы вошли как спикер. Включите микрофон, когда будете готовы.');
-    } catch {
-      await replacement.disconnect();
-      if (closed) return;
-      if (sameNode) {
-        await close('Не удалось переподключиться к Origin. Войдите во встречу повторно.');
-      } else {
-        throw new RequestError('Не удалось подключиться к Origin. Вы остались зрителем; попробуйте выступить ещё раз.');
-      }
-    } finally {
-      if (closed) await replacement.disconnect();
-      candidate = undefined;
-      transferring = false;
-      resetAudio();
       update();
     }
   }
@@ -284,12 +262,12 @@ export async function enterRoom(
     window.clearTimeout(pollTimer);
     window.removeEventListener('pagehide', pageHide);
     leave.disabled = true;
-    play.onclick = leave.onclick = hand.onclick = promote.onclick = null;
+    play.onclick = leave.onclick = hand.onclick = null;
     for (const button of devices) button.onclick = null;
-    for (const entry of approvals.values()) entry.button.onclick = null;
+    for (const row of rows.values()) for (const button of row.buttons.values()) button.onclick = null;
 
     try {
-      await Promise.all([call.disconnect(), candidate?.disconnect()]);
+      await call.disconnect();
     } catch {
       message = 'Не удалось закрыть соединение. Перезагрузите страницу.';
     }
@@ -303,21 +281,23 @@ export async function enterRoom(
   }
 
   async function toggle(source: Source) {
+    if (closed || !call.allowed(source) || pending.has(source)) return;
     report();
-    pending.add(source);
+    const attempt = ++deviceAttempt;
+    pending.set(source, attempt);
     update();
 
     try {
       // Захват экрана должен начинаться непосредственно в обработчике жеста.
       await call.toggle(source);
     } catch (error) {
-      if (closed) return;
+      if (closed || pending.get(source) !== attempt) return;
 
       const denied = error instanceof DOMException && error.name === 'NotAllowedError';
       report(denied ? 'Доступ не предоставлен. Проверьте разрешения браузера.'
         : `Не удалось переключить ${names[source]}. Проверьте устройство и поддержку захвата в браузере.`);
     } finally {
-      pending.delete(source);
+      if (pending.get(source) === attempt) pending.delete(source);
       update();
     }
   }
@@ -329,9 +309,8 @@ export async function enterRoom(
   hand.onclick = () => void control(async () => {
     const raised = !state!.self.hand_raised;
     await api.hand(meeting, raised, lifetime.signal);
-    if (state) state.self.hand_raised = raised;
+    if (!closed && apiAvailable && state) state.self.hand_raised = raised;
   });
-  promote.onclick = () => void control(becomeSpeaker);
   play.onclick = () => {
     call.startAudio().catch(() => {
       if (!closed) report('Браузер заблокировал звук. Разрешите воспроизведение для этой страницы.');

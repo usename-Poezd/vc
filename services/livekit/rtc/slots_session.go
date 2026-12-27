@@ -22,10 +22,13 @@ import (
 // RoomTrackManager or the normal subscription resolver.
 type slotSession struct {
 	owner                *ParticipantImpl
+	meeting              string
 	publisher            *livekit.ParticipantInfo
 	listener             *top5.Listener
 	tracks               [5]*slotTrack
 	mu                   sync.Mutex
+	permissionOnce       sync.Once
+	permissions          *top5.PermissionSession
 	subscribed, disabled [5]bool
 }
 
@@ -46,7 +49,7 @@ func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response 
 		Version: 1, IsPublisher: true, JoinedAt: time.Now().Unix(),
 		Permission: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true},
 	}
-	s := &slotSession{owner: p, publisher: pub}
+	s := &slotSession{owner: p, publisher: pub, meeting: r.name}
 	for i := range s.tracks {
 		id := guid.New(utils.TrackPrefix + "AM")
 		stream := PackStreamID(livekit.ParticipantID(pub.Sid), livekit.TrackID(id))
@@ -77,7 +80,12 @@ func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response 
 		return !p.IsClosed() && p.CanSubscribe() && s.listener.Grant(issued, expires)
 	})
 	p.AddOnClose("audio:slots", func(types.LocalParticipant) {
-		p.slots.Store(nil)
+		p.slots.CompareAndSwap(s, nil)
+		s.mu.Lock()
+		if s.permissions != nil {
+			s.permissions.Close()
+		}
+		s.mu.Unlock()
 		unregister()
 		s.listener.Close()
 		if n := s.listener.Dropped(); n != 0 {

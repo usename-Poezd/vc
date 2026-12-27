@@ -1,4 +1,4 @@
-import { Api, type Meeting, type Mode, RequestError, type Role } from './api';
+import { Api, type Meeting, RequestError } from './api';
 import { enterRoom } from './room';
 
 const header = document.querySelector('header')!;
@@ -12,8 +12,11 @@ const notice = document.querySelector<HTMLElement>('#notice')!;
 const lobby = document.querySelector<HTMLElement>('#lobby')!;
 const create = document.querySelector<HTMLFormElement>('#create')!;
 const title = document.querySelector<HTMLInputElement>('#title')!;
-const scenario = document.querySelector<HTMLSelectElement>('#scenario')!;
-const mode = document.querySelector<HTMLSelectElement>('#mode')!;
+const defaults = {
+  microphone: document.querySelector<HTMLInputElement>('#default-microphone')!,
+  camera: document.querySelector<HTMLInputElement>('#default-camera')!,
+  screen: document.querySelector<HTMLInputElement>('#default-screen')!,
+};
 const list = document.querySelector<HTMLElement>('#list')!;
 const more = document.querySelector<HTMLButtonElement>('#more')!;
 
@@ -66,13 +69,13 @@ async function run(operation: () => Promise<void>) {
   }
 }
 
-async function open(meeting: Meeting, role: Role) {
+async function open(meeting: Meeting) {
   if (!window.isSecureContext) {
     throw new RequestError('Для звонка откройте страницу через HTTPS или на 127.0.0.1.');
   }
 
   const api = session!;
-  const connection = await api.join(meeting, role);
+  const connection = await api.join(meeting);
   lobby.hidden = header.hidden = true;
 
   await enterRoom(meeting, connection, api, message => {
@@ -90,12 +93,10 @@ const labels = {
 function card(meeting: Meeting, host: boolean) {
   const item = document.createElement('article');
   const state = meeting.states.meeting_state;
-  const format = meeting.scenario === 'lecture' ? 'Лекция' : 'Собеседование';
 
   const status = document.createElement('small');
   status.className = state;
-  const conference = meeting.mode === 'conference';
-  status.textContent = `${labels[state]} · ${conference ? 'Конференция' : 'Вебинар'} · ${format}`;
+  status.textContent = labels[state];
 
   const name = document.createElement('h2');
   name.textContent = meeting.title;
@@ -117,21 +118,17 @@ function card(meeting: Meeting, host: boolean) {
       const live = await session!.transition(meeting, 'start');
       // Если после старта сорвётся join, останется вход в уже активную встречу.
       item.replaceWith(card(live, host));
-      await open(live, 'speaker');
+      await open(live);
     });
   }
 
   if (state === 'live') {
-    action(conference ? 'Войти как спикер' : 'Войти во встречу',
-      () => open(meeting, conference || host ? 'speaker' : 'viewer'));
-    if (conference) action('Войти зрителем', () => open(meeting, 'viewer'));
+    action('Войти во встречу', () => open(meeting));
     if (host) {
       action('Завершить', async () => {
         if (!confirm('Закрыть вход во встречу? Уже подключённые участники должны выйти самостоятельно.')) return;
         item.replaceWith(card(await session!.transition(meeting, 'end'), host));
       });
-    } else if (!conference) {
-      action('Войти как спикер', () => open(meeting, 'speaker'));
     }
   }
 
@@ -194,7 +191,9 @@ create.onsubmit = event => {
     const name = title.value.trim();
     if (!name) throw new RequestError('Укажите название встречи.');
 
-    const meeting = await session!.create(name, scenario.value, mode.value as Mode);
+    const meeting = await session!.create(name, {
+      microphone: defaults.microphone.checked, camera: defaults.camera.checked, screen: defaults.screen.checked,
+    });
     if (!list.childElementCount) list.replaceChildren();
     list.prepend(card(meeting, true));
     create.reset();

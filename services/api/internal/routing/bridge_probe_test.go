@@ -33,7 +33,7 @@ func TestViewerProbeConfirmsCurrentSessionWithoutUpdatingKV(t *testing.T) {
 		s.Until = stamp(testNow.Add(5 * time.Second))
 		return s, nil
 	}
-	n, err := r.Select(context.Background(), "meeting", false)
+	n, err := r.Select(context.Background(), "meeting")
 	if err != nil || n.ID != "edge-a" || calls != 1 || store.revision != revision {
 		t.Fatalf("confirmed viewer assignment failed: %+v %v", n, err)
 	}
@@ -67,7 +67,7 @@ func TestViewerProbeRejectsOutageAndMismatchedResponses(t *testing.T) {
 				tc.change(&s)
 				return s, nil
 			}
-			n, err := r.Select(context.Background(), "meeting", false)
+			n, err := r.Select(context.Background(), "meeting")
 			if err != nil || n.ID != "origin-a" {
 				t.Fatal("probe failure assigned a stale Edge instead of eligible Origin")
 			}
@@ -110,7 +110,7 @@ func TestViewerProbeRechecksCASAndNodeAvailability(t *testing.T) {
 				tc.act(r, store, v)
 				return confirmation(e), nil
 			}
-			n, err := r.Select(context.Background(), "meeting", false)
+			n, err := r.Select(context.Background(), "meeting")
 			if tc.want == "" {
 				if err == nil {
 					t.Fatal("probe assigned a viewer after dependencies became unavailable")
@@ -122,19 +122,16 @@ func TestViewerProbeRechecksCASAndNodeAvailability(t *testing.T) {
 	}
 }
 
-func TestSpeakerAndUnconfirmedEdgeNeverSendJoinProbe(t *testing.T) {
+func TestUnconfirmedEdgeNeverSendsJoinProbe(t *testing.T) {
 	r, store, v := probeTestRouter(t)
 	r.probe = func(context.Context, route, edge) (bridgeStatus, error) {
-		t.Fatal("speaker or pending viewer was probed")
+		t.Fatal("pending Edge was probed")
 		return bridgeStatus{}, errUnavailable
-	}
-	if n, err := r.Select(context.Background(), "meeting", true); err != nil || n.ID != "origin-a" {
-		t.Fatal("speaker did not stay on Origin")
 	}
 	v.Edges[0].State = "pending"
 	v.Edges[0].Instance, v.Edges[0].Observed, v.Edges[0].Until = "", "", ""
 	store.data = marshal(t, v)
-	if n, err := r.Select(context.Background(), "meeting", false); err != nil || n.ID != "origin-a" {
+	if n, err := r.Select(context.Background(), "meeting"); err != nil || n.ID != "origin-a" {
 		t.Fatal("unconfirmed viewer did not stay on Origin")
 	}
 }

@@ -3,24 +3,104 @@
   "description": "В каждом случае schema разрешается относительно этого файла, instance проверяется Draft 2020-12 с format checker; valid задаёт ожидаемый результат. Фиктивные токены не являются секретами и не принимаются LiveKit.",
   "cases": [
     {
-      "name": "create-conference-independent-scenario", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": true,
-      "instance": {"title": "Семинар", "scenario": "lecture", "mode": "conference"}
+      "name": "create-title-only", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": true,
+      "instance": {"title": "Встреча"}
     },
     {
-      "name": "create-webinar-interview", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": true,
-      "instance": {"title": "Интервью", "scenario": "hr_interview", "mode": "webinar"}
+      "name": "create-closed-permissions", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": true,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": false, "camera": false, "screen": false}}
     },
     {
-      "name": "create-legacy-webinar", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": true,
-      "instance": {"title": "Лекция", "scenario": "lecture"}
+      "name": "create-mixed-permissions", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": true,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": false, "camera": true, "screen": false}}
     },
     {
-      "name": "reject-null-mode", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
-      "instance": {"title": "Лекция", "scenario": "lecture", "mode": null}
+      "name": "create-all-permissions", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": true,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": true, "camera": true, "screen": true}}
     },
     {
-      "name": "reject-mode-as-scenario", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
-      "instance": {"title": "Встреча", "scenario": "conference", "mode": "conference"}
+      "name": "reject-create-missing-title", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {}
+    },
+    {
+      "name": "reject-create-empty-title", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": ""}
+    },
+    {
+      "name": "reject-create-null", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": null
+    },
+    {
+      "name": "reject-create-mode", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "mode": "conference"}
+    },
+    {
+      "name": "reject-create-scenario", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "scenario": "lecture"}
+    },
+    {
+      "name": "reject-create-null-permissions", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "default_permissions": null}
+    },
+    {
+      "name": "reject-create-incomplete-permissions", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": false, "camera": false}}
+    },
+    {
+      "name": "reject-create-null-microphone", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": null, "camera": false, "screen": false}}
+    },
+    {
+      "name": "reject-create-null-camera", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": false, "camera": null, "screen": false}}
+    },
+    {
+      "name": "reject-create-null-screen", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": false, "camera": false, "screen": null}}
+    },
+    {
+      "name": "reject-create-nonboolean-permission", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": 0, "camera": false, "screen": false}}
+    },
+    {
+      "name": "reject-create-extra-permission", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "default_permissions": {"microphone": false, "camera": false, "screen": false, "audio": true}}
+    },
+    {
+      "name": "reject-create-user-id", "schema": "../schemas/rest.schema.json#/$defs/create_meeting", "valid": false,
+      "instance": {"title": "Встреча", "user_id": "other"}
+    },
+    {
+      "name": "join-empty-object", "schema": "../schemas/rest.schema.json#/$defs/join_request", "valid": true,
+      "instance": {}
+    },
+    {
+      "name": "reject-join-null", "schema": "../schemas/rest.schema.json#/$defs/join_request", "valid": false,
+      "instance": null
+    },
+    {
+      "name": "reject-join-array", "schema": "../schemas/rest.schema.json#/$defs/join_request", "valid": false,
+      "instance": []
+    },
+    {
+      "name": "reject-join-role", "schema": "../schemas/rest.schema.json#/$defs/join_request", "valid": false,
+      "instance": {"role": "speaker"}
+    },
+    {
+      "name": "reject-join-user-id", "schema": "../schemas/rest.schema.json#/$defs/join_request", "valid": false,
+      "instance": {"user_id": "other"}
+    },
+    {
+      "name": "reject-join-permissions", "schema": "../schemas/rest.schema.json#/$defs/join_request", "valid": false,
+      "instance": {"permissions": {"microphone": true, "camera": true, "screen": true}}
+    },
+    {
+      "name": "rest-connection", "schema": "../schemas/rest.schema.json#/$defs/connection", "valid": true,
+      "instance": {"meeting_id": "mtg_9f2a1c", "node_id": "edge-1", "ws_url": "wss://edge.example.test", "room_name": "mtg_9f2a1c", "token": "fake-livekit-token", "expires_at": "2026-12-21T10:01:00Z", "audio_mode": "native"}
+    },
+    {
+      "name": "reject-connection-can-publish", "schema": "../schemas/rest.schema.json#/$defs/connection", "valid": false,
+      "instance": {"meeting_id": "mtg_9f2a1c", "node_id": "edge-1", "ws_url": "wss://edge.example.test", "room_name": "mtg_9f2a1c", "token": "fake-livekit-token", "expires_at": "2026-12-21T10:01:00Z", "audio_mode": "native", "can_publish": false}
     },
     {
       "name": "native-audio-session", "schema": "../schemas/rest.schema.json#/$defs/audio_request", "valid": true,
@@ -41,42 +121,45 @@
       "instance": {"node_id": "edge-1", "user_id": "other"}
     },
     {"name":"reject-audio-token-response","schema":"../schemas/rest.schema.json#/$defs/audio_response","valid":false,"instance":{"token":"fake-audio-subscriber-token"}},
-    {
-      "name": "participation-viewer-waiting", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": true,
-      "instance": {"is_host": false, "self": {"user_id": "student", "hand_raised": true, "can_publish": false}}
-    },
-    {
-      "name": "participation-viewer-approved", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": true,
-      "instance": {"is_host": false, "self": {"user_id": "student", "hand_raised": false, "can_publish": true}}
-    },
-    {
-      "name": "participation-host-pending-hands", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": true,
-      "instance": {"is_host": true, "self": {"user_id": "teacher", "hand_raised": false, "can_publish": true}, "pending_hands": [{"user_id": "student_a"}, {"user_id": "student_b"}]}
-    },
-    {
-      "name": "participation-host-no-hands", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": true,
-      "instance": {"is_host": true, "self": {"user_id": "teacher", "hand_raised": false, "can_publish": true}}
-    },
-    {
-      "name": "reject-participation-viewer-others", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": false,
-      "instance": {"is_host": false, "self": {"user_id": "student", "hand_raised": false, "can_publish": false}, "pending_hands": [{"user_id": "other"}]}
-    },
-    {
-      "name": "reject-participation-host-without-permission", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": false,
-      "instance": {"is_host": true, "self": {"user_id": "teacher", "hand_raised": false, "can_publish": false}}
-    },
-    {
-      "name": "reject-participation-missing-approval", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": false,
-      "instance": {"is_host": false, "self": {"user_id": "student", "hand_raised": true}}
-    },
-    {
-      "name": "reject-participation-service-identity", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": false,
-      "instance": {"is_host": false, "self": {"user_id": "bridge:edge-1", "hand_raised": false, "can_publish": false}}
-    },
-    {
-      "name": "reject-participation-duplicate-hands", "schema": "../schemas/rest.schema.json#/$defs/participation", "valid": false,
-      "instance": {"is_host": true, "self": {"user_id": "teacher", "hand_raised": false, "can_publish": true}, "pending_hands": [{"user_id": "student"}, {"user_id": "student"}]}
-    },
+    {"name":"participation-guest-all-hands","schema":"../schemas/rest.schema.json#/$defs/participation","valid":true,"instance":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"},{"user_id":"teacher"}]}},
+    {"name":"participation-guest-empty","schema":"../schemas/rest.schema.json#/$defs/participation","valid":true,"instance":{"is_host":false,"self":{"user_id":"student","hand_raised":false},"raised_hands":[]}},
+    {"name":"participation-host-participants","schema":"../schemas/rest.schema.json#/$defs/participation","valid":true,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}],"participants":[{"user_id":"student","participant_sid":"PA_current","permissions":{"microphone":false,"camera":false,"screen":false},"pending":false}]}},
+    {"name":"participation-host-empty","schema":"../schemas/rest.schema.json#/$defs/participation","valid":true,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":true},"raised_hands":[{"user_id":"teacher"}],"participants":[]}},
+    {"name":"participation-host-pending","schema":"../schemas/rest.schema.json#/$defs/participation","valid":true,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}],"participants":[{"user_id":"student","participant_sid":"PA_current","permissions":{"microphone":true,"camera":false,"screen":true},"pending":true}]}},
+    {"name":"reject-participation-guest-permissions","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"},{"user_id":"teacher"}],"participants":[]}},
+    {"name":"reject-participation-host-missing-participants","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}]}},
+    {"name":"reject-participation-missing-hands","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":false,"self":{"user_id":"student","hand_raised":true}}},
+    {"name":"reject-participation-service-identity","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":false,"self":{"user_id":"bridge:edge-1","hand_raised":true},"raised_hands":[{"user_id":"student"},{"user_id":"teacher"}]}},
+    {"name":"reject-participation-duplicate-hands","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"},{"user_id":"student"}]}},
+    {"name":"reject-participation-legacy-publish","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":false,"self":{"user_id":"student","hand_raised":true,"can_publish":false},"raised_hands":[{"user_id":"student"},{"user_id":"teacher"}]}},
+    {"name":"reject-participation-legacy-pending-hands","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}],"participants":[{"user_id":"student","participant_sid":"PA_current","permissions":{"microphone":false,"camera":false,"screen":false},"pending":false}],"pending_hands":[]}},
+    {"name":"reject-participation-participant-missing-sid","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}],"participants":[{"user_id":"student","permissions":{"microphone":false,"camera":false,"screen":false},"pending":false}]}},
+    {"name":"reject-participation-participant-track-sid","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}],"participants":[{"user_id":"student","participant_sid":"TR_other","permissions":{"microphone":false,"camera":false,"screen":false},"pending":false}]}},
+    {"name":"reject-participation-participant-null-permission","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}],"participants":[{"user_id":"student","participant_sid":"PA_current","permissions":{"microphone":false,"camera":null,"screen":false},"pending":false}]}},
+    {"name":"reject-participation-participant-incomplete-permissions","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}],"participants":[{"user_id":"student","participant_sid":"PA_current","permissions":{"microphone":false,"camera":false},"pending":false}]}},
+    {"name":"reject-participation-participant-session-leak","schema":"../schemas/rest.schema.json#/$defs/participation","valid":false,"instance":{"is_host":true,"self":{"user_id":"teacher","hand_raised":false},"raised_hands":[{"user_id":"student"}],"participants":[{"user_id":"student","participant_sid":"PA_current","permissions":{"microphone":false,"camera":false,"screen":false},"pending":false,"join_id":"join1"}]}},
+    {"name":"set-permission-microphone-true","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":true,"instance":{"participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"set-permission-microphone-false","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":true,"instance":{"participant_sid":"PA_current","source":"microphone","allowed":false}},
+    {"name":"set-permission-camera-true","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":true,"instance":{"participant_sid":"PA_current","source":"camera","allowed":true}},
+    {"name":"set-permission-camera-false","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":true,"instance":{"participant_sid":"PA_current","source":"camera","allowed":false}},
+    {"name":"set-permission-screen-true","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":true,"instance":{"participant_sid":"PA_current","source":"screen","allowed":true}},
+    {"name":"set-permission-screen-false","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":true,"instance":{"participant_sid":"PA_current","source":"screen","allowed":false}},
+    {"name":"reject-set-permission-missing-participant_sid","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"source":"microphone","allowed":false}},
+    {"name":"reject-set-permission-null-participant_sid","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":null,"source":"microphone","allowed":false}},
+    {"name":"reject-set-permission-missing-source","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","allowed":false}},
+    {"name":"reject-set-permission-null-source","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":null,"allowed":false}},
+    {"name":"reject-set-permission-missing-allowed","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":"microphone"}},
+    {"name":"reject-set-permission-null-allowed","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":"microphone","allowed":null}},
+    {"name":"reject-set-permission-source","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":"audio","allowed":false}},
+    {"name":"reject-set-permission-sid","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"TR_other","source":"microphone","allowed":false}},
+    {"name":"reject-set-permission-nonboolean","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":"microphone","allowed":0}},
+    {"name":"reject-set-permission-node","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":"microphone","allowed":false,"node_id":"edge-1"}},
+    {"name":"reject-set-permission-identity","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":"microphone","allowed":false,"user_id":"student"}},
+    {"name":"reject-set-permission-session","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":"microphone","allowed":false,"join_id":"join1"}},
+    {"name":"reject-set-permission-bulk","schema":"../schemas/rest.schema.json#/$defs/set_permission","valid":false,"instance":{"participant_sid":"PA_current","source":"microphone","allowed":false,"permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"permission-pending","schema":"../schemas/rest.schema.json#/$defs/permission_pending","valid":true,"instance":{"pending":true}},
+    {"name":"reject-permission-pending-false","schema":"../schemas/rest.schema.json#/$defs/permission_pending","valid":false,"instance":{"pending":false}},
+    {"name":"reject-permission-pending-extra","schema":"../schemas/rest.schema.json#/$defs/permission_pending","valid":false,"instance":{"pending":true,"revision":1}},
     {
       "name": "recorded-without-recorder-notifications", "schema": "../schemas/states.schema.json#/$defs/transition", "valid": true,
       "instance": {"dimension": "recording_state", "from": "pending", "to": "recorded", "trigger": "meetings.recorded"}
@@ -114,25 +197,20 @@
       "instance": {"meeting_id": "mtg_lecture", "revision": 1, "segments": [{"segment_id": "seg_001", "user_id": "u_1", "display_name": "Анна", "start_ms": -1, "end_ms": 100, "text": "Текст"}], "next_cursor": null}
     },
     {
-      "name": "reject-rest-report-scenario-shape", "schema": "../schemas/rest.schema.json#/$defs/report", "valid": false,
-      "instance": {"meeting_id": "mtg_lecture", "scenario": "lecture", "revision": 1, "transcript_revision": 1, "content": {"competencies": [], "hard_skills": [], "soft_skills": [], "risks": [], "candidate_quotes": []}}
-    },
-    {
-      "name": "create-lecture",
-      "schema": "../schemas/rest.schema.json#/$defs/create_meeting",
-      "valid": true,
+      "name": "reject-rest-report-legacy-content",
+      "schema": "../schemas/rest.schema.json#/$defs/report",
+      "valid": false,
       "instance": {
-        "title": "Лекция о WebRTC",
-        "scenario": "lecture"
-      }
-    },
-    {
-      "name": "create-interview",
-      "schema": "../schemas/rest.schema.json#/$defs/create_meeting",
-      "valid": true,
-      "instance": {
-        "title": "Собеседование Go-разработчика",
-        "scenario": "hr_interview"
+        "meeting_id": "mtg_lecture",
+        "revision": 1,
+        "transcript_revision": 1,
+        "content": {
+          "topics": [],
+          "questions": [],
+          "quotes": [],
+          "competencies": []
+        },
+        "version": 2
       }
     },
     {
@@ -197,8 +275,7 @@
       "instance": {
         "meeting_id": "mtg_9f2a1c",
         "title": "Собеседование Go-разработчика",
-        "scenario": "hr_interview",
-        "mode": "webinar",
+        "default_permissions": {"microphone": false, "camera": false, "screen": false},
         "created_at": "2026-12-21T09:00:00Z",
         "started_at": null,
         "ended_at": null,
@@ -244,12 +321,11 @@
       }
     },
     {
-      "name": "rest-report-lecture",
+      "name": "rest-report-meeting",
       "schema": "../schemas/rest.schema.json#/$defs/report",
       "valid": true,
       "instance": {
         "meeting_id": "mtg_lecture",
-        "scenario": "lecture",
         "revision": 1,
         "transcript_revision": 1,
         "content": {
@@ -261,55 +337,26 @@
               "end_ms": 60000
             }
           ],
-          "glossary": [
-            {
-              "term": "SFU",
-              "definition": "Сервер выборочной пересылки медиапотоков."
-            }
-          ],
-          "homework": [],
-          "questions": []
-        }
+          "questions": [],
+          "quotes": []
+        },
+        "version": 2
       }
     },
     {
-      "name": "rest-report-interview",
+      "name": "rest-report-empty",
       "schema": "../schemas/rest.schema.json#/$defs/report",
       "valid": true,
       "instance": {
         "meeting_id": "mtg_9f2a1c",
-        "scenario": "hr_interview",
         "revision": 1,
         "transcript_revision": 1,
         "content": {
-          "competencies": [
-            {
-              "name": "Go",
-              "assessment": "Кандидат описал опыт обработки событий.",
-              "evidence": [
-                {
-                  "user_id": "u_cand_2",
-                  "start_ms": 48500,
-                  "end_ms": 51200,
-                  "text": "Я использовал Go для обработки событий."
-                }
-              ]
-            }
-          ],
-          "hard_skills": [
-            "Go"
-          ],
-          "soft_skills": [],
-          "risks": [],
-          "candidate_quotes": [
-            {
-              "user_id": "u_cand_2",
-              "start_ms": 48500,
-              "end_ms": 51200,
-              "text": "Я использовал Go для обработки событий."
-            }
-          ]
-        }
+          "topics": [],
+          "questions": [],
+          "quotes": []
+        },
+        "version": 2
       }
     },
     {

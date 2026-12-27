@@ -1,6 +1,6 @@
 import {
-  ConnectionState, LogLevel, Room, RoomEvent, Track,
-  createLocalScreenTracks, createLocalVideoTrack,
+  ConnectionState, LocalVideoTrack, LogLevel, ParticipantEvent, Room, RoomEvent, Track,
+  createLocalScreenTracks,
   setLogLevel, supportsVP9, type LocalTrack, type LocalAudioTrack, type LocalParticipant,
 } from 'livekit-client';
 import { Stage, isUser } from './stage';
@@ -29,8 +29,14 @@ async function capture(source: Source, participant: LocalParticipant): Promise<L
       return track;
     }
 
-    case 'camera':
-      return createLocalVideoTrack();
+    case 'camera': {
+      // Own this capture: SDK-managed tracks may restart after a delayed
+      // permissions query, even after stop/unpublish has revoked the source.
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: false, video: { width: { ideal: 1280 }, height: { ideal: 720 } },
+      });
+      return new LocalVideoTrack(stream.getVideoTracks()[0], undefined, true);
+    }
 
     case 'screen': {
       const [video] = await createLocalScreenTracks({ audio: false, systemAudio: 'exclude' });
@@ -54,15 +60,56 @@ export class Call {
 
   private readonly stage: Stage;
   private readonly audio: PersonalAudio;
-  private readonly publishing = new Set<LocalTrack>();
+  private readonly captures = new Map<LocalTrack, Source>();
+  private readonly attempts: Record<Source, number> = { microphone: 0, camera: 0, screen: 0 };
+  private readonly permissions: Record<Source, boolean> = { microphone: false, camera: false, screen: false };
   private closed = false;
+
+  private readonly permissionsChanged = () => {
+    if (this.closed) return;
+    const names: Record<Source, string> = { microphone: 'микрофон', camera: 'камеру', screen: 'показ экрана' };
+    let changed = false;
+    const available: string[] = [];
+    for (const source of Object.keys(sources) as Source[]) {
+      const allowed = this.allowed(source);
+      if (!allowed) this.revoke(source);
+      if (allowed !== this.permissions[source]) changed = true;
+      if (allowed) available.push(names[source]);
+      this.permissions[source] = allowed;
+    }
+    if (changed) this.onPermission(available.length ? `Можно включить ${available.join(', ')}` : '');
+    this.refresh();
+  };
+
+  allowed(source: Source): boolean {
+    const permission = this.room.localParticipant.permissions;
+    return !this.closed && !!permission?.canPublish
+      && !!permission.canPublishSources?.includes(Track.sourceToProto(sources[source]));
+  }
+
+  private revoke(source: Source) {
+    this.attempts[source]++;
+    const participant = this.room.localParticipant;
+    const publication = participant.getTrackPublication(sources[source]);
+    const tracks = new Set<LocalTrack>();
+    if (publication?.track) tracks.add(publication.track);
+    for (const [track, capturedSource] of this.captures) if (capturedSource === source) tracks.add(track);
+    for (const track of tracks) {
+      track.stop();
+      this.captures.delete(track);
+      void participant.unpublishTrack(track).catch(() => {
+        if (!this.closed) this.onError('Не удалось снять публикацию устройства.');
+      });
+    }
+  }
 
   constructor(
     root: HTMLElement,
     private readonly onChange: () => void,
     onDisconnect: () => void,
-    onError: (message: string) => void,
+    private readonly onError: (message: string) => void,
     onReconnect: () => void = () => {},
+    private readonly onPermission: (message: string) => void = () => {},
   ) {
     this.stage = new Stage(root);
     this.audio = new PersonalAudio(root, () => this.room.localParticipant.identity,
@@ -80,6 +127,9 @@ export class Call {
       this.room.on(event, refresh);
     }
 
+    this.room.localParticipant.on(ParticipantEvent.ParticipantPermissionsChanged, this.permissionsChanged);
+    this.room.on(RoomEvent.Connected, this.permissionsChanged);
+    this.room.on(RoomEvent.Reconnected, this.permissionsChanged);
     this.room.on(RoomEvent.AudioPlaybackStatusChanged, onChange);
     this.room.on(RoomEvent.ConnectionStateChanged, onChange);
     this.room.on(RoomEvent.Reconnected, onReconnect);
@@ -100,6 +150,9 @@ export class Call {
   private refresh() {
     if (this.closed) return;
 
+    for (const track of this.captures.keys()) {
+      if (track.mediaStreamTrack.readyState !== 'live') this.captures.delete(track);
+    }
     for (const participant of this.room.remoteParticipants.values()) {
       const bridge = participant.identity.startsWith('bridge:');
       for (const publication of participant.trackPublications.values()) {
@@ -117,7 +170,7 @@ export class Call {
   async connect(url: string, token: string) {
     // ICE-серверы приходят от SFU, без внешнего списка STUN на клиенте.
     await this.room.connect(url, token, { autoSubscribe: false });
-    this.refresh();
+    this.permissionsChanged();
   }
 
   get participantSID() { return this.room.localParticipant.sid; }
@@ -130,9 +183,8 @@ export class Call {
     if (this.closed) return;
     this.closed = true;
     this.stage.clear();
-
-    // Между захватом и подтверждением публикации SDK ещё может не видеть трек.
-    for (const track of this.publishing) track.stop();
+    this.room.localParticipant.off(ParticipantEvent.ParticipantPermissionsChanged, this.permissionsChanged);
+    for (const source of Object.keys(sources) as Source[]) this.revoke(source);
     await Promise.all([this.room.dispose(), this.audio.disconnect()]);
   }
 
@@ -142,13 +194,17 @@ export class Call {
   }
 
   async toggle(source: Source) {
+    if (!this.allowed(source)) return;
+    const attempt = ++this.attempts[source];
+    const valid = () => this.allowed(source) && this.attempts[source] === attempt;
     const participant = this.room.localParticipant;
     const previous = participant.getTrackPublication(sources[source])?.track;
     if (previous) {
       const turnOff = this.enabled(source);
       previous.stop();
+      this.captures.delete(previous);
       await participant.unpublishTrack(previous);
-      if (turnOff || this.closed) return;
+      if (turnOff || !valid()) return;
     }
 
     if (source !== 'microphone' && !supportsVP9()) {
@@ -156,13 +212,12 @@ export class Call {
     }
 
     const track = await capture(source, participant);
-    // Пользователь мог покинуть встречу, пока системный диалог был открыт.
-    if (this.closed) {
-      track.stop();
-      return;
-    }
-
-    this.publishing.add(track);
+    if (!valid()) { track.stop(); return; }
+    this.captures.set(track, source);
+    track.mediaStreamTrack.addEventListener?.('ended', () => {
+      this.captures.delete(track);
+      this.refresh();
+    }, { once: true });
     try {
       if (source === 'microphone') {
         const gate = new VoiceGate();
@@ -173,13 +228,17 @@ export class Call {
           throw error;
         }
       }
-      if (this.closed) { track.stop(); return; }
+      if (!valid()) { track.stop(); return; }
       await participant.publishTrack(track, { source: sources[source] });
+      if (!valid()) {
+        track.stop();
+        await participant.unpublishTrack(track);
+      }
     } catch (error) {
       track.stop();
-      throw error;
+      if (valid()) throw error;
     } finally {
-      this.publishing.delete(track);
+      if (!valid() || track.mediaStreamTrack.readyState !== 'live') this.captures.delete(track);
       this.refresh();
     }
   }

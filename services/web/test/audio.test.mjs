@@ -163,7 +163,7 @@ test('native subscriptions are explicit before RTP, audio never changes video, a
   assert.equal(app.root.children.length, 5);
   snapshot(room, ['alice', '', '', '', '']);
   assert.equal(app.maps.at(-1)[0], 'alice');
-  const [expiryID, expiry] = [...app.timers][0];
+  const [expiryID, expiry] = [...app.timers].find(([, timer]) => timer.delay > 5000);
   app.timers.delete(expiryID);
   expiry();
   assert.equal(app.root.children.length, 0);
@@ -207,7 +207,7 @@ test('slot maps expire despite malformed, stale-sender or unreliable snapshots',
   const room = app.rooms[0];
   const participant = publisher(room, [slot()]);
   snapshot(room, ['alice', '', '', '', '']);
-  const [id, expire] = [...app.timers].at(-1);
+  const [id, expire] = [...app.timers].find(([, timer]) => timer.delay === 5000);
   const payload = new TextEncoder().encode(JSON.stringify({ sources: ['bob', '', '', '', ''] }));
   room.emit(RoomEvent.DataReceived, payload, { ...participant }, DataPacket_Kind.RELIABLE, 'audio.slots');
   room.emit(RoomEvent.DataReceived, payload, participant, DataPacket_Kind.LOSSY, 'audio.slots');

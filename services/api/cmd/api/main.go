@@ -68,6 +68,12 @@ func serve(ctx context.Context, key tokens.AccessKey) error {
 	}
 	defer nc.Close()
 
+	stopPermissions, err := meetings.StartPermissionSync(ctx, db, nc, roles)
+	if err != nil {
+		return fmt.Errorf("initialize permission synchronization: %w", err)
+	}
+	defer stopPermissions()
+
 	router, err := routing.New(ctx, nc, roles)
 	if err != nil {
 		return fmt.Errorf("initialize routing: %w", err)
