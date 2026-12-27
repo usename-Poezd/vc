@@ -46,7 +46,7 @@ test('one bridge renders all people and screens but never plays original audio',
     publication('student', Track.Source.ScreenShare, 'screen_b'),
     publication('audio_only', Track.Source.Microphone, 'mic_c'),
   ];
-  stage.update(room([participant('bridge:edge-1', tracks, { isSpeaking: true })]));
+  stage.update(room([participant('bridge:edge-1', tracks, { isSpeaking: true })]), ['viewer', 'teacher', 'student', 'audio_only']);
 
   assert.deepEqual(new Set(captions(root)), new Set(['viewer · Вы', 'teacher', 'student', 'audio_only', 'teacher · Экран', 'student · Экран']));
   assert.equal(stage.count, 4, 'bridge transport identity is not a person');
@@ -66,13 +66,13 @@ test('mute, replacement, unpublish and bridge disconnect detach only the affecte
   const screen = publication('a', Track.Source.ScreenShare, 'a_screen');
   const bridge = participant('bridge:edge-1', [a, b, audio, screen]);
   const call = room([bridge]);
-  stage.update(call);
+  stage.update(call, ['viewer', 'a', 'b']);
   const bVideo = [...b.track.attached][0];
   const original = a.track;
   a.track = media();
   audio.isMuted = true;
   bridge.trackPublications.delete(screen.trackSid);
-  stage.update(call);
+  stage.update(call, ['viewer', 'a', 'b']);
 
   assert.equal(original.attached.size, 0);
   assert.equal(a.track.attached.size, 1);
@@ -83,11 +83,11 @@ test('mute, replacement, unpublish and bridge disconnect detach only the affecte
   assert.deepEqual(new Set(captions(root)), new Set(['viewer · Вы', 'a', 'b']));
 
   audio.isMuted = false;
-  stage.update(call);
+  stage.update(call, ['viewer', 'a', 'b']);
   assert.equal(audio.track.attached.size, 0);
   call.remoteParticipants.clear();
-  stage.update(call);
-  assert.equal(stage.count, 1);
+  stage.update(call, ['viewer', 'a', 'b']);
+  assert.equal(stage.count, 3);
   for (const p of [a, b, audio]) assert.equal(p.track.attached.size, 0);
   stage.clear();
   assert.equal(root.children.length, 0);
@@ -100,7 +100,7 @@ test('Origin keeps display names, avatars, local silence and per-participant spe
   const localMic = publication('me', Track.Source.Microphone, 'local');
   const remoteMic = publication('teacher', Track.Source.Microphone, 'remote');
   const remote = participant('teacher', [remoteMic], { name: 'Анна', isSpeaking: true });
-  stage.update(room([remote], participant('me', [localMic], { isLocal: true, name: 'Иван' })));
+  stage.update(room([remote], participant('me', [localMic], { isLocal: true, name: 'Иван' })), ['me', 'teacher']);
   assert.deepEqual(captions(root), ['Иван · Вы', 'Анна']);
   assert.equal(localMic.track.attached.size, 0);
   assert.equal(remoteMic.track.attached.size, 0);
@@ -119,12 +119,44 @@ test('an Edge viewer avatar with the same original identity cannot hide the brid
   const camera = publication('teacher', Track.Source.Camera, 'camera');
   const bridge = participant('bridge:edge-1', [camera]);
   const call = room([bridge, participant('teacher')]);
-  stage.update(call);
+  stage.update(call, ['viewer', 'teacher']);
   const video = [...camera.track.attached][0];
-  stage.update(call);
+  stage.update(call, ['viewer', 'teacher']);
   assert.equal(stage.count, 2);
   assert.deepEqual(new Set(captions(root)), new Set(['viewer · Вы', 'teacher']));
   assert.equal([...camera.track.attached][0], video);
+});
+
+test('roster gates early and late media, retains avatars and keeps repeated tiles stable', () => {
+  browser();
+  const root = new Element();
+  const stage = new Stage(root);
+  const camera = publication('teacher', Track.Source.Camera, 'cam');
+  const screen = publication('teacher', Track.Source.ScreenShare, 'screen');
+  const outsider = publication('outsider', Track.Source.Camera, 'outside');
+  const call = room([participant('bridge:edge', [camera, screen, outsider])]);
+  stage.update(call);
+  assert.deepEqual(captions(root), []);
+  assert.equal(camera.track.attached.size, 0);
+  stage.update(call, ['viewer', 'teacher', 'absent']);
+  assert.deepEqual(captions(root), ['viewer · Вы', 'teacher', 'absent', 'teacher · Экран']);
+  const tiles = [...root.children];
+  assert.equal(tiles[2].children[0].hidden, false);
+  assert.equal(outsider.track.attached.size, 0);
+  stage.speakersChanged(['teacher']);
+  assert.equal(tiles[1].classList.contains('speaking'), true);
+  assert.equal(tiles[3].classList.contains('speaking'), true);
+  stage.update(call, ['viewer', 'teacher', 'absent']);
+  assert.deepEqual(root.children, tiles);
+  stage.update(call, ['viewer', 'absent']);
+  stage.update(call, ['viewer', 'absent']);
+  assert.deepEqual(captions(root), ['viewer · Вы', 'absent']);
+  assert.equal(camera.track.attached.size, 0);
+  assert.equal(screen.track.attached.size, 0);
+  assert.equal(root.classList.contains('sharing'), false);
+  stage.update(call, []);
+  assert.deepEqual(captions(root), []);
+  assert.equal(stage.count, 0);
 });
 
 test('malformed bridge publications and mirrored local media do not appear or play', () => {
@@ -133,7 +165,7 @@ test('malformed bridge publications and mirrored local media do not appear or pl
   const stage = new Stage(root);
   const invalid = publication('bridge:upstream', Track.Source.Camera, 'invalid');
   const self = publication('viewer', Track.Source.Microphone, 'self');
-  stage.update(room([participant('bridge:edge-1', [invalid, self])]));
+  stage.update(room([participant('bridge:edge-1', [invalid, self])]), ['viewer']);
   assert.deepEqual(captions(root), ['viewer · Вы']);
   assert.equal(stage.count, 1);
   assert.equal(invalid.track.attached.size, 0);

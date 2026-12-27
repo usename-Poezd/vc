@@ -58,6 +58,7 @@ type Participation struct {
 	} `json:"self"`
 	Hands        []Hand                `json:"raised_hands"`
 	Count        int                   `json:"count"`
+	Roster       []string              `json:"roster"`
 	Participants *[]ControlParticipant `json:"participants,omitempty"`
 }
 type ControlSnapshot struct {
@@ -220,7 +221,7 @@ func snapshot(epoch string, revision uint64, sessions []SessionState, user, sid,
 		}
 		return out
 	}
-	p := &Participation{Host: self.Admission.Host, Hands: make([]Hand, 0)}
+	p := &Participation{Host: self.Admission.Host, Hands: make([]Hand, 0), Roster: make([]string, 0)}
 	p.Self.User = user
 	p.Self.Hand = self.Hand
 	if p.Host {
@@ -231,7 +232,7 @@ func snapshot(epoch string, revision uint64, sessions []SessionState, user, sid,
 		if !s.Active {
 			continue
 		}
-		p.Count++
+		p.Roster = append(p.Roster, s.Admission.User)
 		if s.Hand {
 			p.Hands = append(p.Hands, Hand{s.Admission.User})
 		}
@@ -239,6 +240,7 @@ func snapshot(epoch string, revision uint64, sessions []SessionState, user, sid,
 			*p.Participants = append(*p.Participants, ControlParticipant{s.Admission.User, s.SID, s.Permissions, !s.Confirmed || s.Applied != s.Permissions})
 		}
 	}
+	p.Count = len(p.Roster)
 	out.Participation = p
 	return out
 }

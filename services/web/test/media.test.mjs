@@ -59,7 +59,7 @@ async function setup({ failProcessor = false, deferProcessor = false, deferCaptu
           packets.push({ request, options });
           if (respondControl) this.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({
             version: 1, epoch: 'origin-room', revision: 1, request_id: request.request_id,
-            participation: { is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: 1 },
+            participation: { is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: 1, roster: ['me'] },
           })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', undefined, 'vks:control');
         },
         publishTrack: async (track, options) => {
@@ -346,7 +346,7 @@ test('Call authenticates reliable reserved server snapshots and resyncs on SDK r
   assert.equal(app.packets[0].request.action, 'sync');
   const payload = new TextEncoder().encode(JSON.stringify({
     version: 1, epoch: 'origin', revision: 1, request_id: app.packets[0].request.request_id,
-    participation: { is_host: false, self: { user_id: 'me', hand_raised: true }, raised_hands: [{ user_id: 'me' }], count: 42 },
+    participation: { is_host: false, self: { user_id: 'me', hand_raised: true }, raised_hands: [{ user_id: 'me' }], count: 42, roster: ['me', ...Array.from({ length: 41 }, (_, i) => `user_${i}`)] },
   }));
   const deliver = (participant, kind = DataPacket_Kind.RELIABLE, topic = 'vks.control.state.v1', identity = 'vks:control') =>
     app.room.emit(RoomEvent.DataReceived, payload, participant, kind, topic, undefined, identity);
@@ -370,6 +370,38 @@ test('Call authenticates reliable reserved server snapshots and resyncs on SDK r
   assert.equal(app.timers.size, 0);
   deliver(undefined);
   assert.equal(app.call.control.participation, undefined);
+});
+
+test('accepted roster updates immediately, survives interruption and ignores late SDK media after leave', async () => {
+  const app = await setup({ respondControl: false });
+  const send = (roster, extra = {}) => app.room.emit(RoomEvent.DataReceived,
+    new TextEncoder().encode(JSON.stringify({
+      version: 1, epoch: 'origin', revision: 1,
+      participation: { is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: roster.length, roster },
+      ...extra,
+    })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', undefined, 'vks:control');
+  const tiles = () => app.root.children.filter(element => element.className === 'tile');
+  const captions = () => tiles().map(tile => tile.children[2].textContent);
+  assert.deepEqual(captions(), []);
+  send(['me', 'absent'], { request_id: app.packets[0].request.request_id });
+  await flush();
+  assert.deepEqual(captions(), ['me · Вы', 'absent']);
+  const [local, remote] = tiles();
+  send(['me', 'absent'], { revision: 2 });
+  assert.equal(tiles()[0], local);
+  assert.equal(tiles()[1], remote);
+  app.room.remoteParticipants.set('absent', { identity: 'absent', name: 'Анна', trackPublications: new Map() });
+  app.room.emit(RoomEvent.ParticipantConnected);
+  assert.deepEqual(captions(), ['me · Вы', 'Анна']);
+  app.room.emit(RoomEvent.SignalReconnecting);
+  assert.deepEqual(captions(), ['me · Вы', 'Анна']);
+  app.room.emit(RoomEvent.TrackSubscribed);
+  assert.deepEqual(captions(), ['me · Вы', 'Анна']);
+  await app.call.disconnect();
+  app.room.emit(RoomEvent.TrackSubscribed);
+  send(['me', 'late'], { revision: 99 });
+  assert.deepEqual(captions(), []);
+  assert.equal(app.timers.size, 0);
 });
 
 test('SDK automatic unpublish and stopped screen can be followed by an explicit new capture', async () => {

@@ -274,6 +274,47 @@ func TestBusNATSAdmissionControlReconciliationAndRemoteLiveness(t *testing.T) {
 	}
 }
 
+func TestBusPushesTracklessJoinAndLeaveWithoutEdgeReconciliation(t *testing.T) {
+	endpoint, _ := startControlNATS(t, "-1")
+	host := authorityAdmission("host", "origin-1", 1, true, MediaPermissions{})
+	guest := authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{})
+	controlAPI(t, endpoint, host, guest)
+	origin := controlBus(t, endpoint, "origin-1")
+	edge := controlBus(t, endpoint, "edge-1")
+	origin.BindRoom("meeting")
+	edge.BindRoom("meeting")
+	busAdmit(t, edge, guest, "PA_guest")
+	replies := make(chan ControlSnapshot, 64)
+	edge.Attach("meeting", "guest", "PA_guest", func(MediaPermissions) bool { return true }, func(v ControlSnapshot) { replies <- v })
+	edge.reconcile()
+	// Prevent the repair path from hiding missing pushes, independent of timing.
+	edge.reconcileMu.Lock()
+	defer edge.reconcileMu.Unlock()
+	awaitRoster := func(after uint64, want string) uint64 {
+		t.Helper()
+		timer := time.NewTimer(4 * time.Second)
+		defer timer.Stop()
+		for {
+			select {
+			case v := <-replies:
+				if v.Revision > after && v.Participation != nil && strings.Join(v.Participation.Roster, ",") == want {
+					if v.Participation.Participants != nil || v.ID != "" {
+						t.Fatal("guest push included private controls or a request ID")
+					}
+					return v.Revision
+				}
+			case <-timer.C:
+				t.Fatalf("no Edge push for roster %s", want)
+			}
+		}
+	}
+	busAdmit(t, origin, host, "PA_host")
+	h := origin.Attach("meeting", "host", "PA_host", func(MediaPermissions) bool { return true }, nil)
+	joined := awaitRoster(0, "guest,host")
+	h.Close()
+	awaitRoster(joined, "guest")
+}
+
 func TestBusProjectionRetriesApplicationAndRejectsStaleSessionOrRevision(t *testing.T) {
 	ad := authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{})
 	b := &Bus{sessions: make(map[string]map[string]*LocalSession)}

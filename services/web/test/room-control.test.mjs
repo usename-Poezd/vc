@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { browser, flush, load } from './helpers.mjs';
 
 const { RoomControl } = await load('room-control');
-const participation = () => ({ is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: 3 });
+const participation = () => ({ is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: 3, roster: ['me', 'student', 'teacher'] });
 const encode = value => new TextEncoder().encode(JSON.stringify(value));
 async function setup({ synced = true } = {}) {
   const dom = browser();
@@ -34,7 +34,7 @@ test('older correlated failures retain their actual error without replacing newe
   const command = app.control.request({ action: 'set_hand', raised: true });
   const denied = assert.rejects(command, error => error.code === 'forbidden');
   await flush();
-  const current = participation(); current.count = 9;
+  const current = participation(); current.roster = Array.from({ length: 9 }, (_, i) => `user_${i}`); current.count = 9;
   app.control.receive(encode(app.snapshot({ revision: 5, participation: current })));
   app.control.receive(encode(app.snapshot({ revision: 2, request_id: app.sent.at(-1).request_id, error: 'forbidden' })));
   await denied;
@@ -66,6 +66,12 @@ test('strict malformed and bounded snapshots cannot replace current state or ack
     { version: 2 }, { revision: -1 }, { revision: 1.5 }, { epoch: '' }, { epoch: 'x'.repeat(257) },
     { request_id: 1 }, { error: 'unexpected' }, { extra: true },
     { participation: { ...participation(), count: '9' } },
+    { participation: { ...participation(), roster: undefined } },
+    { participation: { ...participation(), roster: ['me', 'me', 'teacher'] } },
+    { participation: { ...participation(), roster: ['me', 'bridge:edge', 'teacher'] } },
+    { participation: { ...participation(), roster: ['me', 1, 'teacher'] } },
+    { participation: { ...participation(), roster: ['me', 'student'] } },
+    { participation: { ...participation(), count: 513, roster: Array.from({ length: 513 }, (_, i) => `user_${i}`) } },
     { participation: { ...participation(), self: { user_id: 'me', hand_raised: 1 } } },
     { participation: { ...participation(), raised_hands: [{ user_id: 'me' }, { user_id: 'me' }] } },
     { participation: { ...participation(), raised_hands: Array.from({ length: 513 }, (_, i) => ({ user_id: `${i}` })) } },
@@ -78,6 +84,23 @@ test('strict malformed and bounded snapshots cannot replace current state or ack
   app.control.receive(new Uint8Array([0xff]));
   app.control.receive(encode(null));
   assert.equal(app.control.participation, current);
+  app.control.close();
+});
+
+test('invalid correlated roster cannot acknowledge a pending command', async () => {
+  const app = await setup();
+  const request = app.control.request({ action: 'set_hand', raised: true });
+  let settled = false;
+  void request.then(() => { settled = true; });
+  await flush();
+  const request_id = app.sent.at(-1).request_id;
+  app.control.receive(encode(app.snapshot({ revision: 2, request_id,
+    participation: { ...participation(), roster: ['me'] } })));
+  await flush();
+  assert.equal(settled, false);
+  assert.deepEqual(app.control.participation.roster, ['me', 'student', 'teacher']);
+  app.control.receive(encode(app.snapshot({ revision: 2, request_id })));
+  await request;
   app.control.close();
 });
 
@@ -108,7 +131,7 @@ test('new authority epoch requires a correlated full sync and accepts a reset re
   assert.equal(app.control.participation.count, 3);
   await flush();
   assert.equal(app.sent.at(-1).action, 'sync');
-  const state = participation(); state.count = 1;
+  const state = participation(); state.count = 1; state.roster = ['me'];
   app.control.receive(encode(app.snapshot({ epoch: 'origin-2', revision: 0, request_id: app.sent.at(-1).request_id, participation: state })));
   await flush();
   assert.equal(app.control.ready, true);

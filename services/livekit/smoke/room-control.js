@@ -74,7 +74,12 @@
     assert(initial.participation.participants.length === 2, 'Host participant list must exclude self');
     const guestView = await sync(guest);
     assert(!guestView.participation.is_host && !guestView.participation.participants, 'Guest received privileged host participant list');
-    assert((await sync(remote)).epoch === epoch, 'Edge has independent authority epoch');
+    const remoteView = await sync(remote);
+    assert(remoteView.epoch === epoch, 'Edge has independent authority epoch');
+    for (const view of [initial, guestView, remoteView]) {
+      assert(view.participation.roster.join(',') === 'guest,host,remote', 'Trackless users missing from public roster');
+    }
+    assert(!remoteView.participation.participants, 'Edge guest received host controls');
     await permission(guest, remote, 'microphone', true, 'forbidden');
     await remote.smoke.control.command('set_hand', { raised: 'true' }, 'invalid_request');
     await host.smoke.control.command('set_permission', { user_id: 'remote', participant_sid: remote.localParticipant.sid, source: 'other', allowed: true }, 'invalid_request');
@@ -134,7 +139,8 @@
 
     await guest.disconnect();
     await host.disconnect();
-    await until('Edge-only room count', async () => (await sync(remote)).participation.count === 1);
+    await until('Edge receives departures without requesting sync', () =>
+      remote.smoke.control.states.at(-1)?.participation?.roster.join(',') === 'remote');
     // Cross the normal upstream idle-room sweep with short private SFU timeouts.
     // Keep checking actual snapshots and ListRooms, not merely sleeping.
     const keepAliveUntil = performance.now() + 12000;
@@ -146,6 +152,8 @@
     }
     host = await join('host');
     assert((await sync(host)).epoch === epoch, 'Origin local rejoin created competing authority');
+    await until('Edge receives trackless Origin rejoin', () =>
+      remote.smoke.control.states.at(-1)?.participation?.roster.join(',') === 'host,remote');
     await event('remote-only-participant-keeps-origin-room-alive');
     await host.disconnect();
     await remote.disconnect();

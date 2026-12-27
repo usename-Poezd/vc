@@ -66,6 +66,7 @@ export class Call {
   private readonly attempts: Record<Source, number> = { microphone: 0, camera: 0, screen: 0 };
   private readonly permissions: Record<Source, boolean> = { microphone: false, camera: false, screen: false };
   private closed = false;
+  private roster: readonly string[] = [];
 
   private readonly permissionsChanged = () => {
     if (this.closed) return;
@@ -116,7 +117,15 @@ export class Call {
     this.stage = new Stage(root);
     this.control = new RoomControl(
       payload => this.room.localParticipant.publishData(payload, { reliable: true, topic: requestTopic }),
-      onChange, onControlError,
+      () => {
+        const roster = this.control.participation?.roster;
+        if (!this.closed && roster && (roster.length !== this.roster.length
+          || roster.some((identity, index) => identity !== this.roster[index]))) {
+          this.roster = roster;
+          this.stage.update(this.room, roster);
+        }
+        onChange();
+      }, onControlError,
     );
     this.room.on(RoomEvent.DataReceived, (payload, participant, kind, topic, _encryption, participantIdentity) => {
       // SFU-authored packets carry an authenticated identity but no remote peer.
@@ -177,7 +186,7 @@ export class Call {
         if (publication.isDesired !== wanted) publication.setSubscribed(wanted);
       }
     }
-    this.stage.update(this.room);
+    this.stage.update(this.room, this.control.participation?.roster);
     this.onChange();
   }
 

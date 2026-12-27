@@ -21,9 +21,9 @@ class Tile {
     this.element.append(this.avatar, this.video, this.caption);
   }
 
-  update(participant: Participant, track?: Track) {
-    const local = participant.isLocal;
-    const name = participant.identity === this.identity
+  update(participant: Participant | undefined, track?: Track) {
+    const local = !!participant?.isLocal;
+    const name = participant?.identity === this.identity
       ? participant.name?.trim() || this.identity : this.identity;
     this.element.classList.toggle('local', local);
     this.caption.textContent = `${name}${this.screen ? ' · Экран' : ''}${local ? ' · Вы' : ''}`;
@@ -50,7 +50,7 @@ export class Stage {
   constructor(private readonly root: HTMLElement) {}
   get count() { return this.participants; }
 
-  private show(key: string, identity: string, participant: Participant, screen: boolean, track?: Track) {
+  private show(key: string, identity: string, participant: Participant | undefined, screen: boolean, track?: Track) {
     let tile = this.tiles.get(key);
     if (!tile) {
       tile = new Tile(identity, screen);
@@ -61,27 +61,25 @@ export class Stage {
     tile.speaking(this.active.has(identity));
   }
 
-  update(room: Room) {
+  update(room: Room, roster: readonly string[] = []) {
     const visible = new Set<string>();
-    const people = new Map<string, { participant: Participant; track?: Track }>();
+    const people = new Map<string, { participant?: Participant; track?: Track }>();
+    for (const identity of roster) people.set(identity, {});
     const screens = new Map<string, { participant: Participant; track?: Track }>();
     const render = (participant: Participant) => {
       const bridge = participant.identity.startsWith('bridge:');
-      if (!bridge && !isUser(participant.identity)) return;
-      if (!bridge && !people.has(participant.identity)) people.set(participant.identity, { participant });
+      const direct = people.get(participant.identity);
+      if (!bridge && !direct) return;
+      if (direct) direct.participant = participant;
       for (const publication of participant.trackPublications.values()) {
         const identity = bridge ? publication.trackName : participant.identity;
-        if (!isUser(identity) || (bridge && identity === room.localParticipant.identity)) continue;
-        let person = people.get(identity);
-        if (!person) {
-          person = { participant };
-          people.set(identity, person);
-        }
+        const person = direct ?? people.get(identity);
+        if (!person || (bridge && identity === room.localParticipant.identity)) continue;
         const track = publication.isMuted ? undefined : publication.track;
         // Direct cameras win over mirrored ones; an empty viewer avatar does not.
         if (publication.source === Track.Source.Camera && publication.kind === Track.Kind.Video
           && (!person.track || !bridge)) {
-          person.participant = participant;
+          if (!bridge || !person.participant) person.participant = participant;
           person.track = track;
         }
         if (publication.source === Track.Source.ScreenShare && publication.kind === Track.Kind.Video

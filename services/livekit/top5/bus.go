@@ -61,13 +61,14 @@ type peerFence struct {
 	retired  map[string]bool
 }
 type roomBinding struct {
-	controlMu sync.Mutex
-	peers     map[string]*peerFence
-	authority *Authority
-	remote    map[string]time.Time
-	origin    string
-	epoch     string
-	ended     bool
+	controlMu  sync.Mutex
+	lastPushed uint64
+	peers      map[string]*peerFence
+	authority  *Authority
+	remote     map[string]time.Time
+	origin     string
+	epoch      string
+	ended      bool
 }
 type LocalSession struct {
 	mu          sync.Mutex
@@ -469,6 +470,19 @@ func (b *Bus) handle(m *nats.Msg) {
 	if json.Unmarshal(m.Data, &q) != nil || q.Version != 1 || !ValidID(q.Meeting) {
 		return
 	}
+	if q.Op == "projection" {
+		// A push can neither establish authority nor change a room's epoch.
+		// Only admission/reconciliation can do that. project fences each SID
+		// and revision against delayed pushes and concurrent request replies.
+		b.mu.Lock()
+		r := b.rooms[q.Meeting]
+		trusted := r != nil && r.origin == source && r.epoch == q.Epoch && !r.ended
+		b.mu.Unlock()
+		if trusted && q.Epoch != "" && q.Revision != 0 && len(q.Sessions) != 0 && q.Error == "" {
+			b.project(q.Meeting, q)
+		}
+		return
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
 	response, err := b.process(ctx, source, q)
@@ -602,9 +616,40 @@ func (b *Bus) process(ctx context.Context, source string, q controlEnvelope) (co
 		}
 		b.mu.Unlock()
 	}
-	b.project(q.Meeting, out)
+	b.distribute(r, source, out)
 	return out, nil
 }
+
+// Called under controlMu. The requesting Edge gets the same view in its reply;
+// other connected edges need not wait for their next periodic reconciliation.
+func (b *Bus) distribute(r *roomBinding, source string, v controlEnvelope) {
+	b.project(v.Meeting, v)
+	if v.Error != "" || v.Revision <= r.lastPushed {
+		return
+	}
+	r.lastPushed = v.Revision
+	var targets []string
+	b.mu.Lock()
+	for node := range r.remote {
+		if node != source {
+			targets = append(targets, node)
+		}
+	}
+	b.mu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	v.Op = "projection"
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return
+	}
+	for _, node := range targets {
+		// Core is best effort. The periodic full exchange repairs missed pushes.
+		_ = b.nc.Publish("roomctl."+node+".from."+b.node, raw)
+	}
+}
+
 func (b *Bus) project(meeting string, v controlEnvelope) {
 	b.mu.Lock()
 	locals := make([]*LocalSession, 0, len(b.sessions[meeting]))
@@ -769,10 +814,15 @@ func (b *Bus) reconcile() {
 			}
 			r.controlMu.Lock()
 			b.mu.Lock()
-			last := r.remote[node]
+			expired := time.Since(r.remote[node]) > 20*time.Second
+			if expired {
+				delete(r.remote, node)
+			}
 			b.mu.Unlock()
-			if time.Since(last) > 20*time.Second {
+			if expired {
 				r.authority.reconcile(node, nil)
+				epoch, revision, states := r.authority.view()
+				b.distribute(r, node, controlEnvelope{Version: 1, Meeting: r.authority.Meeting, Epoch: epoch, Revision: revision, Sessions: states})
 			}
 			r.controlMu.Unlock()
 		}

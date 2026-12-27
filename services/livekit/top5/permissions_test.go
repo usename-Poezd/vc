@@ -1,9 +1,50 @@
 package audio
 
 import (
+	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 )
+
+func TestSnapshotRosterActivityAndPrivacy(t *testing.T) {
+	sessions := []SessionState{
+		{Admission: Admission{User: "guest"}, SID: "PA_guest", Active: true},
+		{Admission: Admission{User: "absent"}, SID: "PA_absent"},
+		{Admission: Admission{User: "host", Host: true}, SID: "PA_host", Active: true},
+	}
+	guest := snapshot("epoch", 1, sessions, "guest", "PA_guest", "", "").Participation
+	if !reflect.DeepEqual(guest.Roster, []string{"guest", "host"}) || guest.Count != len(guest.Roster) {
+		t.Fatalf("guest roster: %+v", guest)
+	}
+	data, err := json.Marshal(guest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, private := range []string{"participants", "participant_sid", "permissions", "PA_"} {
+		if strings.Contains(string(data), private) {
+			t.Fatalf("guest leaked %q: %s", private, data)
+		}
+	}
+	host := snapshot("epoch", 1, sessions, "host", "PA_host", "", "").Participation
+	if !reflect.DeepEqual(host.Roster, guest.Roster) || host.Participants == nil || len(*host.Participants) != 1 || (*host.Participants)[0].User != "guest" {
+		t.Fatalf("host composition: %+v", host)
+	}
+	sessions[0].Active = false
+	left := snapshot("epoch", 2, sessions, "guest", "PA_guest", "", "").Participation
+	if !reflect.DeepEqual(left.Roster, []string{"host"}) || left.Count != 1 {
+		t.Fatalf("departed self remains: %+v", left)
+	}
+	sessions[2].Active = false
+	empty := snapshot("epoch", 3, sessions, "guest", "PA_guest", "", "").Participation
+	if empty.Roster == nil || len(empty.Roster) != 0 || empty.Count != 0 {
+		t.Fatalf("empty roster: %+v", empty)
+	}
+	data, err = json.Marshal(empty)
+	if err != nil || !strings.Contains(string(data), `"roster":[]`) {
+		t.Fatalf("empty roster JSON: %s, %v", data, err)
+	}
+}
 
 func controlBool(value bool) *bool { return &value }
 

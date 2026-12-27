@@ -28,11 +28,12 @@
     },
     "participant": {"type":"object","additionalProperties":false,"required":["user_id","participant_sid","permissions","pending"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"},"participant_sid":{"$ref":"#/$defs/sid"},"permissions":{"$ref":"common.schema.json#/$defs/media_permissions"},"pending":{"type":"boolean"}}},
     "participation": {
-      "type":"object","additionalProperties":false,"required":["is_host","self","raised_hands","count"],
+      "type":"object","additionalProperties":false,"required":["is_host","self","raised_hands","count","roster"],
       "properties":{
         "is_host":{"type":"boolean"},
         "self":{"type":"object","additionalProperties":false,"required":["user_id","hand_raised"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"},"hand_raised":{"type":"boolean"}}},
         "raised_hands":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["user_id"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"}}}},
+        "roster":{"type":"array","uniqueItems":true,"items":{"$ref":"common.schema.json#/$defs/id"},"description":"All active user IDs in snapshot order, including self when active. count equals roster length; an empty roster is []."},
         "count":{"type":"integer","minimum":0},"participants":{"type":"array","items":{"$ref":"#/$defs/participant"}}
       },
       "allOf":[{"if":{"properties":{"is_host":{"const":true}}},"then":{"required":["participants"]},"else":{"not":{"required":["participants"]}}}]
