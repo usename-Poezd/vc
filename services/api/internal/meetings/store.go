@@ -85,7 +85,7 @@ func updateMeetingState(ctx context.Context, tx pgx.Tx, id, next, origin string)
 		recordingID = &id
 	}
 
-	return scanMeeting(tx.QueryRow(ctx, `UPDATE meetings SET meeting_state = $2,
+	m, err := scanMeeting(tx.QueryRow(ctx, `UPDATE meetings SET meeting_state = $2,
 				recording_id = CASE WHEN $2 = 'live' THEN $3::uuid ELSE recording_id END,
 				recording_node_id = CASE WHEN $2 = 'live' THEN $4 ELSE recording_node_id END,
 				started_at = CASE WHEN $2 = 'live' THEN statement_timestamp() ELSE started_at END,
@@ -93,32 +93,43 @@ func updateMeetingState(ctx context.Context, tx pgx.Tx, id, next, origin string)
 				duration_ms = CASE WHEN $2 = 'ended' THEN GREATEST(0, floor(extract(epoch FROM
 					(GREATEST(statement_timestamp(), started_at) - started_at)) * 1000))::bigint ELSE duration_ms END
 				WHERE meeting_id = $1 RETURNING `+meetingColumns, id, next, recordingID, origin))
+	if err != nil {
+		return meeting{}, err
+	}
+	if next == "live" {
+		_, err = tx.Exec(ctx, `INSERT INTO meeting_lifecycle_deliveries (meeting_id, node_id)
+			VALUES ($1, $2) ON CONFLICT DO NOTHING`, id, origin)
+	} else if next == "ended" {
+		// Include pre-cutover admissions and Origin, as well as every node
+		// registered by joins during this meeting's lifetime.
+		_, err = tx.Exec(ctx, `INSERT INTO meeting_lifecycle_deliveries (meeting_id, node_id)
+			SELECT meeting_id, last_joined_node_id FROM meeting_participants
+			WHERE meeting_id = $1 AND last_joined_node_id IS NOT NULL
+			UNION SELECT meeting_id, recording_node_id FROM meetings
+			WHERE meeting_id = $1 AND recording_node_id IS NOT NULL
+			ON CONFLICT DO NOTHING`, id)
+		if err == nil {
+			_, err = tx.Exec(ctx, `UPDATE meeting_lifecycle_deliveries
+				SET pending = true, next_attempt_at = statement_timestamp()
+				WHERE meeting_id = $1`, id)
+		}
+	}
+	return m, err
 }
 
 func insertParticipant(ctx context.Context, tx pgx.Tx, meetingID, userID, nodeID, joinID string, host bool) error {
-	_, err := tx.Exec(ctx, `INSERT INTO meeting_participants
-			(meeting_id, user_id, last_joined_node_id, join_id, microphone, camera, screen)
-			VALUES ($1, $2, $3, $4, CASE WHEN $5 THEN true ELSE NULL END,
-				CASE WHEN $5 THEN true ELSE NULL END, CASE WHEN $5 THEN true ELSE NULL END)
+	_, err := tx.Exec(ctx, `WITH admission AS (
+			INSERT INTO meeting_participants
+				(meeting_id, user_id, last_joined_node_id, join_id, is_host, generation)
+			VALUES ($1, $2, $3, $4, $5, 1)
 			ON CONFLICT (meeting_id, user_id) DO UPDATE SET
 				last_joined_node_id = EXCLUDED.last_joined_node_id,
-				join_id = EXCLUDED.join_id, participant_sid = NULL, last_seen_at = NULL,
-				hand_raised = false, applied_revision = 0,
-				permission_revision = meeting_participants.permission_revision + 1,
-				microphone = CASE WHEN $5 THEN true WHEN meeting_participants.microphone IS FALSE THEN false ELSE NULL END,
-				camera = CASE WHEN $5 THEN true WHEN meeting_participants.camera IS FALSE THEN false ELSE NULL END,
-				screen = CASE WHEN $5 THEN true WHEN meeting_participants.screen IS FALSE THEN false ELSE NULL END`,
+				join_id = EXCLUDED.join_id, is_host = EXCLUDED.is_host,
+				generation = meeting_participants.generation + 1
+			RETURNING meeting_id, last_joined_node_id)
+			INSERT INTO meeting_lifecycle_deliveries (meeting_id, node_id)
+			SELECT meeting_id, last_joined_node_id FROM admission WHERE true ON CONFLICT DO NOTHING`,
 		meetingID, userID, nodeID, joinID, host)
-	return err
-}
-
-func updateParticipantHand(ctx context.Context, tx pgx.Tx, meetingID, userID string, raised bool) error {
-	result, err := tx.Exec(ctx, `UPDATE meeting_participants SET hand_raised = $3
-				WHERE meeting_id = $1 AND user_id = $2 AND join_id IS NOT NULL`, meetingID, userID, raised)
-	if err == nil && result.RowsAffected() == 0 {
-		return forbidden
-	}
-
 	return err
 }
 

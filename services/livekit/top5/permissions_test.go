@@ -1,279 +1,335 @@
 package audio
 
 import (
-	"context"
-	"encoding/json"
 	"strings"
-	"sync"
 	"testing"
-	"time"
-
-	"github.com/nats-io/nats.go"
 )
 
-func permissionSnapshot(now time.Time) PermissionSnapshot {
-	return PermissionSnapshot{1, "edge-1", "meeting", "alice", "join", "PA_session", now, 1, MediaPermissions{Microphone: true}, now.Add(grantLifetime)}
+func controlBool(value bool) *bool { return &value }
+
+func authorityAdmission(user, node string, generation uint64, host bool, defaults MediaPermissions) Admission {
+	return Admission{Version: 1, Meeting: "meeting", User: user, Join: "join-" + user, Node: node, Origin: "origin-1", Generation: generation, Host: host, Defaults: defaults}
 }
 
-func permissionSession(t *testing.T, apply func(MediaPermissions) bool) (*Bus, *PermissionSession) {
+func authorityJoin(t *testing.T, a *Authority, ad Admission, sid string) {
 	t.Helper()
-	b := testGrantBus()
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &PermissionSession{bus: b, key: grantKey{"meeting", "alice"}, join: "join", sid: "PA_session", apply: apply, ctx: ctx, cancel: cancel}
-	b.permissions = map[grantKey]*PermissionSession{s.key: s}
-	t.Cleanup(b.Close)
-	return b, s
+	if code := a.admit(ad, sid); code != "" {
+		t.Fatalf("admit %s: %s", ad.User, code)
+	}
+	// Admission reserves a session; only the transport's active roster makes
+	// it visible. Preserve other live transports on this node.
+	var roster []SessionState
+	for _, state := range a.states() {
+		if state.Admission.Node == ad.Node && (state.Active || state.Admission.User == ad.User && state.SID == sid) {
+			state.Active = true
+			roster = append(roster, state)
+		}
+	}
+	a.reconcile(ad.Node, roster)
 }
 
-func TestPermissionStrictSnapshot(t *testing.T) {
-	now := time.Now().UTC()
-	snapshot := permissionSnapshot(now)
-	data := string(busJSON(t, snapshot))
-	if _, ok := parsePermission([]byte(data), "edge-1", now); !ok {
-		t.Fatal("valid snapshot rejected")
-	}
-	for _, invalid := range []string{
-		strings.Replace(data, `"version":1`, `"version":1,"version":1`, 1),
-		strings.Replace(data, `"camera":false`, `"camera":null`, 1),
-		strings.Replace(data, `"camera":false,`, ``, 1),
-		strings.Replace(data, `"screen":false`, `"screen":false,"audio":true`, 1),
-		strings.Replace(data, `"join_id":"join"`, `"join_id":"join.*"`, 1),
-		strings.Replace(data, `"participant_sid":"PA_session"`, `"participant_sid":"PA_bad_sid"`, 1),
-		strings.Replace(data, `"revision":1`, `"revision":0`, 1),
-		strings.Replace(data, `"node_id":"edge-1"`, `"node_id":"origin-1"`, 1),
-		strings.Replace(data, `"version":1`, `"version":1,"extra":false`, 1),
-		data + `{}`, strings.Repeat(" ", 4097),
-	} {
-		if _, ok := parsePermission([]byte(invalid), "edge-1", now); ok {
-			t.Fatalf("invalid snapshot accepted: %s", invalid)
-		}
-	}
-	for _, at := range []time.Time{now.Add(-time.Nanosecond), snapshot.Expires} {
-		if _, ok := parsePermission([]byte(data), "edge-1", at); ok {
-			t.Fatal("future or expired snapshot accepted")
-		}
-	}
-	snapshot.Expires = snapshot.Expires.Add(time.Nanosecond)
-	if _, ok := parsePermission(busJSON(t, snapshot), "edge-1", now); ok {
-		t.Fatal("wrong lifetime accepted")
+func authorityCommand(t *testing.T, a *Authority, node, user, sid string, request ControlRequest) {
+	t.Helper()
+	if code := a.command(node, user, sid, a.Epoch, request); code != "" {
+		t.Fatalf("%s by %s: %s", request.Action, user, code)
 	}
 }
 
-func TestPermissionRevisionExpiryAndRecovery(t *testing.T) {
-	now := time.Now().UTC()
-	var applied []MediaPermissions
-	b, s := permissionSession(t, func(p MediaPermissions) bool { applied = append(applied, p); return true })
-	snap := permissionSnapshot(now)
-	if !b.acceptPermission(busJSON(t, snap), now) {
-		t.Fatal("initial grant rejected")
+func authoritySnapshot(a *Authority, user, sid string) ControlSnapshot {
+	epoch, revision, states := a.view()
+	return snapshot(epoch, revision, states, user, sid, "", "")
+}
+
+func authorityParticipant(t *testing.T, a *Authority, user string) ControlParticipant {
+	t.Helper()
+	view := authoritySnapshot(a, "host", "PA_host")
+	if view.Participation == nil || view.Participation.Participants == nil {
+		t.Fatal("host did not receive participant permissions")
 	}
-	if !s.accept(snap, now) || len(applied) != 1 {
-		t.Fatal("duplicate reapplied")
-	}
-	conflict := snap
-	conflict.Permissions.Camera = true
-	if s.accept(conflict, now) {
-		t.Fatal("same revision conflict accepted")
-	}
-	for _, change := range []func(*PermissionSnapshot){
-		func(p *PermissionSnapshot) { p.Join = "other" }, func(p *PermissionSnapshot) { p.SID = "PA_other" },
-		func(p *PermissionSnapshot) { p.Meeting = "other" }, func(p *PermissionSnapshot) { p.User = "other" }, func(p *PermissionSnapshot) { p.Node = "other" },
-	} {
-		bad := snap
-		change(&bad)
-		if s.accept(bad, now) {
-			t.Fatal("wrong session accepted")
+	for _, participant := range *view.Participation.Participants {
+		if participant.User == user {
+			return participant
 		}
 	}
-	newer := snap
-	newer.Revision = 2
-	newer.Issued = now.Add(time.Second)
-	newer.Expires = newer.Issued.Add(grantLifetime)
-	newer.Permissions.Camera = true
-	if !s.accept(newer, newer.Issued) {
-		t.Fatal("new revision rejected")
+	t.Fatalf("participant %s absent from host snapshot", user)
+	return ControlParticipant{}
+}
+
+func TestAuthorityHostAllSourcesAndGuestDefaults(t *testing.T) {
+	a := NewAuthority("meeting")
+	t.Cleanup(a.Close)
+	authorityJoin(t, a, authorityAdmission("host", "origin-1", 1, true, MediaPermissions{}), "PA_host")
+	defaults := MediaPermissions{Microphone: true, Screen: true}
+	authorityJoin(t, a, authorityAdmission("guest", "edge-1", 1, false, defaults), "PA_guest")
+	guest := authorityParticipant(t, a, "guest")
+	if guest.Permissions != defaults || !guest.Pending {
+		t.Fatalf("guest defaults/application state: %+v", guest)
 	}
-	if s.accept(snap, newer.Issued) {
-		t.Fatal("old revision accepted")
+	for _, state := range a.states() {
+		if state.Admission.User == "host" && state.Permissions != (MediaPermissions{Microphone: true, Camera: true, Screen: true}) {
+			t.Fatalf("host lacks publication rights: %+v", state.Permissions)
+		}
 	}
-	s.expire(snap.Expires)
-	if len(applied) != 2 {
-		t.Fatal("obsolete expiry revoked fresh snapshot")
-	}
-	s.expire(newer.Expires)
-	if applied[len(applied)-1] != (MediaPermissions{}) || s.revision != 2 {
-		t.Fatal("expiry did not revoke while retaining revision")
-	}
-	newer.Issued = newer.Expires
-	newer.Expires = newer.Issued.Add(grantLifetime)
-	if !s.accept(newer, newer.Issued) || applied[len(applied)-1] != newer.Permissions {
-		t.Fatal("same revision recovery failed")
-	}
-	s.Close()
-	if s.accept(newer, newer.Issued) {
-		t.Fatal("closed session accepted snapshot")
+	view := authoritySnapshot(a, "guest", "PA_guest")
+	if view.Participation == nil || view.Participation.Host || view.Participation.Count != 2 || view.Participation.Participants != nil {
+		t.Fatalf("guest presence/privacy snapshot: %+v", view)
 	}
 }
 
-func TestPermissionDeniedFencesDelayedSetUntilSync(t *testing.T) {
-	for _, reason := range []string{"meeting-ended", "rejoined-on-other-node"} {
-		t.Run(reason, func(t *testing.T) {
-			now := time.Now().UTC()
-			var applied []MediaPermissions
-			b, s := permissionSession(t, func(p MediaPermissions) bool { applied = append(applied, p); return true })
-			snapshot := permissionSnapshot(now)
-			if !s.accept(snapshot, now) {
-				t.Fatal("initial set rejected")
+func TestAuthorityManualJoinPreservesFalseResetsTrueWhileResumePreserves(t *testing.T) {
+	for _, source := range []string{"microphone", "camera", "screen"} {
+		t.Run(source, func(t *testing.T) {
+			a := NewAuthority("meeting")
+			t.Cleanup(a.Close)
+			authorityJoin(t, a, authorityAdmission("host", "origin-1", 1, true, MediaPermissions{}), "PA_host")
+			defaults := MediaPermissions{Microphone: true, Camera: true, Screen: true}
+			guest := authorityAdmission("guest", "edge-1", 1, false, defaults)
+			authorityJoin(t, a, guest, "PA_guest")
+			deny := ControlRequest{Version: 1, ID: "deny", Action: "set_permission", User: "guest", SID: "PA_guest", Source: source, Allowed: controlBool(false)}
+			authorityCommand(t, a, "origin-1", "host", "PA_host", deny)
+			expected := defaults
+			switch source {
+			case "microphone":
+				expected.Microphone = false
+			case "camera":
+				expected.Camera = false
+			case "screen":
+				expected.Screen = false
 			}
-			// The SQL state may have ended or moved to another node/join after
-			// this command committed; denial invalidates even a recent set.
-			s.denied()
-			if s.confirmed || applied[len(applied)-1] != (MediaPermissions{}) {
-				t.Fatal("denied did not revoke")
+			a.reconcile("edge-1", nil)
+			authorityJoin(t, a, guest, "PA_guest")
+			if got := authorityParticipant(t, a, "guest").Permissions; got != expected {
+				t.Fatalf("resume lost denial: %+v", got)
 			}
-			delayed := snapshot
-			delayed.Issued = now.Add(time.Second)
-			delayed.Expires = delayed.Issued.Add(grantLifetime)
-			if b.acceptPermission(busJSON(t, delayed), delayed.Issued) {
-				t.Fatal("delayed committed set restored invalid session")
+			guest.Generation++
+			guest.Join = "manual-2"
+			authorityJoin(t, a, guest, "PA_second")
+			if got := authorityParticipant(t, a, "guest").Permissions; got != expected {
+				t.Fatalf("manual admission lost denial: %+v", got)
 			}
-			delayed.Revision++
-			delayed.Permissions.Camera = true
-			if b.acceptPermission(busJSON(t, delayed), delayed.Issued) {
-				t.Fatal("newer delayed revision bypassed denial")
+
+			// An explicit allow removes the persistent false override. The allow
+			// itself survives SDK resume, but not a subsequent manual admission.
+			allow := deny
+			allow.ID, allow.SID, allow.Allowed = "allow", "PA_second", controlBool(true)
+			authorityCommand(t, a, "origin-1", "host", "PA_host", allow)
+			a.reconcile("edge-1", nil)
+			authorityJoin(t, a, guest, "PA_second")
+			if got := authorityParticipant(t, a, "guest").Permissions; got != defaults {
+				t.Fatalf("resume reset explicit allow: %+v", got)
 			}
-			replaced := delayed
-			replaced.Node, replaced.Join, replaced.SID = "origin-1", "next", "PA_next"
-			if s.acceptSync(replaced, delayed.Issued) || !s.fenced {
-				t.Fatal("different session unfenced old transport")
-			}
-			snapshot.Issued, snapshot.Expires = delayed.Issued, delayed.Expires
-			if !s.acceptSync(snapshot, snapshot.Issued) || s.fenced || applied[len(applied)-1] != snapshot.Permissions {
-				t.Fatal("successful sync did not recover same revision")
-			}
-			if !b.acceptPermission(busJSON(t, delayed), delayed.Issued) {
-				t.Fatal("revalidated transport rejected current set")
+			guest.Generation++
+			guest.Join, guest.Defaults = "manual-3", MediaPermissions{}
+			authorityJoin(t, a, guest, "PA_third")
+			if got := authorityParticipant(t, a, "guest").Permissions; got != (MediaPermissions{}) {
+				t.Fatalf("manual admission retained explicit allow: %+v", got)
 			}
 		})
 	}
 }
 
-func TestPermissionQueuedSnapshotCannotExtendExpiredLease(t *testing.T) {
-	now := time.Now().UTC().Add(-grantLifetime - time.Second)
-	_, s := permissionSession(t, func(MediaPermissions) bool { t.Fatal("expired queued snapshot applied"); return true })
-	snapshot := permissionSnapshot(now)
-	if s.accept(snapshot, now) {
-		t.Fatal("pre-lock timestamp extended expired lease")
+func TestAuthorityHandsAuthorizationAndRequestIdempotence(t *testing.T) {
+	a := NewAuthority("meeting")
+	t.Cleanup(a.Close)
+	authorityJoin(t, a, authorityAdmission("host", "origin-1", 1, true, MediaPermissions{}), "PA_host")
+	authorityJoin(t, a, authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{}), "PA_guest")
+	raise := ControlRequest{Version: 1, ID: "raise", Action: "set_hand", Raised: controlBool(true)}
+	authorityCommand(t, a, "edge-1", "guest", "PA_guest", raise)
+	before := authoritySnapshot(a, "guest", "PA_guest")
+	authorityCommand(t, a, "edge-1", "guest", "PA_guest", raise)
+	after := authoritySnapshot(a, "guest", "PA_guest")
+	if before.Revision != after.Revision || after.Participation == nil || !after.Participation.Self.Hand || len(after.Participation.Hands) != 1 || after.Participation.Hands[0].User != "guest" {
+		t.Fatalf("hand assignment/retry changed state incorrectly: %+v", after)
 	}
-}
-
-func TestPermissionCloseWaitsForApplication(t *testing.T) {
-	entered, release, closed := make(chan struct{}), make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	_, s := permissionSession(t, func(MediaPermissions) bool {
-		once.Do(func() { close(entered); <-release })
-		return true
-	})
-	now := time.Now().UTC()
-	done := make(chan struct{})
-	go func() { s.accept(permissionSnapshot(now), now); close(done) }()
-	<-entered
-	go func() { s.Close(); close(closed) }()
-	select {
-	case <-closed:
-		t.Fatal("close passed in-flight application")
-	default:
+	conflict := raise
+	conflict.Raised = controlBool(false)
+	if code := a.command("edge-1", "guest", "PA_guest", a.Epoch, conflict); code != "invalid_request" {
+		t.Fatalf("conflicting request ID: %q", code)
 	}
-	close(release)
-	awaitBus(t, done)
-	awaitBus(t, closed)
-}
-
-func TestPermissionNATSSyncSetReplacementAndDenied(t *testing.T) {
-	endpoint, _ := startGrantNATS(t, "-1")
-	api := apiGrantNATS(t, endpoint)
-	firstRequest := make(chan *nats.Msg, 8)
-	_, err := api.Subscribe("permissions.edge-1.sync", func(msg *nats.Msg) { firstRequest <- msg })
-	if err != nil {
-		t.Fatal(err)
+	permission := ControlRequest{Version: 1, ID: "unauthorized", Action: "set_permission", User: "host", SID: "PA_host", Source: "screen", Allowed: controlBool(false)}
+	if code := a.command("edge-1", "guest", "PA_guest", a.Epoch, permission); code != "forbidden" {
+		t.Fatalf("guest changed another participant: %q", code)
 	}
-	if err = api.Flush(); err != nil {
-		t.Fatal(err)
+	permission.ID = "host-self-target"
+	if code := a.command("origin-1", "host", "PA_host", a.Epoch, permission); code != "forbidden" {
+		t.Fatalf("host self-target control changed host rights: %q", code)
 	}
-	b, err := Connect("edge-1", endpoint, "secret", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(b.Close)
-	var mu sync.Mutex
-	var applied []MediaPermissions
-	revokedSignal := make(chan struct{}, 8)
-	callback := func(p MediaPermissions) bool {
-		mu.Lock()
-		applied = append(applied, p)
-		mu.Unlock()
-		if p == (MediaPermissions{}) {
-			revokedSignal <- struct{}{}
+	for _, call := range []struct{ node, user, sid, epoch string }{
+		{"origin-1", "guest", "PA_guest", a.Epoch},
+		{"edge-1", "guest", "PA_old", a.Epoch},
+		{"edge-1", "absent", "PA_guest", a.Epoch},
+	} {
+		if code := a.command(call.node, call.user, call.sid, call.epoch, raise); code != "stale_session" {
+			t.Fatalf("spoofed hand actor accepted: %+v: %q", call, code)
 		}
-		return true
 	}
-	s := b.RegisterPermissions("meeting", "alice", "join", "PA_session", callback)
-	defer s.Close()
-	var request *nats.Msg
-	select {
-	case request = <-firstRequest:
-	case <-time.After(2 * time.Second):
-		t.Fatal("no immediate sync")
+	if code := a.command("edge-1", "guest", "PA_guest", "old-epoch", raise); code != "stale_revision" {
+		t.Fatalf("old room command: %q", code)
 	}
-	var fields map[string]any
-	if json.Unmarshal(request.Data, &fields) != nil || fields["applied_revision"] != float64(0) || fields["join_id"] != "join" || !strings.HasPrefix(request.Reply, "_INBOX.permissions.edge-1.") {
-		t.Fatal("incorrect sync request")
+	lower := raise
+	lower.ID, lower.Raised = "lower", controlBool(false)
+	authorityCommand(t, a, "edge-1", "guest", "PA_guest", lower)
+	if view := authoritySnapshot(a, "host", "PA_host"); len(view.Participation.Hands) != 0 {
+		t.Fatal("lowering hand retained raised entry")
 	}
-	snapshot := permissionSnapshot(time.Now().UTC())
-	response, err := api.Request("permissions.edge-1.set", busJSON(t, snapshot), time.Second)
-	if err != nil || string(response.Data) != "ok" {
-		t.Fatalf("set failed: %v %v", response, err)
+}
+
+func TestAuthorityGenerationAndTargetSIDFenceReplacedSessions(t *testing.T) {
+	a := NewAuthority("meeting")
+	t.Cleanup(a.Close)
+	authorityJoin(t, a, authorityAdmission("host", "origin-1", 1, true, MediaPermissions{}), "PA_host")
+	old := authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{})
+	authorityJoin(t, a, old, "PA_old")
+	next := old
+	next.Generation, next.Join = 2, "new-join"
+	authorityJoin(t, a, next, "PA_new")
+	for _, stale := range []struct {
+		ad  Admission
+		sid string
+	}{
+		{old, "PA_old"},
+		{func() Admission { ad := next; ad.Join = "other-join"; return ad }(), "PA_new"},
+		{func() Admission { ad := next; ad.Node = "other-node"; return ad }(), "PA_new"},
+	} {
+		if code := a.admit(stale.ad, stale.sid); code != "stale_session" {
+			t.Fatalf("stale replacement accepted: %+v: %q", stale, code)
+		}
 	}
-	// Denial is authoritative even when a committed set arrived while sync
-	// was in flight. Subsequent delayed sets cannot restore this session.
-	if err = request.Respond([]byte("denied")); err != nil {
-		t.Fatal(err)
+	// A full SDK reconnect reuses its admission but has a fresh transport SID.
+	// Preserve permissions and reject a replay by the retired transport.
+	allow := ControlRequest{Version: 1, ID: "allow", Action: "set_permission", User: "guest", SID: "PA_new", Source: "camera", Allowed: controlBool(true)}
+	authorityCommand(t, a, "origin-1", "host", "PA_host", allow)
+	authorityJoin(t, a, next, "PA_resumed")
+	if code := a.admit(next, "PA_new"); code != "stale_session" {
+		t.Fatalf("retired SDK transport replaced its successor: %q", code)
 	}
-	awaitBus(t, revokedSignal)
-	response, err = api.Request("permissions.edge-1.set", busJSON(t, snapshot), time.Second)
-	if err != nil || string(response.Data) != "denied" {
-		t.Fatal("delayed set bypassed denied sync")
+	request := ControlRequest{Version: 1, ID: "stale-target", Action: "set_permission", User: "guest", SID: "PA_new", Source: "camera", Allowed: controlBool(false)}
+	if code := a.command("origin-1", "host", "PA_host", a.Epoch, request); code != "stale_session" {
+		t.Fatalf("old target SID modified replacement: %q", code)
 	}
-	replacement := b.RegisterPermissions("meeting", "alice", "next", "PA_next", callback)
-	defer replacement.Close()
-	mu.Lock()
-	revoked := applied[len(applied)-1] == (MediaPermissions{})
-	mu.Unlock()
-	if !revoked {
-		t.Fatal("replacement left old transport publishing")
+	if got := authorityParticipant(t, a, "guest"); got.SID != "PA_resumed" || got.Permissions != (MediaPermissions{Camera: true}) {
+		t.Fatalf("replacement changed: %+v", got)
 	}
-	s.Close()
-	b.mu.Lock()
-	current := b.permissions[grantKey{"meeting", "alice"}]
-	b.mu.Unlock()
-	if current != replacement {
-		t.Fatal("old close removed replacement")
+}
+
+func TestAuthorityReconciliationAcknowledgesApplicationAndRemovesDepartedHands(t *testing.T) {
+	a := NewAuthority("meeting")
+	t.Cleanup(a.Close)
+	authorityJoin(t, a, authorityAdmission("host", "origin-1", 1, true, MediaPermissions{}), "PA_host")
+	guest := authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{Microphone: true})
+	authorityJoin(t, a, guest, "PA_guest")
+	authorityCommand(t, a, "edge-1", "guest", "PA_guest", ControlRequest{Version: 1, ID: "hand", Action: "set_hand", Raised: controlBool(true)})
+	a.reconcile("edge-1", []SessionState{{Admission: guest, SID: "PA_guest", Active: true, Confirmed: true, Applied: guest.Defaults}})
+	if got := authorityParticipant(t, a, "guest"); got.Pending || got.Permissions != guest.Defaults {
+		t.Fatalf("application acknowledgement did not settle permissions: %+v", got)
 	}
-	response, err = api.Request("permissions.edge-1.set", busJSON(t, snapshot), time.Second)
-	if err != nil || string(response.Data) != "denied" {
-		t.Fatal("old transport accepted set")
+	a.reconcile("edge-1", nil)
+	view := authoritySnapshot(a, "host", "PA_host")
+	if view.Participation.Count != 1 || len(view.Participation.Hands) != 0 || len(*view.Participation.Participants) != 0 {
+		t.Fatalf("departed remote retained presence/hand: %+v", view.Participation)
 	}
-	var nextRequest *nats.Msg
-	select {
-	case nextRequest = <-firstRequest:
-	case <-time.After(2 * time.Second):
-		t.Fatal("replacement did not sync")
+}
+
+func TestAuthorityRoomResetClearsOverridesAndEndRemainsTerminal(t *testing.T) {
+	a := NewAuthority("meeting")
+	host := authorityAdmission("host", "origin-1", 1, true, MediaPermissions{})
+	guest := authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{Microphone: true})
+	authorityJoin(t, a, host, "PA_host")
+	authorityJoin(t, a, guest, "PA_guest")
+	deny := ControlRequest{Version: 1, ID: "deny", Action: "set_permission", User: "guest", SID: "PA_guest", Source: "microphone", Allowed: controlBool(false)}
+	authorityCommand(t, a, "origin-1", "host", "PA_host", deny)
+	oldEpoch := a.Epoch
+	a.Close()
+	fresh := NewAuthority("meeting")
+	t.Cleanup(fresh.Close)
+	authorityJoin(t, fresh, host, "PA_host")
+	authorityJoin(t, fresh, guest, "PA_guest")
+	if fresh.Epoch == oldEpoch || authorityParticipant(t, fresh, "guest").Permissions != guest.Defaults {
+		t.Fatal("recreated room retained old epoch/false override")
 	}
-	snapshot.Join = "next"
-	snapshot.SID = "PA_next"
-	snapshot.Issued = time.Now().UTC()
-	snapshot.Expires = snapshot.Issued.Add(grantLifetime)
-	if err = nextRequest.Respond(busJSON(t, snapshot)); err != nil {
-		t.Fatal(err)
+	if code := fresh.command("origin-1", "host", "PA_host", oldEpoch, deny); code != "stale_revision" {
+		t.Fatalf("old room command crossed reset: %q", code)
+	}
+	fresh.End()
+	if got := authorityParticipant(t, fresh, "guest").Permissions; got != (MediaPermissions{}) {
+		t.Fatalf("ended room retained guest publication: %+v", got)
+	}
+	if view := authoritySnapshot(fresh, "guest", "PA_guest"); view.Participation == nil || view.Participation.Count != 2 {
+		t.Fatal("ending forcibly removed existing listening participants")
+	}
+	if code := fresh.command("origin-1", "host", "PA_host", fresh.Epoch, deny); code != "meeting_ended" {
+		t.Fatalf("ended room accepted control: %q", code)
+	}
+	guest.Generation++
+	if code := fresh.admit(guest, "PA_new"); code != "meeting_ended" {
+		t.Fatalf("ended room accepted admission: %q", code)
+	}
+	fresh.reconcile("edge-1", []SessionState{{Admission: guest, SID: "PA_guest", Active: true, Confirmed: true, Applied: guest.Defaults}})
+	if got := authorityParticipant(t, fresh, "guest").Permissions; got != (MediaPermissions{}) {
+		t.Fatal("reconciliation restored publication after end")
+	}
+}
+
+func TestControlInvalidTypesPreserveOnlyValidCorrelationIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, id string
+	}{
+		{"raised string", `{"version":1,"request_id":"hand-string","action":"set_hand","raised":"true"}`, "hand-string"},
+		{"raised number", `{"version":1,"request_id":"hand-number","action":"set_hand","raised":1}`, "hand-number"},
+		{"allowed string", `{"version":1,"request_id":"permission-string","action":"set_permission","user_id":"guest","participant_sid":"PA_guest","source":"camera","allowed":"false"}`, "permission-string"},
+		{"allowed number", `{"version":1,"request_id":"permission-number","action":"set_permission","user_id":"guest","participant_sid":"PA_guest","source":"camera","allowed":0}`, "permission-number"},
+		{"version string", `{"version":"1","request_id":"version-string","action":"sync"}`, "version-string"},
+		{"action number", `{"version":1,"request_id":"action-number","action":7}`, "action-number"},
+		{"maximum ID", `{"version":1,"request_id":"` + strings.Repeat("x", 128) + `","action":"set_hand","raised":"true"}`, strings.Repeat("x", 128)},
+		{"empty ID", `{"version":1,"request_id":"","action":"set_hand","raised":"true"}`, ""},
+		{"overlong ID", `{"version":1,"request_id":"` + strings.Repeat("x", 129) + `","action":"set_hand","raised":"true"}`, ""},
+		{"numeric ID", `{"version":1,"request_id":123,"action":"set_hand","raised":"true"}`, ""},
+		{"boolean ID", `{"version":1,"request_id":true,"action":"set_hand","raised":"true"}`, ""},
+		{"null ID", `{"version":1,"request_id":null,"action":"set_hand","raised":"true"}`, ""},
+		{"object ID", `{"version":1,"request_id":{"value":"x"},"action":"set_hand","raised":"true"}`, ""},
+		{"array ID", `{"version":1,"request_id":["x"],"action":"set_hand","raised":"true"}`, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			request, err := parseControl([]byte(tc.data))
+			if err == nil || err.Error() != "invalid_request" {
+				t.Fatalf("malformed request did not return invalid_request: %v", err)
+			}
+			if request.ID != tc.id {
+				t.Fatalf("invalid-request correlation ID = %q, want %q", request.ID, tc.id)
+			}
+		})
+	}
+}
+
+func TestControlRequestStrictValidation(t *testing.T) {
+	for _, data := range []string{
+		`{"version":1,"request_id":"sync","action":"sync"}`,
+		`{"version":1,"request_id":"hand","action":"set_hand","raised":false}`,
+		`{"version":1,"request_id":"permission","action":"set_permission","user_id":"guest","participant_sid":"PA_guest","source":"screen","allowed":false}`,
+	} {
+		if _, err := parseControl([]byte(data)); err != nil {
+			t.Fatalf("valid control rejected: %s: %v", data, err)
+		}
+	}
+	for _, data := range []string{
+		`null`, `[]`, `{}`,
+		`{"version":1,"version":1,"request_id":"x","action":"sync"}`,
+		`{"Version":1,"request_id":"x","action":"sync"}`,
+		`{"version":1,"request_id":"x","action":"sync","extra":false}`,
+		`{"version":1,"request_id":"x","action":"sync","raised":false}`,
+		`{"version":1,"request_id":"x","action":"set_hand"}`,
+		`{"version":1,"request_id":"x","action":"set_hand","raised":null}`,
+		`{"version":1,"request_id":"x","action":"set_hand","raised":true,"user_id":"host"}`,
+		`{"version":1,"request_id":"x","action":"set_permission","user_id":"guest","participant_sid":"PA_guest","source":"audio","allowed":true}`,
+		`{"version":1,"request_id":"x","action":"set_permission","user_id":"guest","participant_sid":"TR_guest","source":"camera","allowed":true}`,
+		`{"version":1,"request_id":"x","action":"set_permission","user_id":"guest","participant_sid":"PA_guest","source":"camera"}`,
+		`{"version":1,"request_id":"x","action":"sync"}{}`,
+		`{"version":1,"request_id":"","action":"sync"}`,
+		`{"version":1,"request_id":"` + strings.Repeat("a", 129) + `","action":"sync"}`,
+		strings.Repeat(" ", 4097),
+	} {
+		if _, err := parseControl([]byte(data)); err == nil {
+			t.Fatalf("invalid control accepted: %s", data)
+		}
 	}
 }

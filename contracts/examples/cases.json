@@ -2,87 +2,93 @@
   "x-owner": "api",
   "description": "В каждом случае schema разрешается относительно этого файла, instance проверяется Draft 2020-12 с format checker; valid задаёт ожидаемый результат. Фиктивные токены не являются секретами и не принимаются LiveKit.",
   "cases": [
-    {"name":"permissions-sync","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":true,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-missing-version","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-null-version","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":null,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-missing-node_id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-null-node_id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":null,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-missing-meeting_id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-null-meeting_id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":null,"user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-missing-user_id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-null-user_id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":null,"join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-missing-join_id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-null-join_id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":null,"participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-missing-participant_sid","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-null-participant_sid","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":null,"issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-missing-issued_at","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","applied_revision":0}},
-    {"name":"reject-permissions-sync-null-issued_at","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":null,"applied_revision":0}},
-    {"name":"reject-permissions-sync-missing-applied_revision","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z"}},
-    {"name":"reject-permissions-sync-null-applied_revision","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":null}},
-    {"name":"reject-permissions-sync-version","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":2,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-unknown","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0,"token":"not-a-token"}},
-    {"name":"reject-permissions-sync-sid","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"TR_other","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-id","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join.1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":0}},
-    {"name":"reject-permissions-sync-revision","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":-1}},
-    {"name":"permissions-sync-applied","schema":"../schemas/permissions.schema.json#/$defs/sync","valid":true,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","applied_revision":2}},
-    {"name":"permissions-snapshot","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":true,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-version","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-version","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":null,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-node_id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-node_id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":null,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-meeting_id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-meeting_id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":null,"user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-user_id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-user_id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":null,"join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-join_id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-join_id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":null,"participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-participant_sid","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-participant_sid","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":null,"issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-issued_at","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-issued_at","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":null,"revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-revision","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-revision","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":null,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-permissions","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-permissions","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":null,"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-expires_at","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false}}},
-    {"name":"reject-permissions-snapshot-null-expires_at","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":null}},
-    {"name":"reject-permissions-snapshot-version","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":2,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-unknown","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z","token":"not-a-token"}},
-    {"name":"reject-permissions-snapshot-sid","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"TR_other","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-id","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join.1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-revision","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":0,"permissions":{"microphone":false,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"permissions-snapshot-all-sources","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":true,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":true,"camera":true,"screen":true},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"permissions-snapshot-camera-only","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":true,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":true,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-microphone","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-microphone","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":null,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-camera","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-camera","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":null,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-missing-screen","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-null-screen","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":null},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-extra-source","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":false,"camera":false,"screen":false,"audio":true},"expires_at":"2026-12-21T10:00:15Z"}},
-    {"name":"reject-permissions-snapshot-nonboolean-source","schema":"../schemas/permissions.schema.json#/$defs/snapshot","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","participant_sid":"PA_current","issued_at":"2026-12-21T10:00:00Z","revision":1,"permissions":{"microphone":0,"camera":false,"screen":false},"expires_at":"2026-12-21T10:00:15Z"}},
-    {
-      "name": "native-grant", "schema": "../schemas/audio.schema.json#/$defs/grant", "subject": "audio.edge-1.grant", "valid": true,
-      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "participant_sid": "PA_current", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z"}
-    },
-    {
-      "name": "reject-grant-track-sid", "schema": "../schemas/audio.schema.json#/$defs/grant", "valid": false,
-      "instance": {"version": 1, "node_id": "edge-1", "meeting_id": "mtg_9f2a1c", "user_id": "listener", "participant_sid": "TR_other", "issued_at": "2026-12-21T10:00:00Z", "expires_at": "2026-12-21T10:00:15Z"}
-    },
-    {"name":"native-grant-edge","schema":"../schemas/audio.schema.json","subject":"audio.edge-1.grant","valid":true,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"native-grant-origin","schema":"../schemas/audio.schema.json#/$defs/grant","subject":"audio.origin-1.grant","valid":true,"instance":{"version":1,"node_id":"origin-1","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-without-version","schema":"../schemas/audio.schema.json","valid":false,"instance":{"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-without-node","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-without-meeting","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"edge-1","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-without-user","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-without-issued-at","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"listener","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-without-expires-at","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-version","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":2,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-extra-field","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","action":"start","participant_sid":"PA_current"}},
-    {"name":"reject-audio-node-wildcard","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"*","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-service-user","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"audio:slots","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-issued-at-non-utc","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T13:00:00+03:00","expires_at":"2026-12-21T10:00:15Z","participant_sid":"PA_current"}},
-    {"name":"reject-audio-expires-at-non-utc","schema":"../schemas/audio.schema.json","valid":false,"instance":{"version":1,"node_id":"edge-1","meeting_id":"mtg_9f2a1c","user_id":"listener","issued_at":"2026-12-21T10:00:00Z","expires_at":"2026-12-21T13:00:15+03:00","participant_sid":"PA_current"}},
+    {"name":"roomctl-sync","schema":"../schemas/room-control.schema.json#/$defs/request","valid":true,"instance":{"version":1,"request_id":"r1","action":"sync"}},
+    {"name":"roomctl-admission-request","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":true,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-missing-version","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-null-version","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":null,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-missing-meeting_id","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":1,"user_id":"student","join_id":"join1","node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-null-meeting_id","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":1,"meeting_id":null,"user_id":"student","join_id":"join1","node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-missing-user_id","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","join_id":"join1","node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-null-user_id","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":null,"join_id":"join1","node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-missing-join_id","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-null-join_id","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":null,"node_id":"edge-1"}},
+    {"name":"reject-roomctl-admission-request-missing-node_id","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1"}},
+    {"name":"reject-roomctl-admission-request-null-node_id","schema":"../schemas/room-control.schema.json#/$defs/admission_request","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":null}},
+    {"name":"roomctl-admission","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":true,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-version","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-null-version","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":null,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-meeting_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-null-meeting_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":null,"user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-user_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-null-user_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":null,"join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-join_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-null-join_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":null,"node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-node_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-null-node_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":null,"origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-origin_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-null-origin_id","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":null,"generation":1,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-generation","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-null-generation","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":null,"is_host":false,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-is_host","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-null-is_host","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":null,"default_permissions":{"microphone":false,"camera":false,"screen":false}}},
+    {"name":"reject-roomctl-admission-missing-default_permissions","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false}},
+    {"name":"reject-roomctl-admission-null-default_permissions","schema":"../schemas/room-control.schema.json#/$defs/admission","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","user_id":"student","join_id":"join1","node_id":"edge-1","origin_id":"origin-1","generation":1,"is_host":false,"default_permissions":null}},
+    {"name":"roomctl-hand","schema":"../schemas/room-control.schema.json#/$defs/request","valid":true,"instance":{"version":1,"request_id":"r2","action":"set_hand","raised":true}},
+    {"name":"reject-roomctl-hand-missing-version","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"request_id":"r2","action":"set_hand","raised":true}},
+    {"name":"reject-roomctl-hand-null-version","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":null,"request_id":"r2","action":"set_hand","raised":true}},
+    {"name":"reject-roomctl-hand-missing-request_id","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"action":"set_hand","raised":true}},
+    {"name":"reject-roomctl-hand-null-request_id","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":null,"action":"set_hand","raised":true}},
+    {"name":"reject-roomctl-hand-missing-action","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r2","raised":true}},
+    {"name":"reject-roomctl-hand-null-action","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r2","action":null,"raised":true}},
+    {"name":"reject-roomctl-hand-missing-raised","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r2","action":"set_hand"}},
+    {"name":"reject-roomctl-hand-null-raised","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r2","action":"set_hand","raised":null}},
+    {"name":"roomctl-permission","schema":"../schemas/room-control.schema.json#/$defs/request","valid":true,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-missing-version","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-null-version","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":null,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-missing-request_id","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"action":"set_permission","user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-null-request_id","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":null,"action":"set_permission","user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-missing-action","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-null-action","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":null,"user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-missing-user_id","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-null-user_id","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":null,"participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-missing-participant_sid","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-null-participant_sid","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":null,"source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-missing-source","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"PA_current","allowed":true}},
+    {"name":"reject-roomctl-permission-null-source","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"PA_current","source":null,"allowed":true}},
+    {"name":"reject-roomctl-permission-missing-allowed","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"PA_current","source":"microphone"}},
+    {"name":"reject-roomctl-permission-null-allowed","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":null}},
+    {"name":"roomctl-guest-state","schema":"../schemas/room-control.schema.json#/$defs/state","valid":true,"instance":{"version":1,"epoch":"epoch1","revision":1,"request_id":"r2","participation":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2}}},
+    {"name":"reject-roomctl-guest-state-missing-version","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"epoch":"epoch1","revision":1,"request_id":"r2","participation":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2}}},
+    {"name":"reject-roomctl-guest-state-null-version","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":null,"epoch":"epoch1","revision":1,"request_id":"r2","participation":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2}}},
+    {"name":"reject-roomctl-guest-state-missing-epoch","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"revision":1,"request_id":"r2","participation":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2}}},
+    {"name":"reject-roomctl-guest-state-null-epoch","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":null,"revision":1,"request_id":"r2","participation":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2}}},
+    {"name":"reject-roomctl-guest-state-missing-revision","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":"epoch1","request_id":"r2","participation":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2}}},
+    {"name":"reject-roomctl-guest-state-null-revision","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":"epoch1","revision":null,"request_id":"r2","participation":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2}}},
+    {"name":"roomctl-lifecycle","schema":"../schemas/room-control.schema.json#/$defs/lifecycle","valid":true,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","state":"ended"}},
+    {"name":"reject-roomctl-lifecycle-missing-version","schema":"../schemas/room-control.schema.json#/$defs/lifecycle","valid":false,"instance":{"meeting_id":"mtg_9f2a1c","state":"ended"}},
+    {"name":"reject-roomctl-lifecycle-null-version","schema":"../schemas/room-control.schema.json#/$defs/lifecycle","valid":false,"instance":{"version":null,"meeting_id":"mtg_9f2a1c","state":"ended"}},
+    {"name":"reject-roomctl-lifecycle-missing-meeting_id","schema":"../schemas/room-control.schema.json#/$defs/lifecycle","valid":false,"instance":{"version":1,"state":"ended"}},
+    {"name":"reject-roomctl-lifecycle-null-meeting_id","schema":"../schemas/room-control.schema.json#/$defs/lifecycle","valid":false,"instance":{"version":1,"meeting_id":null,"state":"ended"}},
+    {"name":"reject-roomctl-lifecycle-missing-state","schema":"../schemas/room-control.schema.json#/$defs/lifecycle","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c"}},
+    {"name":"reject-roomctl-lifecycle-null-state","schema":"../schemas/room-control.schema.json#/$defs/lifecycle","valid":false,"instance":{"version":1,"meeting_id":"mtg_9f2a1c","state":null}},
+    {"name":"roomctl-unavailable","schema":"../schemas/room-control.schema.json#/$defs/state","valid":true,"instance":{"version":1,"epoch":"epoch1","revision":1,"request_id":"r3","error":"authority_unavailable"}},
+    {"name":"reject-roomctl-unavailable-missing-version","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"epoch":"epoch1","revision":1,"request_id":"r3","error":"authority_unavailable"}},
+    {"name":"reject-roomctl-unavailable-null-version","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":null,"epoch":"epoch1","revision":1,"request_id":"r3","error":"authority_unavailable"}},
+    {"name":"reject-roomctl-unavailable-missing-epoch","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"revision":1,"request_id":"r3","error":"authority_unavailable"}},
+    {"name":"reject-roomctl-unavailable-null-epoch","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":null,"revision":1,"request_id":"r3","error":"authority_unavailable"}},
+    {"name":"reject-roomctl-unavailable-missing-revision","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":"epoch1","request_id":"r3","error":"authority_unavailable"}},
+    {"name":"reject-roomctl-unavailable-null-revision","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":"epoch1","revision":null,"request_id":"r3","error":"authority_unavailable"}},
+    {"name":"reject-roomctl-unavailable-missing-error","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":"epoch1","revision":1,"request_id":"r3"}},
+    {"name":"reject-roomctl-unavailable-null-error","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":"epoch1","revision":1,"request_id":"r3","error":null}},
+    {"name":"reject-roomctl-hand-string","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r2","action":"set_hand","raised":"true"}},
+    {"name":"reject-roomctl-sync-extra","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r2","action":"sync","raised":true}},
+    {"name":"reject-roomctl-permission-source","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"PA_current","source":"screen_audio","allowed":true}},
+    {"name":"reject-roomctl-permission-sid","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"student","participant_sid":"TR_wrong","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-identity","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"set_permission","user_id":"bridge:edge-1","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-permission-toggle","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"r3","action":"toggle","user_id":"student","participant_sid":"PA_current","source":"microphone","allowed":true}},
+    {"name":"reject-roomctl-request-empty-id","schema":"../schemas/room-control.schema.json#/$defs/request","valid":false,"instance":{"version":1,"request_id":"","action":"set_hand","raised":true}},
+    {"name":"reject-roomctl-guest-private-participants","schema":"../schemas/room-control.schema.json#/$defs/state","valid":false,"instance":{"version":1,"epoch":"epoch1","revision":1,"request_id":"r2","participation":{"is_host":false,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2,"participants":[]}}},
+    {"name":"roomctl-host-state","schema":"../schemas/room-control.schema.json#/$defs/state","valid":true,"instance":{"version":1,"epoch":"epoch1","revision":1,"request_id":"r2","participation":{"is_host":true,"self":{"user_id":"student","hand_raised":true},"raised_hands":[{"user_id":"student"}],"count":2,"participants":[{"user_id":"other","participant_sid":"PA_other","permissions":{"microphone":false,"camera":false,"screen":false},"pending":true}]}}},
     {"name": "audio-slots", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": true, "instance": {"sources": ["alice", "bob", "", "", ""]}},
     {"name": "audio-slots-empty", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": true, "instance": {"sources": ["", "", "", "", ""]}},
     {"name": "audio-slots-full", "schema": "../schemas/audio.schema.json#/$defs/slots", "valid": true, "instance": {"sources": ["alice", "bob", "carol", "dave", "erin"]}},
@@ -1918,159 +1924,6 @@
     }
   ],
   "audio_semantic_cases": [
-    {
-      "name": "accept-native-current-session",
-      "base_case": "native-grant",
-      "valid": true,
-      "context": {
-        "current_participant_sid": "PA_current",
-        "last_joined_node": "edge-1",
-        "meeting_state": "live"
-      },
-      "expected": {
-        "reply": "ok",
-        "audio_mode": "native",
-        "lease_until": "2026-12-21T10:00:15Z"
-      }
-    },
-    {
-      "name": "reject-native-stale-session",
-      "base_case": "native-grant",
-      "valid": false,
-      "context": {
-        "current_participant_sid": "PA_new"
-      },
-      "expected": {
-        "reply": "denied",
-        "renew_lease": false
-      }
-    },
-    {
-      "name": "reject-native-at-lease-boundary",
-      "base_case": "native-grant",
-      "now": "2026-12-21T10:00:15Z",
-      "valid": false,
-      "expected": {
-        "reply": "denied",
-        "renew_lease": false
-      }
-    },
-    {
-      "name": "reject-native-future-grant",
-      "base_case": "native-grant",
-      "now": "2026-12-21T09:59:59Z",
-      "valid": false,
-      "expected": {
-        "reply": "denied",
-        "renew_lease": false
-      }
-    },
-    {
-      "name": "reject-native-subject-mismatch",
-      "base_case": "native-grant",
-      "subject": "audio.origin-1.grant",
-      "valid": false,
-      "expected": {
-        "reply": "denied",
-        "renew_lease": false
-      }
-    },
-    {
-      "name": "reject-native-invalid-lease",
-      "base_case": "native-grant",
-      "instance_patch": {
-        "expires_at": "2026-12-21T10:00:16Z"
-      },
-      "valid": false,
-      "expected": {
-        "reply": "denied",
-        "renew_lease": false
-      }
-    },
-    {
-      "name": "accept-native-renewal",
-      "base_case": "native-grant",
-      "now": "2026-12-21T10:00:06Z",
-      "instance_patch": {
-        "issued_at": "2026-12-21T10:00:05Z",
-        "expires_at": "2026-12-21T10:00:20Z"
-      },
-      "context": {
-        "current_participant_sid": "PA_current",
-        "lease_until": "2026-12-21T10:00:15Z"
-      },
-      "valid": true,
-      "expected": {
-        "reply": "ok",
-        "lease_until": "2026-12-21T10:00:20Z"
-      }
-    },
-    {
-      "name": "native-lease-expiry-stops-output",
-      "base_case": "native-grant",
-      "now": "2026-12-21T10:00:15Z",
-      "context": {
-        "timer": "lease_expired"
-      },
-      "valid": false,
-      "expected": {
-        "forward_rtp": false,
-        "publish_data": false,
-        "clear_queue": true
-      }
-    },
-    {
-      "name": "reject-native-without-rest-auth",
-      "base_case": "native-grant",
-      "valid": false,
-      "context": {
-        "actor": "api",
-        "authenticated": false
-      },
-      "expected": {
-        "request_grant": false,
-        "return_lease": false
-      }
-    },
-    {
-      "name": "reject-native-without-join",
-      "base_case": "native-grant",
-      "valid": false,
-      "context": {
-        "actor": "api",
-        "last_joined_node": null
-      },
-      "expected": {
-        "request_grant": false,
-        "return_lease": false
-      }
-    },
-    {
-      "name": "reject-native-former-joined-node",
-      "base_case": "native-grant",
-      "valid": false,
-      "context": {
-        "actor": "api",
-        "last_joined_node": "origin-1"
-      },
-      "expected": {
-        "request_grant": false,
-        "return_lease": false
-      }
-    },
-    {
-      "name": "reject-native-after-end",
-      "base_case": "native-grant",
-      "valid": false,
-      "context": {
-        "actor": "api",
-        "meeting_state": "ended"
-      },
-      "expected": {
-        "request_grant": false,
-        "return_lease": false
-      }
-    },
     {
       "name": "accept-audio-empty-slots",
       "base_case": "audio-slots-empty",

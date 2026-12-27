@@ -2,45 +2,18 @@ package audio
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
-	"io"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 )
 
-const grantLifetime = 15 * time.Second
-
-type grantKey struct{ meeting, user string }
-
-type registration struct {
-	mu      sync.Mutex
-	sid     string
-	grant   func(time.Time, time.Time) bool
-	issued  time.Time
-	active  bool
-	granted bool
-}
-
-// Bus uses the Audio account for this node's grants and permission sessions,
-// with one ACL-authorized response per request. Messages are not buffered
-// through a reconnect.
-type Bus struct {
-	nc   *nats.Conn
-	node string
-
-	mu          sync.Mutex
-	closed      bool
-	grants      map[grantKey]*registration
-	permissions map[grantKey]*PermissionSession
-	workers     sync.WaitGroup
-}
-
-// ValidID accepts one bounded room, user, or node identifier, not a subject path.
 func ValidID(s string) bool {
 	if len(s) == 0 || len(s) > 128 {
 		return false
@@ -53,7 +26,6 @@ func ValidID(s string) bool {
 	}
 	return true
 }
-
 func participantSID(s string) bool {
 	if len(s) <= 3 || len(s) > 128 || !strings.HasPrefix(s, "PA_") {
 		return false
@@ -67,84 +39,192 @@ func participantSID(s string) bool {
 	return true
 }
 
-// Connect does not retry an unsuccessful initial connection. Once connected it
-// reconnects indefinitely; stale Core messages must never be replayed later.
+type controlEnvelope struct {
+	Version   int             `json:"version"`
+	Op        string          `json:"op"`
+	Meeting   string          `json:"meeting_id"`
+	Admission *Admission      `json:"admission,omitempty"`
+	SID       string          `json:"participant_sid,omitempty"`
+	User      string          `json:"user_id,omitempty"`
+	Epoch     string          `json:"epoch,omitempty"`
+	Revision  uint64          `json:"revision,omitempty"`
+	Sessions  []SessionState  `json:"sessions,omitempty"`
+	Request   *ControlRequest `json:"request,omitempty"`
+	Error     string          `json:"error,omitempty"`
+	Ended     bool            `json:"ended,omitempty"`
+	Instance  string          `json:"instance,omitempty"`
+	Sequence  uint64          `json:"sequence,omitempty"`
+}
+type peerFence struct {
+	instance string
+	sequence uint64
+	retired  map[string]bool
+}
+type roomBinding struct {
+	controlMu sync.Mutex
+	peers     map[string]*peerFence
+	authority *Authority
+	remote    map[string]time.Time
+	origin    string
+	epoch     string
+	ended     bool
+}
+type LocalSession struct {
+	mu          sync.Mutex
+	bus         *Bus
+	State       SessionState
+	epoch       string
+	revision    uint64
+	apply       func(MediaPermissions) bool
+	send        func(ControlSnapshot)
+	closed      bool
+	ended       bool
+	last        ControlSnapshot
+	requestBusy bool
+}
+
+// Bus retains pointers to live RTC rooms and local transports only; no room
+// state survives UnbindRoom. Reconciliation is room/node liveness, not a grant.
+type Bus struct {
+	nc          *nats.Conn
+	node        string
+	instance    string
+	sequence    uint64
+	reconcileMu sync.Mutex
+	mu          sync.Mutex
+	rooms       map[string]*roomBinding
+	sessions    map[string]map[string]*LocalSession
+	ensure      func(context.Context, string) (func(), error)
+	stop        chan struct{}
+	workers     sync.WaitGroup
+	closed      bool
+}
+
 func Connect(node, endpoint, password, ca string) (*Bus, error) {
 	u, err := url.Parse(endpoint)
-	if !ValidID(node) || password == "" || err != nil || u.Hostname() == "" || u.User != nil ||
-		u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
-		return nil, errors.New("invalid native audio NATS settings")
+	if !ValidID(node) || password == "" || err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" {
+		return nil, errors.New("invalid room control NATS settings")
 	}
-	user := "audio-" + node
-	opts := []nats.Option{
-		nats.Name(user), nats.UserInfo(user, password), nats.NoEcho(),
-		nats.CustomInboxPrefix("_INBOX.permissions." + node),
-		nats.MaxReconnects(-1), nats.ReconnectBufSize(-1), nats.ReconnectWait(time.Second),
-		nats.Timeout(2 * time.Second), nats.PingInterval(2 * time.Second), nats.MaxPingsOutstanding(2),
-	}
+	b := &Bus{node: node, instance: nuid.Next(), rooms: make(map[string]*roomBinding), sessions: make(map[string]map[string]*LocalSession), stop: make(chan struct{})}
+	opts := []nats.Option{nats.Name("audio-" + node), nats.UserInfo("audio-"+node, password), nats.NoEcho(), nats.CustomInboxPrefix("_INBOX.permissions." + node), nats.MaxReconnects(-1), nats.ReconnectBufSize(-1), nats.ReconnectWait(time.Second), nats.Timeout(2 * time.Second), nats.PingInterval(2 * time.Second), nats.MaxPingsOutstanding(2), nats.ReconnectHandler(func(*nats.Conn) { go b.reconcile() })}
 	if u.Scheme == "tls" && ca != "" {
 		opts = append(opts, nats.RootCAs(ca))
 	} else if u.Scheme != "nats" || ca != "" {
-		return nil, errors.New("inconsistent native audio NATS TLS settings")
+		return nil, errors.New("inconsistent room control TLS settings")
 	}
-	nc, err := nats.Connect(u.String(), opts...)
+	b.nc, err = nats.Connect(u.String(), opts...)
 	if err != nil {
 		return nil, err
 	}
-	b := &Bus{nc: nc, node: node, grants: make(map[grantKey]*registration)}
-	if _, err = nc.Subscribe("audio."+node+".grant", b.handleGrant); err == nil {
-		_, err = nc.Subscribe("permissions."+node+".set", b.handlePermission)
+	_, err = b.nc.Subscribe("roomctl."+node+".from.*", func(m *nats.Msg) { go b.handle(m) })
+	if err == nil {
+		_, err = b.nc.Subscribe("roomctl."+node+".lifecycle", func(m *nats.Msg) {
+			var q struct {
+				Version int    `json:"version"`
+				Meeting string `json:"meeting_id"`
+				State   string `json:"state"`
+			}
+			if json.Unmarshal(m.Data, &q) != nil || q.Version != 1 || !ValidID(q.Meeting) || q.State != "ended" {
+				return
+			}
+			b.endRoom(q.Meeting)
+			_ = m.Respond([]byte("ok"))
+		})
 	}
 	if err == nil {
-		err = nc.FlushTimeout(2 * time.Second)
+		err = b.nc.FlushTimeout(2 * time.Second)
 	}
 	if err == nil {
-		err = nc.LastError()
+		err = b.nc.LastError()
 	}
 	if err != nil {
-		nc.Close()
+		b.nc.Close()
 		return nil, err
 	}
+	b.workers.Add(1)
+	go b.run()
 	return b, nil
 }
-
-func (r *registration) disable() {
-	r.mu.Lock()
-	r.active = false
-	r.mu.Unlock()
-}
-
-// Register replaces the previous session of this room identity. An old
-// unregister cannot remove its replacement, and unregister waits for an
-// in-flight grant callback before returning. The callback must not unregister
-// itself or replace its registration. Callbacks run without the Bus lock.
-func (b *Bus) Register(meeting, user, sid string, grant func(issued, expires time.Time) bool) (unregister func()) {
-	if !ValidID(meeting) || !ValidID(user) || !participantSID(sid) || grant == nil {
-		return func() {}
-	}
-	key := grantKey{meeting, user}
-	r := &registration{sid: sid, grant: grant, active: true}
+func (b *Bus) SetRoomFactory(ensure func(context.Context, string) (func(), error)) {
 	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
-		return func() {}
-	}
-	old := b.grants[key]
-	b.grants[key] = r
+	b.ensure = ensure
 	b.mu.Unlock()
-	if old != nil {
-		old.disable()
+}
+func (b *Bus) BindRoom(meeting string) *Authority {
+	a := NewAuthority(meeting)
+	b.mu.Lock()
+	b.rooms[meeting] = &roomBinding{authority: a, peers: make(map[string]*peerFence), remote: make(map[string]time.Time)}
+	b.sessions[meeting] = make(map[string]*LocalSession)
+	b.mu.Unlock()
+	return a
+}
+func (b *Bus) UnbindRoom(meeting string, a *Authority) {
+	b.mu.Lock()
+	var locals map[string]*LocalSession
+	if r := b.rooms[meeting]; r != nil && r.authority == a {
+		delete(b.rooms, meeting)
+		locals = b.sessions[meeting]
+		delete(b.sessions, meeting)
 	}
-	return func() {
-		b.mu.Lock()
-		if b.grants[key] == r {
-			delete(b.grants, key)
+	b.mu.Unlock()
+	for _, s := range locals {
+		s.Close()
+	}
+	a.Close()
+}
+func (b *Bus) endRoom(meeting string) {
+	b.mu.Lock()
+	r := b.rooms[meeting]
+	if r != nil {
+		r.ended = true
+	}
+	locals := make([]*LocalSession, 0, len(b.sessions[meeting]))
+	for _, s := range b.sessions[meeting] {
+		locals = append(locals, s)
+	}
+	b.mu.Unlock()
+	if r != nil {
+		r.controlMu.Lock()
+		r.authority.End()
+		r.controlMu.Unlock()
+	}
+	for _, s := range locals {
+		s.mu.Lock()
+		s.ended = true
+		if !s.State.Admission.Host {
+			s.State.Permissions = MediaPermissions{}
+			if s.apply != nil {
+				s.State.Confirmed = s.apply(s.State.Permissions)
+				s.State.Applied = s.State.Permissions
+			}
 		}
-		b.mu.Unlock()
-		r.disable()
+		v := s.last
+		v.Error = "meeting_ended"
+		if s.send != nil {
+			s.send(v)
+		}
+		s.mu.Unlock()
+	}
+	if r != nil {
+		epoch, revision, states := r.authority.view()
+		b.project(meeting, controlEnvelope{Version: 1, Meeting: meeting, Epoch: epoch, Revision: revision, Sessions: states, Ended: true})
 	}
 }
-
+func (b *Bus) HasRemote(meeting string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	r := b.rooms[meeting]
+	if r == nil {
+		return false
+	}
+	now := time.Now()
+	for _, last := range r.remote {
+		if now.Sub(last) < 20*time.Second {
+			return true
+		}
+	}
+	return false
+}
 func (b *Bus) Close() {
 	b.mu.Lock()
 	if b.closed {
@@ -152,103 +232,585 @@ func (b *Bus) Close() {
 		return
 	}
 	b.closed = true
-	grants, permissions := b.grants, b.permissions
-	b.grants, b.permissions = nil, nil
+	close(b.stop)
 	b.mu.Unlock()
-	for _, r := range grants {
-		r.disable()
-	}
-	for _, s := range permissions {
-		s.Close()
-	}
-	if b.nc != nil {
-		b.nc.Close()
-	}
+	b.nc.Close()
 	b.workers.Wait()
 }
 
-type nativeGrant struct {
-	Version                  int
-	Node, Meeting, User, SID string
-	Issued, Expires          time.Time
+var errAdmissionDenied = errors.New("forbidden")
+
+func (b *Bus) admission(ctx context.Context, meeting, user, join string) (Admission, error) {
+	var a Admission
+	if !b.nc.IsConnected() {
+		return a, errors.New("authority_unavailable")
+	}
+	data, _ := json.Marshal(struct {
+		Version int    `json:"version"`
+		Meeting string `json:"meeting_id"`
+		User    string `json:"user_id"`
+		Join    string `json:"join_id"`
+		Node    string `json:"node_id"`
+	}{1, meeting, user, join, b.node})
+	reply, err := b.nc.RequestWithContext(ctx, "roomctl.api.admit."+b.node, data)
+	if err != nil {
+		return a, err
+	}
+	if bytes.Equal(reply.Data, []byte("denied")) {
+		return a, errAdmissionDenied
+	}
+	if json.Unmarshal(reply.Data, &a) != nil || a.Version != 1 || a.Meeting != meeting || a.User != user || a.Join != join || a.Node != b.node || !ValidID(a.Origin) || a.Generation == 0 {
+		return a, errors.New("authority_unavailable")
+	}
+	return a, nil
 }
 
-// Exact keys, exactly one object, no duplicate keys or null values. A decoder
-// into a struct alone also accepts case-insensitive keys and duplicate fields.
-func busObject(data []byte, fields map[string]any) bool {
-	d := json.NewDecoder(bytes.NewReader(data))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		return false
+// Admit runs before RoomManager duplicate handling. It fences stale joins and
+// SIDs at the authority before any existing local transport can be replaced.
+func (b *Bus) Admit(ctx context.Context, meeting, user, join, sid string) error {
+	if !ValidID(meeting) || !ValidID(user) || !ValidID(join) || !participantSID(sid) {
+		return errors.New("forbidden")
 	}
-	for d.More() {
-		token, err := d.Token()
-		name, ok := token.(string)
-		if err != nil || !ok || fields[name] == nil {
-			return false
-		}
-		var raw json.RawMessage
-		if d.Decode(&raw) != nil || bytes.Equal(raw, []byte("null")) || json.Unmarshal(raw, fields[name]) != nil {
-			return false
-		}
-		delete(fields, name)
+	b.reconcileMu.Lock()
+	defer b.reconcileMu.Unlock()
+	a, err := b.admission(ctx, meeting, user, join)
+	if err != nil {
+		return err
 	}
-	token, err := d.Token()
-	return err == nil && token == json.Delim('}') && len(fields) == 0 && d.Decode(new(any)) == io.EOF
-}
-
-func parseGrant(data []byte, node string, now time.Time) (nativeGrant, bool) {
-	var c nativeGrant
-	var issued, expires string
-	if len(data) > 4096 || !busObject(data, map[string]any{
-		"version": &c.Version, "node_id": &c.Node, "meeting_id": &c.Meeting,
-		"user_id": &c.User, "participant_sid": &c.SID, "issued_at": &issued, "expires_at": &expires,
-	}) || c.Version != 1 || c.Node != node || !ValidID(c.Node) || !ValidID(c.Meeting) ||
-		!ValidID(c.User) || !participantSID(c.SID) || len(issued) != 20 || len(expires) != 20 {
-		return c, false
+	reply, err := b.exchange(ctx, a.Origin, controlEnvelope{Version: 1, Op: "admit", Meeting: meeting, Admission: &a, SID: sid})
+	if err != nil {
+		return err
 	}
-	var err error
-	c.Issued, err = time.Parse(time.RFC3339, issued)
-	if err != nil || c.Issued.Format(time.RFC3339) != issued || !strings.HasSuffix(issued, "Z") {
-		return c, false
+	if reply.Error != "" {
+		return errors.New(reply.Error)
 	}
-	c.Expires, err = time.Parse(time.RFC3339, expires)
-	return c, err == nil && c.Expires.Format(time.RFC3339) == expires && strings.HasSuffix(expires, "Z") &&
-		!c.Issued.After(now) && now.Before(c.Expires) && c.Expires.Sub(c.Issued) == grantLifetime
-}
-
-func (b *Bus) acceptGrant(data []byte, now time.Time) bool {
-	c, ok := parseGrant(data, b.node, now)
-	if !ok {
-		return false
-	}
+	s := &LocalSession{bus: b, State: SessionState{Admission: a, SID: sid}, epoch: reply.Epoch, revision: reply.Revision}
 	b.mu.Lock()
-	r := b.grants[grantKey{c.Meeting, c.User}]
+	if r := b.rooms[meeting]; r == nil || r.ended {
+		b.mu.Unlock()
+		return errors.New("meeting_ended")
+	}
+	if b.sessions[meeting] == nil {
+		b.sessions[meeting] = make(map[string]*LocalSession)
+	}
+	old := b.sessions[meeting][user]
+	if old != nil && old.State.Admission.Generation > a.Generation {
+		b.mu.Unlock()
+		return errors.New("stale_session")
+	}
+	if old != nil && old.State.SID == sid {
+		s = old
+	} else {
+		b.sessions[meeting][user] = s
+	}
+	if room := b.rooms[meeting]; room != nil {
+		room.origin = a.Origin
+		room.epoch = reply.Epoch
+	}
 	b.mu.Unlock()
-	if r == nil {
-		return false
+	if old != nil && old != s {
+		old.mu.Lock()
+		old.closed = true
+		old.mu.Unlock()
 	}
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if !r.active || r.sid != c.SID || c.Issued.Before(r.issued) {
-		return false
+	b.project(meeting, reply)
+	return nil
+}
+func (b *Bus) Attach(meeting, user, sid string, apply func(MediaPermissions) bool, send func(ControlSnapshot)) *LocalSession {
+	b.mu.Lock()
+	s := b.sessions[meeting][user]
+	room := b.rooms[meeting]
+	ended := room == nil || room.ended
+	b.mu.Unlock()
+	if s == nil || ended {
+		return nil
 	}
-	if r.granted && c.Issued.Equal(r.issued) {
-		return true
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed || s.ended || s.State.SID != sid {
+		return nil
 	}
-	if !r.grant(c.Issued, c.Expires) {
-		return false
-	}
-	r.issued, r.granted = c.Issued, true
-	return true
+	s.apply = apply
+	s.send = send
+	s.State.Active = true
+	s.State.Confirmed = apply(s.State.Permissions)
+	s.State.Applied = s.State.Permissions
+	go b.reconcile()
+	return s
 }
 
-func (b *Bus) handleGrant(msg *nats.Msg) {
-	if msg.Reply == "" || msg.Subject != "audio."+b.node+".grant" {
+// CancelAdmission is exact-SID rollback for any join that fails before ACTIVE.
+func (b *Bus) CancelAdmission(meeting, user, sid string) {
+	b.mu.Lock()
+	s := b.sessions[meeting][user]
+	b.mu.Unlock()
+	if s != nil && s.State.SID == sid {
+		s.Close()
+	}
+}
+func (s *LocalSession) Close() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
 		return
 	}
-	response := []byte("denied")
-	if b.acceptGrant(msg.Data, time.Now()) {
-		response = []byte("ok")
+	s.closed = true
+	s.State.Active = false
+	s.mu.Unlock()
+	b := s.bus
+	b.mu.Lock()
+	if b.sessions[s.State.Admission.Meeting][s.State.Admission.User] == s {
+		delete(b.sessions[s.State.Admission.Meeting], s.State.Admission.User)
 	}
-	_ = msg.Respond(response)
+	b.mu.Unlock()
+	go b.reconcile()
+}
+
+// SubmitControl bounds each transport to one in-flight authority operation.
+func (s *LocalSession) SubmitControl(data []byte) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.requestBusy {
+		s.mu.Unlock()
+		r, _ := parseControl(data)
+		s.failure(r.ID, "authority_unavailable")
+		return
+	}
+	s.requestBusy = true
+	s.mu.Unlock()
+	payload := append([]byte(nil), data...)
+	go func() { defer func() { s.mu.Lock(); s.requestBusy = false; s.mu.Unlock() }(); s.Control(payload) }()
+}
+func (s *LocalSession) Control(data []byte) {
+	r, err := parseControl(data)
+	if err != nil {
+		s.failure(r.ID, "invalid_request")
+		return
+	}
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if s.ended {
+		s.mu.Unlock()
+		s.failure(r.ID, "meeting_ended")
+		return
+	}
+	a, sid, epoch := s.State.Admission, s.State.SID, s.epoch
+	s.mu.Unlock()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	response, err := s.bus.exchange(ctx, a.Origin, controlEnvelope{Version: 1, Op: "control", Meeting: a.Meeting, User: a.User, SID: sid, Epoch: epoch, Request: &r})
+	if err != nil {
+		s.failure(r.ID, "authority_unavailable")
+		return
+	}
+	s.bus.project(a.Meeting, response)
+	s.respond(snapshot(response.Epoch, response.Revision, response.Sessions, a.User, sid, r.ID, response.Error))
+}
+func (s *LocalSession) respond(v ControlSnapshot) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && s.send != nil {
+		if v.Epoch != s.epoch || v.Revision < s.revision {
+			id, code := v.ID, v.Error
+			v = s.last
+			v.ID = id
+			v.Error = code
+		}
+		s.send(v)
+	}
+}
+func (s *LocalSession) failure(id, code string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.closed && s.send != nil {
+		v := s.last
+		v.Version = 1
+		v.ID = id
+		v.Error = code
+		s.send(v)
+	}
+}
+func (b *Bus) exchange(ctx context.Context, node string, q controlEnvelope) (controlEnvelope, error) {
+	b.mu.Lock()
+	b.sequence++
+	q.Sequence = b.sequence
+	q.Instance = b.instance
+	b.mu.Unlock()
+	if !b.nc.IsConnected() {
+		return controlEnvelope{}, errors.New("authority_unavailable")
+	}
+	if node == b.node {
+		return b.process(ctx, b.node, q)
+	}
+	raw, _ := json.Marshal(q)
+	m, err := b.nc.RequestWithContext(ctx, "roomctl."+node+".from."+b.node, raw)
+	if err != nil {
+		return controlEnvelope{}, err
+	}
+	var response controlEnvelope
+	if json.Unmarshal(m.Data, &response) != nil || response.Version != 1 || response.Meeting != q.Meeting {
+		return response, errors.New("authority_unavailable")
+	}
+	return response, nil
+}
+func (b *Bus) handle(m *nats.Msg) {
+	prefix := "roomctl." + b.node + ".from."
+	source := strings.TrimPrefix(m.Subject, prefix)
+	if !strings.HasPrefix(m.Subject, prefix) || !ValidID(source) || len(m.Data) > 1024*1024 {
+		return
+	}
+	var q controlEnvelope
+	if json.Unmarshal(m.Data, &q) != nil || q.Version != 1 || !ValidID(q.Meeting) {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	response, err := b.process(ctx, source, q)
+	if err != nil {
+		response = controlEnvelope{Version: 1, Meeting: q.Meeting, Error: "authority_unavailable"}
+	}
+	raw, _ := json.Marshal(response)
+	_ = m.Respond(raw)
+}
+func (b *Bus) process(ctx context.Context, source string, q controlEnvelope) (controlEnvelope, error) {
+	b.mu.Lock()
+	r := b.rooms[q.Meeting]
+	ensure := b.ensure
+	b.mu.Unlock()
+	if r == nil && (q.Op == "admit" || q.Op == "reconcile") {
+		if ensure == nil {
+			return controlEnvelope{}, errors.New("authority_unavailable")
+		}
+		release, err := ensure(ctx, q.Meeting)
+		if err != nil {
+			return controlEnvelope{}, err
+		}
+		defer release()
+		b.mu.Lock()
+		r = b.rooms[q.Meeting]
+		b.mu.Unlock()
+	}
+	out := controlEnvelope{Version: 1, Meeting: q.Meeting}
+	if r == nil {
+		out.Error = "stale_revision"
+		return out, nil
+	}
+	r.controlMu.Lock()
+	defer r.controlMu.Unlock()
+	a := r.authority
+	// Incarnation and sequence fence timed-out, delayed full rosters. A new
+	// process is established only by fresh API-verified admission.
+	f := r.peers[source]
+	if f == nil {
+		f = &peerFence{retired: make(map[string]bool)}
+		r.peers[source] = f
+	}
+	fenced := false
+	if !ValidID(q.Instance) || q.Sequence == 0 {
+		out.Error = "forbidden"
+		fenced = true
+	}
+	if !fenced && q.Op == "control" && f.instance != q.Instance {
+		out.Error = "stale_session"
+		fenced = true
+	}
+	if !fenced && q.Op != "control" {
+		if f.retired[q.Instance] || f.instance == q.Instance && q.Sequence <= f.sequence {
+			out.Error = "stale_revision"
+			fenced = true
+		}
+		if f.instance != "" && f.instance != q.Instance && q.Op != "admit" {
+			out.Error = "stale_session"
+			fenced = true
+		}
+	}
+	if fenced {
+		out.Epoch, out.Revision, out.Sessions = a.view()
+		return out, nil
+	}
+	switch q.Op {
+	case "admit":
+		ad := q.Admission
+		if ad == nil || ad.Meeting != q.Meeting || ad.Node != source || ad.Origin != b.node || !ValidID(ad.User) || !ValidID(ad.Join) || ad.Generation == 0 || !participantSID(q.SID) {
+			out.Error = "forbidden"
+			break
+		}
+		out.Error = a.admit(*ad, q.SID)
+		if out.Error == "" {
+			if f.instance != "" && f.instance != q.Instance {
+				f.retired[f.instance] = true
+			}
+			f.instance = q.Instance
+			f.sequence = q.Sequence
+		}
+	case "reconcile":
+		for _, s := range q.Sessions {
+			ad := s.Admission
+			if ad.Meeting != q.Meeting || ad.Node != source || ad.Origin != b.node || !ValidID(ad.User) || !ValidID(ad.Join) || ad.Generation == 0 || !participantSID(s.SID) {
+				out.Error = "forbidden"
+				break
+			}
+		}
+		if out.Error != "" {
+			break
+		}
+		// A new Origin epoch must be rebuilt by Edge re-admission through its own
+		// API subject, never by trusting its old projection as room authority.
+		if q.Epoch != a.Epoch {
+			out.Error = "stale_revision"
+			break
+		}
+		f.sequence = q.Sequence
+		a.reconcile(source, q.Sessions)
+	case "control":
+		if q.Request == nil {
+			out.Error = "invalid_request"
+		} else {
+			raw, _ := json.Marshal(q.Request)
+			if _, err := parseControl(raw); err != nil {
+				out.Error = "invalid_request"
+			} else {
+				out.Error = a.command(source, q.User, q.SID, q.Epoch, *q.Request)
+			}
+		}
+	default:
+		out.Error = "invalid_request"
+	}
+	out.Epoch, out.Revision, out.Sessions = a.view()
+	a.mu.Lock()
+	out.Ended = a.ended
+	a.mu.Unlock()
+	if source != b.node && out.Error == "" {
+		active := false
+		for _, s := range out.Sessions {
+			if s.Admission.Node == source && (s.Active || q.Op == "admit" && out.Error == "") {
+				active = true
+				break
+			}
+		}
+		b.mu.Lock()
+		if active {
+			r.remote[source] = time.Now()
+		} else {
+			delete(r.remote, source)
+		}
+		b.mu.Unlock()
+	}
+	b.project(q.Meeting, out)
+	return out, nil
+}
+func (b *Bus) project(meeting string, v controlEnvelope) {
+	b.mu.Lock()
+	locals := make([]*LocalSession, 0, len(b.sessions[meeting]))
+	for _, s := range b.sessions[meeting] {
+		locals = append(locals, s)
+	}
+	b.mu.Unlock()
+	for _, s := range locals {
+		s.mu.Lock()
+		if s.closed || v.Epoch == "" || s.epoch != v.Epoch || v.Revision < s.revision {
+			s.mu.Unlock()
+			continue
+		}
+		var current *SessionState
+		for i := range v.Sessions {
+			if v.Sessions[i].Admission.User == s.State.Admission.User && v.Sessions[i].SID == s.State.SID {
+				current = &v.Sessions[i]
+				break
+			}
+		}
+		if current == nil {
+			if s.apply != nil {
+				s.apply(MediaPermissions{})
+			}
+			s.closed = true
+			if s.send != nil {
+				s.send(snapshot(v.Epoch, v.Revision, v.Sessions, s.State.Admission.User, s.State.SID, "", "stale_session"))
+			}
+			s.mu.Unlock()
+			continue
+		}
+		s.epoch, s.revision = v.Epoch, v.Revision
+		s.ended = s.ended || v.Ended
+		s.State.Permissions = current.Permissions
+		if s.ended && !s.State.Admission.Host {
+			s.State.Permissions = MediaPermissions{}
+		}
+		if s.apply != nil && (!s.State.Confirmed || s.State.Applied != s.State.Permissions) {
+			if s.apply(s.State.Permissions) {
+				s.State.Applied = s.State.Permissions
+				s.State.Confirmed = true
+			}
+		}
+		code := ""
+		if s.ended {
+			code = "meeting_ended"
+		}
+		s.last = snapshot(v.Epoch, v.Revision, v.Sessions, s.State.Admission.User, s.State.SID, "", code)
+		if s.send != nil {
+			s.send(s.last)
+		}
+		s.mu.Unlock()
+	}
+}
+func (b *Bus) reconcile() {
+	b.reconcileMu.Lock()
+	defer b.reconcileMu.Unlock()
+	type roomSync struct {
+		binding       *roomBinding
+		origin, epoch string
+		locals        []*LocalSession
+	}
+	b.mu.Lock()
+	rooms := make(map[string]*roomSync, len(b.rooms))
+	for meeting, r := range b.rooms {
+		x := &roomSync{binding: r, origin: r.origin, epoch: r.epoch}
+		for _, s := range b.sessions[meeting] {
+			x.locals = append(x.locals, s)
+		}
+		rooms[meeting] = x
+	}
+	b.mu.Unlock()
+	// Never acquire a transport lock while holding the registry mutex:
+	// SetPermission callbacks enter RTC room locks.
+	for meeting, r := range rooms {
+		if r.origin == "" {
+			continue
+		}
+		states := make([]SessionState, 0, len(r.locals))
+		for _, s := range r.locals {
+			s.mu.Lock()
+			if !s.closed && s.epoch == r.epoch {
+				states = append(states, s.State)
+			}
+			s.mu.Unlock()
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		v, err := b.exchange(ctx, r.origin, controlEnvelope{Version: 1, Op: "reconcile", Meeting: meeting, Epoch: r.epoch, Sessions: states})
+		cancel()
+		if err != nil {
+			continue
+		}
+		if v.Ended {
+			b.endRoom(meeting)
+			continue
+		}
+		if v.Epoch != "" && v.Error == "stale_revision" {
+			r.epoch = v.Epoch
+			b.mu.Lock()
+			if b.rooms[meeting] == r.binding {
+				r.binding.epoch = v.Epoch
+			}
+			b.mu.Unlock()
+		}
+		if v.Epoch == r.epoch && v.Error == "" {
+			b.project(meeting, v)
+		}
+		// Each transport independently remains pending until its own admission
+		// is revalidated and reserved in this exact new Origin epoch. Partial
+		// recovery never depends on map iteration order.
+		for _, s := range r.locals {
+			s.mu.Lock()
+			if s.closed || s.epoch == r.epoch {
+				s.mu.Unlock()
+				continue
+			}
+			state := s.State
+			s.mu.Unlock()
+			ad := state.Admission
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			fresh, e := b.admission(ctx, meeting, ad.User, ad.Join)
+			var rebuilt controlEnvelope
+			if e == nil && fresh == ad {
+				rebuilt, e = b.exchange(ctx, r.origin, controlEnvelope{Version: 1, Op: "admit", Meeting: meeting, Admission: &fresh, SID: state.SID})
+			}
+			cancel()
+			if errors.Is(e, errAdmissionDenied) || rebuilt.Error == "stale_session" {
+				b.retire(meeting, ad.User, state.SID)
+				continue
+			}
+			if e != nil || fresh != ad || rebuilt.Error != "" || rebuilt.Epoch != r.epoch {
+				continue
+			}
+			s.mu.Lock()
+			if !s.closed && s.State.SID == state.SID {
+				s.epoch = rebuilt.Epoch
+				s.revision = 0
+			}
+			s.mu.Unlock()
+			b.project(meeting, rebuilt)
+		}
+	}
+	// Local participants and remote liveness share the same exact-session fencing.
+	b.mu.Lock()
+	bindings := make(map[string]*roomBinding, len(b.rooms))
+	for k, v := range b.rooms {
+		bindings[k] = v
+	}
+	b.mu.Unlock()
+	for _, r := range bindings {
+		r.authority.mu.Lock()
+		nodes := make(map[string]bool)
+		for _, s := range r.authority.sessions {
+			if s.Active {
+				nodes[s.Admission.Node] = true
+			}
+		}
+		r.authority.mu.Unlock()
+		for node := range nodes {
+			if node == b.node {
+				continue
+			}
+			r.controlMu.Lock()
+			b.mu.Lock()
+			last := r.remote[node]
+			b.mu.Unlock()
+			if time.Since(last) > 20*time.Second {
+				r.authority.reconcile(node, nil)
+			}
+			r.controlMu.Unlock()
+		}
+	}
+}
+func (b *Bus) retire(meeting, user, sid string) {
+	b.mu.Lock()
+	s := b.sessions[meeting][user]
+	b.mu.Unlock()
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	if !s.closed && s.State.SID == sid {
+		if s.apply != nil {
+			s.apply(MediaPermissions{})
+		}
+		if s.send != nil {
+			v := s.last
+			v.Error = "stale_session"
+			s.send(v)
+		}
+	}
+	s.mu.Unlock()
+	s.Close()
+}
+func (b *Bus) run() {
+	defer b.workers.Done()
+	ticker := time.NewTicker(2 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-b.stop:
+			return
+		case <-ticker.C:
+			if b.nc.IsConnected() {
+				b.reconcile()
+			}
+		}
+	}
 }

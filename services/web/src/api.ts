@@ -21,20 +21,6 @@ export interface Connection {
   audio_mode: 'native';
 }
 
-export type AudioPermission = { audio_mode: 'native'; expires_at: string };
-
-export interface Participation {
-  is_host: boolean;
-  self: { user_id: string; hand_raised: boolean };
-  raised_hands: { user_id: string }[];
-  participants?: {
-    user_id: string;
-    participant_sid: string;
-    permissions: MediaPermissions;
-    pending: boolean;
-  }[];
-}
-
 export class RequestError extends Error {
   constructor(message: string, readonly expired = false, readonly status?: number) {
     super(message);
@@ -46,7 +32,7 @@ export class RequestError extends Error {
 export class Api {
   constructor(private token: string) {}
 
-  private async request<T>(path: string, method = 'GET', body?: object, signal?: AbortSignal): Promise<T> {
+  private async request<T>(path: string, method = 'GET', body?: object): Promise<T> {
     const headers: Record<string, string> = { Authorization: `Bearer ${this.token}` };
     if (body) headers['Content-Type'] = 'application/json';
 
@@ -57,7 +43,7 @@ export class Api {
       cache: 'no-store',
       redirect: 'error',
       credentials: 'omit',
-      signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15_000)]) : AbortSignal.timeout(15_000),
+      signal: AbortSignal.timeout(15_000),
     });
 
     if (response.status === 401) {
@@ -88,11 +74,6 @@ export class Api {
     return this.request('', 'POST', { title, default_permissions: defaultPermissions });
   }
 
-  audio(meeting: Meeting, nodeID: string, participantSID: string, signal?: AbortSignal): Promise<AudioPermission> {
-    return this.request(`/${meeting.meeting_id}/audio`, 'POST',
-      { node_id: nodeID, participant_sid: participantSID }, signal);
-  }
-
   transition(meeting: Meeting, action: 'start' | 'end'): Promise<Meeting> {
     return this.request(`/${meeting.meeting_id}/${action}`, 'POST');
   }
@@ -101,16 +82,4 @@ export class Api {
     return this.request(`/${meeting.meeting_id}/join`, 'POST', {});
   }
 
-  participation(meeting: Meeting, signal?: AbortSignal): Promise<Participation> {
-    return this.request(`/${meeting.meeting_id}/participation`, 'GET', undefined, signal);
-  }
-
-  hand(meeting: Meeting, raised: boolean, signal?: AbortSignal): Promise<void> {
-    return this.request(`/${meeting.meeting_id}/hand`, raised ? 'PUT' : 'DELETE', undefined, signal);
-  }
-
-  setPermission(meeting: Meeting, userID: string, sid: string, source: Source, allowed: boolean, signal?: AbortSignal): Promise<{ pending: true } | undefined> {
-    return this.request(`/${meeting.meeting_id}/participants/${encodeURIComponent(userID)}/permissions`, 'PATCH',
-      { participant_sid: sid, source, allowed }, signal);
-  }
 }

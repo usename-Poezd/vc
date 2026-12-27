@@ -21,88 +21,11 @@
       "properties": {"items": {"type": "array", "items": {"$ref": "#/$defs/meeting"}}, "next_cursor": {"type": ["string", "null"], "minLength": 1}}
     },
     "join_request": {"type": "object", "additionalProperties": false, "properties": {}, "description": "Строго пустой объект {}. user_id извлекается из API JWT; роль и права клиент не передаёт."},
-    "audio_request": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "node_id",
-        "participant_sid"
-      ],
-      "properties": {
-        "node_id": {
-          "$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"
-        },
-        "participant_sid": {
-          "$ref": "../../../../contracts/schemas/audio.schema.json#/$defs/grant/properties/participant_sid"
-        }
-      },
-      "description": "Обязателен participant_sid текущего room.localParticipant.sid основной комнаты."
-    },
-    "audio_response": {
-      "type": "object",
-      "additionalProperties": false,
-      "required": [
-        "audio_mode",
-        "expires_at"
-      ],
-      "properties": {
-        "audio_mode": {
-          "const": "native"
-        },
-        "expires_at": {
-          "$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"
-        }
-      },
-      "description": "Только audio_mode=native и expires_at подтверждённого SFU разрешения на 15 с, без JWT. Cache-Control: no-store."
-    },
     "connection": {
       "type": "object", "additionalProperties": false,
       "required": ["meeting_id", "node_id", "ws_url", "room_name", "token", "expires_at", "audio_mode"],
       "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "node_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "ws_url": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/ws_url"}, "room_name": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "token": {"type": "string", "minLength": 1, "description": "Короткоживущий LiveKit JWT выбранного узла; не заменяет персональный API JWT, не кэшировать и не журналировать."}, "expires_at": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/timestamp"}, "audio_mode": {"const": "native"}},
       "description": "Единый вход на Origin или подтверждённый прямой Edge. JWT для всех, включая владельца: canPublish=false, canSubscribe=true, canPublishData=false, canUpdateOwnMetadata=false; подписанный attributes.vks_join_id обозначает текущий вход, но не даёт прав. Публикацию разрешает только SFU после подтверждения сессии. Начальная доступность кнопок определяется SFU, а не ответом REST. Cache-Control: no-store."
-    },
-    "participation": {
-      "type": "object", "additionalProperties": false, "required": ["is_host", "self", "raised_hands"],
-      "properties": {
-        "is_host": {"type": "boolean"},
-        "self": {
-          "type": "object", "additionalProperties": false, "required": ["user_id", "hand_raised"],
-          "properties": {"user_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "hand_raised": {"type": "boolean"}}
-        },
-        "raised_hands": {
-          "type": "array", "uniqueItems": true,
-          "items": {"type": "object", "additionalProperties": false, "required": ["user_id"], "properties": {"user_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}}}
-        },
-        "participants": {"type": "array", "uniqueItems": true, "items": {"$ref": "#/$defs/participant_permissions"}}
-      },
-      "allOf": [
-        {"if": {"properties": {"is_host": {"const": false}}}, "then": {"not": {"required": ["participants"]}}},
-        {"if": {"properties": {"is_host": {"const": true}}}, "then": {"required": ["participants"]}}
-      ],
-      "description": "Только live и собственная строка с join_id после успешного join; первый GET может опередить ACTIVE. is_host проверяется по организатору и владельцу. raised_hands видны всем, включая собственную руку и руку владельца, независимо от прав. participants обязателен только владельцу и содержит остальных подтверждённых участников, в том числе без дорожек. Активны только SID с last_seen_at > now()-15 с; оба списка отсортированы по user_id, пустые списки — []. JWT, join_id, адреса и чужие права гостям не выдаются. pending означает applied_revision < permission_revision. Cache-Control: no-store."
-    },
-    "participant_permissions": {
-      "type": "object", "additionalProperties": false, "required": ["user_id", "participant_sid", "permissions", "pending"],
-      "properties": {
-        "user_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"},
-        "participant_sid": {"$ref": "../../../../contracts/schemas/permissions.schema.json#/$defs/core/properties/participant_sid"},
-        "permissions": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/media_permissions"},
-        "pending": {"type": "boolean"}
-      }
-    },
-    "set_permission": {
-      "type": "object", "additionalProperties": false, "required": ["participant_sid", "source", "allowed"],
-      "properties": {
-        "participant_sid": {"$ref": "../../../../contracts/schemas/permissions.schema.json#/$defs/core/properties/participant_sid"},
-        "source": {"enum": ["microphone", "camera", "screen"]},
-        "allowed": {"type": "boolean"}
-      },
-      "description": "Изменить ровно одно право текущего SID. allowed=false обязателен как явный boolean, null и пропуск недопустимы. Не принимает node_id, user_id, join_id или массовые изменения."
-    },
-    "permission_pending": {
-      "type": "object", "additionalProperties": false, "required": ["pending"],
-      "properties": {"pending": {"const": true}},
-      "description": "Желаемые права уже сохранены, но применение на SFU ещё не подтверждено; следующая sync доставит и подтвердит их."
     },
     "playback": {
       "type": "object", "additionalProperties": false, "required": ["url", "expires_at", "duration_ms"],
@@ -114,7 +37,6 @@
       "description": "Хронологический порядок (start_ms, segment_id); курсор привязан к revision и параметру поиска. API выдаёт сохранённую в PostgreSQL ревизию, не частично прочитанный S3-объект."
     },
     "report": {"$ref": "../../../../contracts/schemas/artifacts.schema.json#/$defs/report"},
-    "hand": {"type": "object", "additionalProperties": false, "required": ["meeting_id", "user_id", "raised"], "properties": {"meeting_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "user_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}, "raised": {"type": "boolean"}}},
     "error_response": {"type": "object", "additionalProperties": false, "required": ["error", "request_id"], "properties": {"error": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/error"}, "request_id": {"$ref": "../../../../contracts/schemas/common.schema.json#/$defs/id"}}}
   }
 }

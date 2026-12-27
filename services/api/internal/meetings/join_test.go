@@ -45,7 +45,7 @@ type workflowTx struct {
 	writeErr  error
 	commitErr error
 	commits   int
-	readUsers []string
+	hosts     map[string]bool
 }
 
 func (tx *workflowTx) QueryRow(_ context.Context, query string, args ...any) pgx.Row {
@@ -53,7 +53,6 @@ func (tx *workflowTx) QueryRow(_ context.Context, query string, args ...any) pgx
 		return workflowMeetingRow(tx.meeting)
 	}
 	user := args[1].(string)
-	tx.readUsers = append(tx.readUsers, user)
 	if node, ok := tx.nodes[user]; ok {
 		return workflowRow{values: []any{node}}
 	}
@@ -66,6 +65,7 @@ func (tx *workflowTx) Exec(_ context.Context, _ string, args ...any) (pgconn.Com
 	}
 	user, node := args[1].(string), args[2].(string)
 	tx.nodes[user] = &node
+	tx.hosts[user] = args[4].(bool)
 	return pgconn.NewCommandTag("INSERT 0 1"), nil
 }
 func (tx *workflowTx) Commit(context.Context) error   { tx.commits++; return tx.commitErr }
@@ -88,31 +88,19 @@ func (db *workflowDB) QueryRow(_ context.Context, _ string, args ...any) pgx.Row
 
 type workflowPlacement struct {
 	Placement
-	joinNode   string
-	joinErr    error
-	audioErr   error
-	joinCalls  int
-	audioCalls int
-	audioArgs  []string
+	joinNode  string
+	joinErr   error
+	joinCalls int
 }
 
 func (p *workflowPlacement) Join(_ context.Context, meetingID, _, _ string) (Connection, error) {
 	p.joinCalls++
 	return Connection{MeetingID: meetingID, NodeID: p.joinNode, AudioMode: "native"}, p.joinErr
 }
-func (p *workflowPlacement) Audio(_ context.Context, node, meetingID, user, sid string) (AudioPermission, error) {
-	p.audioCalls++
-	p.audioArgs = []string{node, meetingID, user, sid}
-	if p.audioErr != nil {
-		return AudioPermission{}, p.audioErr
-	}
-	return AudioPermission{AudioMode: "native", ExpiresAt: "2030-01-01T00:00:15Z"}, nil
-}
-
 func workflowHandler(state string) (*handler, *workflowTx, *workflowPlacement) {
 	owner := "host"
 	tx := &workflowTx{meeting: meeting{ID: "meeting", owner: &owner, States: states{Meeting: state}},
-		nodes: map[string]*string{}}
+		nodes: map[string]*string{}, hosts: map[string]bool{}}
 	placement := &workflowPlacement{joinNode: "edge"}
 	return &handler{db: &workflowDB{tx: tx}, placement: placement}, tx, placement
 }
@@ -188,68 +176,12 @@ func TestJoinRequiresLiveAccessibleMeeting(t *testing.T) {
 	}
 }
 
-func TestAudioRequiresLiveAccessibleMeetingAndOwnLastJoin(t *testing.T) {
-	for _, tc := range []struct {
-		name, state, scope  string
-		joined, unknownNode bool
-		node                string
-		brokerErr           error
-		want                int
-	}{
-		{"current node", "live", "meeting", true, false, "edge", nil, 200},
-		{"different node", "live", "meeting", true, false, "origin", nil, 403},
-		{"no own join", "live", "meeting", false, false, "edge", nil, 403},
-		{"unknown assigned node", "live", "meeting", true, true, "edge", nil, 403},
-		{"scheduled", "scheduled", "meeting", true, false, "edge", nil, 409},
-		{"ended", "ended", "meeting", true, false, "edge", nil, 409},
-		{"revoked access", "live", "other", true, false, "edge", nil, 404},
-		{"NATS unavailable", "live", "meeting", true, false, "edge", errors.New("private broker error"), 503},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			h, tx, placement := workflowHandler(tc.state)
-			edge := "edge"
-			tx.nodes["other-user"] = &edge
-			if tc.joined {
-				tx.nodes["guest"] = &edge
-				if tc.unknownNode {
-					tx.nodes["guest"] = nil
-				}
-			}
-			placement.audioErr = tc.brokerErr
-			w := workflowRequest(h, h.audio, `{"node_id":"`+tc.node+`","participant_sid":"PA_Current123"}`, Principal{UserID: "guest", MeetingID: tc.scope})
-			if w.Code != tc.want || w.Header().Get("Cache-Control") != "no-store" {
-				t.Fatalf("status=%d, want=%d, Cache-Control=%q", w.Code, tc.want, w.Header().Get("Cache-Control"))
-			}
-			if tc.want == 200 {
-				var result map[string]string
-				if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
-					t.Fatal(err)
-				}
-				if !reflect.DeepEqual(result, map[string]string{"audio_mode": "native", "expires_at": "2030-01-01T00:00:15Z"}) ||
-					!reflect.DeepEqual(placement.audioArgs, []string{"edge", "meeting", "guest", "PA_Current123"}) {
-					t.Fatal("response or command was not private to the calling user")
-				}
-			} else if strings.Contains(w.Body.String(), "capability") || strings.Contains(w.Body.String(), "private broker") {
-				t.Fatal("failure response leaked a capability or private dependency error")
-			}
-			if tc.want != 200 && tc.want != 503 && placement.audioCalls != 0 {
-				t.Fatal("unauthorized or inactive user published an audio command")
-			}
-			for _, user := range tx.readUsers {
-				if user != "guest" {
-					t.Fatal("audio authorization read another user's assignment")
-				}
-			}
-		})
-	}
-}
-
 func TestFailedJoinPersistenceDoesNotReturnConnection(t *testing.T) {
 	h, tx, _ := workflowHandler("live")
 	tx.writeErr = errors.New("private database failure")
 	w := workflowRequest(h, h.join, `{}`, Principal{UserID: "guest", MeetingID: "meeting"})
 	if w.Code != 503 || tx.commits != 0 || tx.nodes["guest"] != nil || strings.Contains(w.Body.String(), "token") {
-		t.Fatal("join returned credentials without persisting its audio assignment")
+		t.Fatal("join returned credentials without persisting admission")
 	}
 }
 
@@ -262,7 +194,7 @@ func TestFailedJoinCommitDoesNotReturnConnection(t *testing.T) {
 	}
 }
 
-func TestSuccessfulRejoinInvalidatesOldAudioNodeButFailedJoinDoesNot(t *testing.T) {
+func TestSuccessfulRejoinReplacesAdmissionButFailedJoinDoesNot(t *testing.T) {
 	h, tx, placement := workflowHandler("live")
 	principal := Principal{UserID: "guest", MeetingID: "meeting"}
 	origin := "origin"
@@ -272,19 +204,29 @@ func TestSuccessfulRejoinInvalidatesOldAudioNodeButFailedJoinDoesNot(t *testing.
 		t.Fatalf("failed join status=%d", w.Code)
 	}
 	if *tx.nodes["guest"] != "origin" {
-		t.Fatal("failed placement replaced the last successful join node")
-	}
-	if w := workflowRequest(h, h.audio, `{"node_id":"origin","participant_sid":"PA_Current123"}`, principal); w.Code != 200 {
-		t.Fatalf("old connection lost audio after failed join: %d", w.Code)
+		t.Fatal("failed placement replaced the last successful admission")
 	}
 	placement.joinErr = nil
 	if w := workflowRequest(h, h.join, `{}`, principal); w.Code != 200 {
 		t.Fatalf("successful rejoin status=%d", w.Code)
 	}
-	if w := workflowRequest(h, h.audio, `{"node_id":"origin","participant_sid":"PA_Current123"}`, principal); w.Code != 403 {
-		t.Fatalf("old node still authorized after successful rejoin: %d", w.Code)
+	if *tx.nodes["guest"] != "edge" {
+		t.Fatal("successful rejoin did not replace admission destination")
 	}
-	if w := workflowRequest(h, h.audio, `{"node_id":"edge","participant_sid":"PA_Current123"}`, principal); w.Code != 200 {
-		t.Fatalf("new node lacks audio: %d", w.Code)
+}
+
+func TestJoinPersistsVerifiedHostNotOwnerIdentityAlone(t *testing.T) {
+	for _, p := range []Principal{
+		{UserID: "host", Organizer: true},
+		{UserID: "host", MeetingID: "meeting"},
+		{UserID: "other", Organizer: true, MeetingID: "meeting"},
+	} {
+		h, tx, _ := workflowHandler("live")
+		if w := workflowRequest(h, h.join, `{}`, p); w.Code != 200 {
+			t.Fatalf("join status=%d", w.Code)
+		}
+		if tx.hosts[p.UserID] != (p.UserID == "host" && p.Organizer) {
+			t.Fatal("admission trusted owner identity without organizer authentication")
+		}
 	}
 }

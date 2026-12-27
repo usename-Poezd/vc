@@ -2,13 +2,13 @@ package audio
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
-	"strings"
+	"errors"
+	"io"
+	"sort"
 	"sync"
-	"time"
 
-	"github.com/nats-io/nats.go"
+	"github.com/nats-io/nuid"
 )
 
 // MediaPermissions permits voluntary publication, never device activation.
@@ -18,250 +18,351 @@ type MediaPermissions struct {
 	Screen     bool `json:"screen"`
 }
 
-type PermissionSnapshot struct {
-	Version     int              `json:"version"`
-	Node        string           `json:"node_id"`
-	Meeting     string           `json:"meeting_id"`
+type Admission struct {
+	Version    int              `json:"version"`
+	Meeting    string           `json:"meeting_id"`
+	User       string           `json:"user_id"`
+	Join       string           `json:"join_id"`
+	Node       string           `json:"node_id"`
+	Origin     string           `json:"origin_id"`
+	Generation uint64           `json:"generation"`
+	Host       bool             `json:"is_host"`
+	Defaults   MediaPermissions `json:"default_permissions"`
+}
+
+type ControlRequest struct {
+	Version int    `json:"version"`
+	ID      string `json:"request_id"`
+	Action  string `json:"action"`
+	Raised  *bool  `json:"raised,omitempty"`
+	User    string `json:"user_id,omitempty"`
+	SID     string `json:"participant_sid,omitempty"`
+	Source  string `json:"source,omitempty"`
+	Allowed *bool  `json:"allowed,omitempty"`
+}
+
+type Hand struct {
+	User string `json:"user_id"`
+}
+type ControlParticipant struct {
 	User        string           `json:"user_id"`
-	Join        string           `json:"join_id"`
 	SID         string           `json:"participant_sid"`
-	Issued      time.Time        `json:"issued_at"`
-	Revision    int64            `json:"revision"`
 	Permissions MediaPermissions `json:"permissions"`
-	Expires     time.Time        `json:"expires_at"`
+	Pending     bool             `json:"pending"`
+}
+type Participation struct {
+	Host bool `json:"is_host"`
+	Self struct {
+		User string `json:"user_id"`
+		Hand bool   `json:"hand_raised"`
+	} `json:"self"`
+	Hands        []Hand                `json:"raised_hands"`
+	Count        int                   `json:"count"`
+	Participants *[]ControlParticipant `json:"participants,omitempty"`
+}
+type ControlSnapshot struct {
+	Version       int            `json:"version"`
+	Epoch         string         `json:"epoch"`
+	Revision      uint64         `json:"revision"`
+	ID            string         `json:"request_id,omitempty"`
+	Error         string         `json:"error,omitempty"`
+	Participation *Participation `json:"participation,omitempty"`
 }
 
-func permissionTime(value string) (time.Time, bool) {
-	t, err := time.Parse(time.RFC3339Nano, value)
-	return t, err == nil && strings.HasSuffix(value, "Z") && t.Format(time.RFC3339Nano) == value
+type SessionState struct {
+	Admission   Admission        `json:"admission"`
+	SID         string           `json:"participant_sid"`
+	Permissions MediaPermissions `json:"permissions"`
+	Hand        bool             `json:"hand_raised"`
+	Active      bool             `json:"active"`
+	Applied     MediaPermissions `json:"applied_permissions"`
+	Confirmed   bool             `json:"confirmed"`
+	// Denials survive manual re-admission, but only within this actual room.
+	Denied  MediaPermissions `json:"denied"`
+	seen    map[string]ControlRequest
+	order   []string
+	retired map[string]bool
 }
 
-func parsePermission(data []byte, node string, now time.Time) (PermissionSnapshot, bool) {
-	var s PermissionSnapshot
-	var issued, expires string
-	var permissions json.RawMessage
-	if len(data) > 4096 || !busObject(data, map[string]any{
-		"version": &s.Version, "node_id": &s.Node, "meeting_id": &s.Meeting,
-		"user_id": &s.User, "join_id": &s.Join, "participant_sid": &s.SID,
-		"issued_at": &issued, "revision": &s.Revision, "permissions": &permissions, "expires_at": &expires,
-	}) || s.Version != 1 || s.Node != node || !ValidID(s.Node) || !ValidID(s.Meeting) || !ValidID(s.User) || !ValidID(s.Join) || !participantSID(s.SID) || s.Revision <= 0 || !busObject(permissions, map[string]any{
-		"microphone": &s.Permissions.Microphone, "camera": &s.Permissions.Camera, "screen": &s.Permissions.Screen,
-	}) {
-		return s, false
-	}
-	var ok bool
-	if s.Issued, ok = permissionTime(issued); !ok {
-		return s, false
-	}
-	if s.Expires, ok = permissionTime(expires); !ok {
-		return s, false
-	}
-	return s, !s.Issued.After(now) && now.Before(s.Expires) && s.Expires.Sub(s.Issued) == grantLifetime
+// Authority is owned by an actual RTC Room. It is never checkpointed.
+type Authority struct {
+	mu             sync.Mutex
+	Meeting, Epoch string
+	Revision       uint64
+	sessions       map[string]*SessionState
+	closed         bool
+	ended          bool
 }
 
-// PermissionSession serializes snapshots, revocation and expiry for one exact
-// transport. Network requests never hold its mutex or the Bus mutex.
-type PermissionSession struct {
-	mu                sync.Mutex
-	bus               *Bus
-	key               grantKey
-	join, sid         string
-	apply             func(MediaPermissions) bool
-	ctx               context.Context
-	cancel            context.CancelFunc
-	closed, confirmed bool
-	revision          int64
-	permissions       MediaPermissions
-	issued, expires   time.Time
-	fenced            bool
-	expiry            *time.Timer
+func NewAuthority(meeting string) *Authority {
+	return &Authority{Meeting: meeting, Epoch: nuid.Next(), Revision: 1, sessions: make(map[string]*SessionState)}
 }
-
-func (b *Bus) RegisterPermissions(meeting, user, join, sid string, apply func(MediaPermissions) bool) *PermissionSession {
-	if !ValidID(meeting) || !ValidID(user) || !ValidID(join) || !participantSID(sid) || apply == nil {
-		return nil
+func (a *Authority) Close() { a.mu.Lock(); a.closed = true; clear(a.sessions); a.mu.Unlock() }
+func (a *Authority) End() {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.ended {
+		return
 	}
-	ctx, cancel := context.WithCancel(context.Background())
-	s := &PermissionSession{bus: b, key: grantKey{meeting, user}, join: join, sid: sid, apply: apply, ctx: ctx, cancel: cancel}
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
-		cancel()
-		return nil
+	a.ended = true
+	for _, s := range a.sessions {
+		if !s.Admission.Host {
+			s.Permissions = MediaPermissions{}
+		}
 	}
-	if b.permissions == nil {
-		b.permissions = make(map[grantKey]*PermissionSession)
+	a.Revision++
+}
+func (a *Authority) admit(ad Admission, sid string) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.ended {
+		return "meeting_ended"
 	}
-	old := b.permissions[s.key]
-	b.permissions[s.key] = s
-	b.workers.Add(1)
-	b.mu.Unlock()
+	old := a.sessions[ad.User]
 	if old != nil {
-		old.Close()
-	}
-	go s.run()
-	return s
-}
-
-func (s *PermissionSession) Close() {
-	s.cancel()
-	s.mu.Lock()
-	if s.confirmed {
-		s.revokeLocked()
-	}
-	s.closed = true
-	if s.expiry != nil {
-		s.expiry.Stop()
-	}
-	s.mu.Unlock()
-	s.bus.mu.Lock()
-	if s.bus.permissions[s.key] == s {
-		delete(s.bus.permissions, s.key)
-	}
-	s.bus.mu.Unlock()
-}
-
-func (s *PermissionSession) revokeLocked() {
-	if s.closed {
-		return
-	}
-	s.apply(MediaPermissions{})
-	s.confirmed = false
-}
-
-func (s *PermissionSession) expire(now time.Time) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	if s.confirmed && !now.Before(s.expires) {
-		s.revokeLocked()
-	}
-}
-
-func (s *PermissionSession) accept(snapshot PermissionSnapshot, now time.Time) bool {
-	return s.acceptSnapshot(snapshot, now, false)
-}
-
-func (s *PermissionSession) acceptSync(snapshot PermissionSnapshot, now time.Time) bool {
-	return s.acceptSnapshot(snapshot, now, true)
-}
-
-func (s *PermissionSession) acceptSnapshot(snapshot PermissionSnapshot, now time.Time, revalidated bool) bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// A callback may have waited behind another application. Recheck the
-	// actual deadline after acquiring the session lock, not just at parsing.
-	if current := time.Now(); current.After(now) {
-		now = current
-	}
-	if s.closed || s.fenced && !revalidated || snapshot.Node != s.bus.node || snapshot.Meeting != s.key.meeting || snapshot.User != s.key.user || snapshot.Join != s.join || snapshot.SID != s.sid || !now.Before(snapshot.Expires) || snapshot.Revision < s.revision || snapshot.Issued.Before(s.issued) || snapshot.Revision == s.revision && snapshot.Permissions != s.permissions {
-		return false
-	}
-	if !s.confirmed || snapshot.Permissions != s.permissions {
-		if !s.apply(snapshot.Permissions) {
-			return false
+		if ad.Generation < old.Admission.Generation || ad.Generation == old.Admission.Generation && (ad.Join != old.Admission.Join || ad.Node != old.Admission.Node || old.retired[sid]) {
+			return "stale_session"
+		}
+		if ad.Generation == old.Admission.Generation {
+			if old.SID != sid {
+				if old.retired == nil {
+					old.retired = make(map[string]bool)
+				}
+				old.retired[old.SID] = true
+				old.SID = sid
+				old.Active = false
+				old.Confirmed = false
+				old.seen = make(map[string]ControlRequest)
+				old.order = nil
+				a.Revision++
+			}
+			return ""
 		}
 	}
-	s.revision, s.permissions, s.issued = snapshot.Revision, snapshot.Permissions, snapshot.Issued
-	s.confirmed = true
-	if !time.Now().Before(snapshot.Expires) {
-		s.revokeLocked()
-		return false
+	s := &SessionState{Admission: ad, SID: sid, Permissions: ad.Defaults, seen: make(map[string]ControlRequest)}
+	if old != nil {
+		s.Denied = old.Denied
 	}
-	if revalidated {
-		s.fenced = false
+	s.Permissions.Microphone = s.Permissions.Microphone && !s.Denied.Microphone
+	s.Permissions.Camera = s.Permissions.Camera && !s.Denied.Camera
+	s.Permissions.Screen = s.Permissions.Screen && !s.Denied.Screen
+	if ad.Host {
+		s.Permissions = MediaPermissions{true, true, true}
+		s.Denied = MediaPermissions{}
 	}
-	if snapshot.Expires.After(s.expires) {
-		s.expires = snapshot.Expires
-		if s.expiry != nil {
-			s.expiry.Stop()
+	a.sessions[ad.User] = s
+	a.Revision++
+	return ""
+}
+func (a *Authority) states() []SessionState {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.statesLocked()
+}
+func (a *Authority) statesLocked() []SessionState {
+	out := make([]SessionState, 0, len(a.sessions))
+	for _, s := range a.sessions {
+		c := *s
+		c.seen = nil
+		c.order = nil
+		c.retired = nil
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Admission.User < out[j].Admission.User })
+	return out
+}
+func (a *Authority) reconcile(node string, sessions []SessionState) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	active := make(map[string]SessionState, len(sessions))
+	for _, s := range sessions {
+		active[s.Admission.User] = s
+	}
+	for user, s := range a.sessions {
+		if s.Admission.Node != node {
+			continue
 		}
-		s.expiry = time.AfterFunc(time.Until(snapshot.Expires), func() { s.expire(time.Now()) })
-	} else if s.expiry == nil || !now.Before(s.expires) {
-		s.expires = snapshot.Expires
-		s.expiry = time.AfterFunc(time.Until(snapshot.Expires), func() { s.expire(time.Now()) })
-	}
-	return true
-}
-
-func (s *PermissionSession) denied() {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	// A committed set may still be in flight after end or a different join.
-	// Only a successful sync can establish that this transport is current again.
-	s.fenced = true
-	s.revokeLocked()
-}
-
-func (s *PermissionSession) sync() {
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		return
-	}
-	revision := s.revision
-	if !s.confirmed {
-		revision = 0
-	}
-	s.mu.Unlock()
-	request := struct {
-		Version int       `json:"version"`
-		Node    string    `json:"node_id"`
-		Meeting string    `json:"meeting_id"`
-		User    string    `json:"user_id"`
-		Join    string    `json:"join_id"`
-		SID     string    `json:"participant_sid"`
-		Issued  time.Time `json:"issued_at"`
-		Applied int64     `json:"applied_revision"`
-	}{1, s.bus.node, s.key.meeting, s.key.user, s.join, s.sid, time.Now().UTC(), revision}
-	data, _ := json.Marshal(request)
-	ctx, cancel := context.WithTimeout(s.ctx, time.Second)
-	defer cancel()
-	response, err := s.bus.nc.RequestWithContext(ctx, "permissions."+s.bus.node+".sync", data)
-	if err != nil {
-		return
-	}
-	if bytes.Equal(response.Data, []byte("denied")) {
-		s.denied()
-		return
-	}
-	if snapshot, ok := parsePermission(response.Data, s.bus.node, time.Now()); ok {
-		s.acceptSync(snapshot, time.Now())
-	}
-}
-
-func (s *PermissionSession) run() {
-	defer s.bus.workers.Done()
-	ticker := time.NewTicker(5 * time.Second)
-	defer ticker.Stop()
-	s.sync()
-	for {
-		select {
-		case <-s.ctx.Done():
-			return
-		case <-ticker.C:
-			s.sync()
+		got, ok := active[user]
+		if ok && (got.SID != s.SID || got.Admission.Join != s.Admission.Join || got.Admission.Generation != s.Admission.Generation) {
+			continue
+		}
+		if !ok || !got.Active {
+			if s.Active {
+				s.Active = false
+				s.Hand = false
+				a.Revision++
+			}
+			continue
+		}
+		if !s.Active {
+			s.Active = true
+			a.Revision++
+		}
+		if got.Confirmed && (!s.Confirmed || s.Applied != got.Applied) {
+			s.Applied = got.Applied
+			s.Confirmed = true
+			a.Revision++
 		}
 	}
 }
-
-func (b *Bus) acceptPermission(data []byte, now time.Time) bool {
-	snapshot, ok := parsePermission(data, b.node, now)
-	if !ok {
-		return false
+func snapshot(epoch string, revision uint64, sessions []SessionState, user, sid, id, code string) ControlSnapshot {
+	out := ControlSnapshot{Version: 1, Epoch: epoch, Revision: revision, ID: id, Error: code}
+	var self *SessionState
+	for i := range sessions {
+		if sessions[i].Admission.User == user && sessions[i].SID == sid {
+			self = &sessions[i]
+			break
+		}
 	}
-	b.mu.Lock()
-	session := b.permissions[grantKey{snapshot.Meeting, snapshot.User}]
-	b.mu.Unlock()
-	return session != nil && session.accept(snapshot, now)
+	if self == nil {
+		if out.Error == "" {
+			out.Error = "stale_session"
+		}
+		return out
+	}
+	p := &Participation{Host: self.Admission.Host, Hands: make([]Hand, 0)}
+	p.Self.User = user
+	p.Self.Hand = self.Hand
+	if p.Host {
+		items := make([]ControlParticipant, 0)
+		p.Participants = &items
+	}
+	for _, s := range sessions {
+		if !s.Active {
+			continue
+		}
+		p.Count++
+		if s.Hand {
+			p.Hands = append(p.Hands, Hand{s.Admission.User})
+		}
+		if p.Host && s.Admission.User != user {
+			*p.Participants = append(*p.Participants, ControlParticipant{s.Admission.User, s.SID, s.Permissions, !s.Confirmed || s.Applied != s.Permissions})
+		}
+	}
+	out.Participation = p
+	return out
 }
-
-func (b *Bus) handlePermission(msg *nats.Msg) {
-	if msg.Subject != "permissions."+b.node+".set" || msg.Reply == "" {
-		return
+func parseControl(data []byte) (ControlRequest, error) {
+	var r ControlRequest
+	if len(data) > 4096 {
+		return r, errors.New("invalid_request")
 	}
-	response := []byte("denied")
-	if b.acceptPermission(msg.Data, time.Now()) {
-		response = []byte("ok")
+	// Reject duplicates, case aliases, unknown fields and nulls before decoding.
+	d := json.NewDecoder(bytes.NewReader(data))
+	token, err := d.Token()
+	if err != nil || token != json.Delim('{') {
+		return r, errors.New("invalid_request")
 	}
-	_ = msg.Respond(response)
+	fields := map[string]bool{"version": true, "request_id": true, "action": true, "raised": true, "user_id": true, "participant_sid": true, "source": true, "allowed": true}
+	for d.More() {
+		t, e := d.Token()
+		k, ok := t.(string)
+		if e != nil || !ok || !fields[k] {
+			return r, errors.New("invalid_request")
+		}
+		delete(fields, k)
+		var v json.RawMessage
+		if d.Decode(&v) != nil || bytes.Equal(v, []byte("null")) {
+			return r, errors.New("invalid_request")
+		}
+	}
+	if t, e := d.Token(); e != nil || t != json.Delim('}') || d.Decode(new(any)) != io.EOF {
+		return r, errors.New("invalid_request")
+	}
+	// Decode correlation independently: a malformed action field must still
+	// receive a correlated rejection when its request_id is valid.
+	var correlation struct {
+		ID string `json:"request_id"`
+	}
+	if json.Unmarshal(data, &correlation) != nil || len(correlation.ID) == 0 || len(correlation.ID) > 128 {
+		return r, errors.New("invalid_request")
+	}
+	if json.Unmarshal(data, &r) != nil || r.Version != 1 {
+		r.ID = correlation.ID
+		return r, errors.New("invalid_request")
+	}
+	switch r.Action {
+	case "sync":
+		if !fields["raised"] || !fields["allowed"] || !fields["user_id"] || !fields["participant_sid"] || !fields["source"] {
+			return r, errors.New("invalid_request")
+		}
+	case "set_hand":
+		if r.Raised == nil || !fields["allowed"] || !fields["user_id"] || !fields["participant_sid"] || !fields["source"] {
+			return r, errors.New("invalid_request")
+		}
+	case "set_permission":
+		if r.Raised != nil || r.Allowed == nil || !ValidID(r.User) || !participantSID(r.SID) || (r.Source != "microphone" && r.Source != "camera" && r.Source != "screen") {
+			return r, errors.New("invalid_request")
+		}
+	default:
+		return r, errors.New("invalid_request")
+	}
+	return r, nil
+}
+func (a *Authority) command(node, user, sid, epoch string, r ControlRequest) string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.closed || a.ended {
+		return "meeting_ended"
+	}
+	if epoch != a.Epoch {
+		return "stale_revision"
+	}
+	s := a.sessions[user]
+	if s == nil || !s.Active || s.SID != sid || s.Admission.Node != node {
+		return "stale_session"
+	}
+	if previous, ok := s.seen[r.ID]; ok {
+		a1, _ := json.Marshal(previous)
+		a2, _ := json.Marshal(r)
+		if !bytes.Equal(a1, a2) {
+			return "invalid_request"
+		}
+		return ""
+	}
+	switch r.Action {
+	case "sync":
+	case "set_hand":
+		if s.Hand != *r.Raised {
+			s.Hand = *r.Raised
+			a.Revision++
+		}
+	case "set_permission":
+		if !s.Admission.Host || r.User == user {
+			return "forbidden"
+		}
+		target := a.sessions[r.User]
+		if target == nil || !target.Active || target.SID != r.SID {
+			return "stale_session"
+		}
+		switch r.Source {
+		case "microphone":
+			target.Permissions.Microphone = *r.Allowed
+			target.Denied.Microphone = !*r.Allowed
+		case "camera":
+			target.Permissions.Camera = *r.Allowed
+			target.Denied.Camera = !*r.Allowed
+		case "screen":
+			target.Permissions.Screen = *r.Allowed
+			target.Denied.Screen = !*r.Allowed
+		}
+		a.Revision++
+	default:
+		return "invalid_request"
+	}
+	if s.seen == nil {
+		s.seen = make(map[string]ControlRequest)
+	}
+	if len(s.order) == 128 {
+		delete(s.seen, s.order[0])
+		s.order = s.order[1:]
+	}
+	s.seen[r.ID] = r
+	s.order = append(s.order, r.ID)
+	return ""
+}
+func (a *Authority) view() (string, uint64, []SessionState) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	return a.Epoch, a.Revision, a.statesLocked()
 }

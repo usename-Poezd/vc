@@ -1,11 +1,12 @@
 import {
-  ConnectionState, LocalVideoTrack, LogLevel, ParticipantEvent, Room, RoomEvent, Track,
+  ConnectionState, DataPacket_Kind, LocalVideoTrack, LogLevel, ParticipantEvent, Room, RoomEvent, Track,
   createLocalScreenTracks,
   setLogLevel, supportsVP9, type LocalTrack, type LocalAudioTrack, type LocalParticipant,
 } from 'livekit-client';
 import { Stage, isUser } from './stage';
 import { PersonalAudio } from './audio';
 import { VoiceGate } from './vad';
+import { RoomControl, requestTopic, stateTopic, serverIdentity, type Command, type ControlError } from './room-control';
 
 // Сигнальные сообщения SDK могут содержать реквизиты подключения.
 setLogLevel(LogLevel.silent);
@@ -60,6 +61,7 @@ export class Call {
 
   private readonly stage: Stage;
   private readonly audio: PersonalAudio;
+  readonly control: RoomControl;
   private readonly captures = new Map<LocalTrack, Source>();
   private readonly attempts: Record<Source, number> = { microphone: 0, camera: 0, screen: 0 };
   private readonly permissions: Record<Source, boolean> = { microphone: false, camera: false, screen: false };
@@ -108,10 +110,23 @@ export class Call {
     private readonly onChange: () => void,
     onDisconnect: () => void,
     private readonly onError: (message: string) => void,
-    onReconnect: () => void = () => {},
     private readonly onPermission: (message: string) => void = () => {},
+    onControlError: (error: ControlError) => void = () => {},
   ) {
     this.stage = new Stage(root);
+    this.control = new RoomControl(
+      payload => this.room.localParticipant.publishData(payload, { reliable: true, topic: requestTopic }),
+      onChange, onControlError,
+    );
+    this.room.on(RoomEvent.DataReceived, (payload, participant, kind, topic, _encryption, participantIdentity) => {
+      // SFU-authored packets carry an authenticated identity but no remote peer.
+      // Never accept controls relayed from an ordinary participant.
+      if (kind === DataPacket_Kind.RELIABLE && topic === stateTopic
+        && !participant && participantIdentity === serverIdentity) this.control.receive(payload);
+    });
+    this.room.on(RoomEvent.Reconnecting, () => this.control.interrupted());
+    this.room.on(RoomEvent.SignalReconnecting, () => this.control.interrupted());
+    this.room.on(RoomEvent.Reconnected, () => this.control.sync());
     this.audio = new PersonalAudio(root, () => this.room.localParticipant.identity,
       sources => this.stage.speakersChanged(sources), onChange, this.room);
     const refresh = () => this.refresh();
@@ -132,7 +147,6 @@ export class Call {
     this.room.on(RoomEvent.Reconnected, this.permissionsChanged);
     this.room.on(RoomEvent.AudioPlaybackStatusChanged, onChange);
     this.room.on(RoomEvent.ConnectionStateChanged, onChange);
-    this.room.on(RoomEvent.Reconnected, onReconnect);
     this.room.on(RoomEvent.TrackSubscriptionFailed, () => onError('Не удалось получить дорожку участника.'));
     this.room.on(RoomEvent.Disconnected, () => {
       if (!this.closed) onDisconnect();
@@ -140,7 +154,7 @@ export class Call {
   }
 
   get blockedAudio() { return this.audio.blocked; }
-  get count() { return this.stage.count; }
+  get count() { return this.control.participation?.count; }
 
   get reconnecting() {
     const state = this.room.state;
@@ -171,17 +185,17 @@ export class Call {
     // ICE-серверы приходят от SFU, без внешнего списка STUN на клиенте.
     await this.room.connect(url, token, { autoSubscribe: false });
     this.permissionsChanged();
+    this.control.sync();
   }
 
-  get participantSID() { return this.room.localParticipant.sid; }
-
-  authorizeAudio(expiresAt: string) {
-    this.audio.authorize(expiresAt);
+  command(command: Command, signal?: AbortSignal) {
+    return this.control.request(command, signal);
   }
 
   async disconnect() {
     if (this.closed) return;
     this.closed = true;
+    this.control.close();
     this.stage.clear();
     this.room.localParticipant.off(ParticipantEvent.ParticipantPermissionsChanged, this.permissionsChanged);
     for (const source of Object.keys(sources) as Source[]) this.revoke(source);

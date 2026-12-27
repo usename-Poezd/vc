@@ -68,11 +68,11 @@ func serve(ctx context.Context, key tokens.AccessKey) error {
 	}
 	defer nc.Close()
 
-	stopPermissions, err := meetings.StartPermissionSync(ctx, db, nc, roles)
+	stopRoomControl, err := meetings.StartRoomControl(ctx, db, nc, roles)
 	if err != nil {
-		return fmt.Errorf("initialize permission synchronization: %w", err)
+		return fmt.Errorf("initialize room admission and lifecycle: %w", err)
 	}
-	defer stopPermissions()
+	defer stopRoomControl()
 
 	router, err := routing.New(ctx, nc, roles)
 	if err != nil {
@@ -97,7 +97,7 @@ func serve(ctx context.Context, key tokens.AccessKey) error {
 	defer bridge.Close()
 
 	placement := tokens.Placement{
-		RoutePlanner: router, Keys: keys, AudioNATS: nc,
+		RoutePlanner: router, Keys: keys,
 	}
 	mux := http.NewServeMux()
 

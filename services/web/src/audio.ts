@@ -7,10 +7,9 @@ const mapLifetime = 5_000;
 // Owns audio subscriptions and playback, never the main room's connection.
 export class PersonalAudio {
   private closed = false;
+  private suspended = false;
   private sources = emptySources();
   private mapTimer?: number;
-  private grantTimer?: number;
-  private authorizedUntil = 0;
   private readonly elements = new Map<Track, HTMLAudioElement>();
   private readonly requested = new Set<object>();
   private readonly listeners: (() => void)[] = [];
@@ -27,16 +26,18 @@ export class PersonalAudio {
       this.listeners.push(() => room.off(event, handler));
     };
     const refresh = () => { if (!this.closed) this.refresh(); };
-    for (const event of [RoomEvent.Connected, RoomEvent.Reconnected, RoomEvent.ParticipantConnected,
+    for (const event of [RoomEvent.ParticipantConnected,
       RoomEvent.ParticipantDisconnected, RoomEvent.TrackPublished, RoomEvent.TrackUnpublished,
       RoomEvent.TrackSubscribed, RoomEvent.TrackUnsubscribed, RoomEvent.TrackMuted, RoomEvent.TrackUnmuted]) {
       on(event, refresh);
     }
+    for (const event of [RoomEvent.Connected, RoomEvent.Reconnected]) {
+      on(event, () => { this.suspended = false; refresh(); });
+    }
     on(RoomEvent.AudioPlaybackStatusChanged, () => { if (!this.closed) this.onChange(); });
     const reset = () => {
       if (this.closed) return;
-      window.clearTimeout(this.grantTimer);
-      this.authorizedUntil = 0;
+      this.suspended = true;
       this.requested.clear();
       this.clear();
       this.onChange();
@@ -47,8 +48,7 @@ export class PersonalAudio {
     on(RoomEvent.TrackSubscriptionFailed, () => { if (!this.closed) this.clearSources(); });
     on(RoomEvent.DataReceived, (payload: Uint8Array, participant: RemoteParticipant | undefined,
       kind: DataPacket_Kind | undefined, topic: string | undefined) => {
-      if (this.closed || this.authorizedUntil <= Date.now()
-        || kind !== DataPacket_Kind.RELIABLE || participant?.identity !== 'audio:slots'
+      if (this.closed || this.suspended || kind !== DataPacket_Kind.RELIABLE || participant?.identity !== 'audio:slots'
         || room.remoteParticipants.get('audio:slots') !== participant
         || topic !== 'audio.slots' || payload.byteLength > 4096) return;
       try {
@@ -69,25 +69,8 @@ export class PersonalAudio {
 
   get blocked() { return !this.room.canPlaybackAudio; }
 
-  authorize(expiresAt: string) {
-    if (this.closed) return;
-    const expires = Date.parse(expiresAt);
-    if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(expiresAt)
-      || !Number.isFinite(expires) || expires <= Date.now()
-      || new Date(expires).toISOString().slice(0, 19) !== expiresAt.slice(0, 19)) {
-      throw new Error('Invalid native audio permission.');
-    }
-    window.clearTimeout(this.grantTimer);
-    this.authorizedUntil = expires;
-    this.grantTimer = window.setTimeout(() => {
-      this.authorizedUntil = 0;
-      this.clear();
-      this.onChange();
-    }, expires - Date.now());
-    this.refresh();
-  }
-
   private refresh() {
+    if (this.closed || this.suspended) return;
     const keep = new Set<Track>();
     const publications = new Set<object>();
     if (!this.room.remoteParticipants.has('audio:slots')) this.clearSources();
@@ -102,7 +85,7 @@ export class PersonalAudio {
           this.requested.add(publication);
           publication.setSubscribed(valid);
         }
-        if (!valid || publication.isMuted || !publication.track || this.authorizedUntil <= Date.now()) continue;
+        if (!valid || publication.isMuted || !publication.track) continue;
         const track = publication.track;
         keep.add(track);
         if (!this.elements.has(track)) {
@@ -143,8 +126,6 @@ export class PersonalAudio {
   async disconnect() {
     if (this.closed) return;
     this.closed = true;
-    window.clearTimeout(this.grantTimer);
-    this.authorizedUntil = 0;
     this.clear();
     for (const remove of this.listeners) remove();
     this.listeners.length = 0;

@@ -15,7 +15,7 @@ type routerOutput struct {
 	packet rtp.Packet
 }
 
-// A manually ticked room makes ranking and expiry tests independent of sleeps.
+// A manually ticked room makes ranking and freshness tests independent of sleeps.
 // Listener workers and source packet queues are the production implementations.
 func routerTestRoom(t *testing.T) *Room {
 	t.Helper()
@@ -58,14 +58,6 @@ func routerReceive(t *testing.T, output <-chan routerOutput) routerOutput {
 	}
 }
 
-func routerGrant(t *testing.T, l *Listener) {
-	t.Helper()
-	now := time.Now()
-	if !l.Grant(now.Add(-time.Second), now.Add(14*time.Second)) {
-		t.Fatal("grant rejected")
-	}
-}
-
 func routerEnableAll(l *Listener) {
 	for i := range slotCount {
 		l.Enable(i, true)
@@ -101,7 +93,6 @@ func TestRouterUsesPacketAudioLevelForLocalAndBridgeSources(t *testing.T) {
 			output := make(chan routerOutput, 4)
 			maps := make(chan [slotCount]string, 16)
 			listener := r.AddListener("listener", routerCapture(output), func(users [slotCount]string) { maps <- users })
-			routerGrant(t, listener)
 			routerEnableAll(listener)
 
 			source := r.AddSource("speaker", tc.local, nil)
@@ -142,7 +133,6 @@ func TestRouterIngressDuringRankingRetainsSlot(t *testing.T) {
 	r := routerTestRoom(t)
 	out := make(chan routerOutput, 1)
 	l := r.AddListener("listener", routerCapture(out), nil)
-	routerGrant(t, l)
 	l.Enable(0, true)
 	src := r.AddSource("alice", true, nil)
 	tick := time.Now().Add(-time.Millisecond)
@@ -159,7 +149,6 @@ func TestRouterSixAuthorsSelfExclusionDisabledAndSlotStability(t *testing.T) {
 	output := make(chan routerOutput, 64)
 	maps := make(chan [slotCount]string, 64)
 	l := r.AddListener("a", routerCapture(output), func(users [slotCount]string) { maps <- users })
-	routerGrant(t, l)
 	var sources [6]*Source
 	for i := range sources {
 		sources[i] = r.AddSource(string(rune('a'+i)), true, nil)
@@ -207,7 +196,6 @@ func TestRouterPermissionsUseReserveBeyondSixAndRecheckBeforeWrite(t *testing.T)
 	r := routerTestRoom(t)
 	output := make(chan routerOutput, 64)
 	l := r.AddListener("listener", routerCapture(output), nil)
-	routerGrant(t, l)
 	routerEnableAll(l)
 	var denied atomic.Bool
 	var sources [10]*Source
@@ -254,7 +242,6 @@ func TestRouterDuplicatesPreferLocalAndRetireReplacedPublication(t *testing.T) {
 	r := routerTestRoom(t)
 	output := make(chan routerOutput, 32)
 	l := r.AddListener("listener", routerCapture(output), nil)
-	routerGrant(t, l)
 	routerEnableAll(l)
 	bridge := r.AddSource("author", false, nil)
 	bridge.Push(routerPacket(1, 10, 'b'), 0)
@@ -301,7 +288,6 @@ func TestRouterSlowReceiverBoundedQueueDoesNotBlockRTPOrOtherListeners(t *testin
 	fastPackets := make(chan routerOutput, 512)
 	fast := r.AddListener("fast", routerCapture(fastPackets), nil)
 	for _, l := range []*Listener{slow, fast} {
-		routerGrant(t, l)
 		routerEnableAll(l)
 	}
 	source := r.AddSource("author", true, nil)
@@ -358,7 +344,6 @@ func TestRouterOwnsBorrowedPayloadAndInvalidatesQueuedGenerations(t *testing.T) 
 		}
 		routerCapture(output)(index, packet)
 	}, nil)
-	routerGrant(t, l)
 	routerEnableAll(l)
 	source := r.AddSource("author", true, nil)
 	source.Push(routerPacket(1, 1, 'a'), 0)
@@ -399,7 +384,6 @@ func TestRouterMapCallbackCannotBlockRTP(t *testing.T) {
 			<-release
 		}
 	})
-	routerGrant(t, l)
 	routerEnableAll(l)
 	select {
 	case <-mapsEntered:
@@ -423,7 +407,7 @@ func routerDirectListener(t *testing.T) (*Room, *Listener, chan routerOutput) {
 	r := routerTestRoom(t)
 	output := make(chan routerOutput, 32)
 	l := &Listener{room: r, self: "listener", write: routerCapture(output)}
-	l.view.Store(&listenerView{active: true, expires: time.Now().Add(time.Hour), enabled: [slotCount]bool{true}})
+	l.view.Store(&listenerView{enabled: [slotCount]bool{true}})
 	return r, l, output
 }
 
@@ -497,7 +481,7 @@ func TestRouterTimelineSpeakerReturnLossDTXWrapAndSSRCReplacement(t *testing.T) 
 	}
 }
 
-func TestRouterQueueTTLGrantExpiryMuteCloseAndRightsDropActualPackets(t *testing.T) {
+func TestRouterQueueTTLMuteCloseAndRightsDropActualPackets(t *testing.T) {
 	r, l, output := routerDirectListener(t)
 	var allowed atomic.Bool
 	allowed.Store(true)
@@ -508,18 +492,12 @@ func TestRouterQueueTTLGrantExpiryMuteCloseAndRightsDropActualPackets(t *testing
 	allowed.Store(false)
 	routerDeliver(l, source, routerPacket(2, 1, 'r'), now, 1)
 	allowed.Store(true)
-	view := *l.view.Load()
-	view.expires = now.Add(-time.Millisecond)
-	l.view.Store(&view)
-	routerDeliver(l, source, routerPacket(3, 1, 'e'), now, 1)
-	view.expires = now.Add(time.Second)
-	l.view.Store(&view)
 	source.Mute(true)
 	routerDeliver(l, source, routerPacket(4, 1, 'm'), now, 1)
 	source.Mute(false)
 	routerDeliver(l, source, routerPacket(5, 1, 'v'), now, 1)
 	if got := routerReceive(t, output); got.packet.Payload[2] != 'v' {
-		t.Fatalf("stale/expired/revoked/muted packet escaped: %v", got.packet.Payload)
+		t.Fatalf("stale/revoked/muted packet escaped: %v", got.packet.Payload)
 	}
 	source.Close()
 	routerDeliver(l, source, routerPacket(6, 1, 'c'), now, 1)
@@ -531,55 +509,29 @@ func TestRouterQueueTTLGrantExpiryMuteCloseAndRightsDropActualPackets(t *testing
 	}
 }
 
-func TestRouterGrantReplayOrderingAndExpiredRenewalGeneration(t *testing.T) {
+func TestRouterRegisteredListenerAutomaticallyReceivesExistingSpeakers(t *testing.T) {
 	r := routerTestRoom(t)
-	l := r.AddListener("listener", nil, nil)
-	now := time.Now()
-	issued, expires := now.Add(-2*time.Second), now.Add(13*time.Second)
-	if !l.Grant(issued, expires) || !l.Grant(issued, expires) {
-		t.Fatal("live grant or idempotent retry rejected")
+	source := r.AddSource("author", true, nil)
+	source.Push(routerPacket(1, 1, 'a'), 0)
+	routerTick(r, time.Now())
+
+	output := make(chan routerOutput, 8)
+	maps := make(chan [slotCount]string, 8)
+	l := r.AddListener("listener", routerCapture(output), func(users [slotCount]string) { maps <- users })
+	routerAwaitMap(t, maps, [slotCount]string{"author"})
+	l.Enable(0, true)
+	source.Push(routerPacket(2, 1, 'a'), 0)
+	if got := routerReceive(t, output); got.index != 0 || got.packet.Payload[2] != 'a' {
+		t.Fatalf("registered listener did not receive existing speaker: %+v", got)
 	}
-	for _, interval := range [][2]time.Time{
-		{issued, expires.Add(time.Second)},
-		{issued.Add(-time.Second), expires},
-		{now.Add(time.Second), expires},
-		{now.Add(-time.Second), now.Add(15 * time.Second)},
-		{now.Add(-time.Second), now.Add(-time.Millisecond)},
-		{time.Time{}, expires},
-	} {
-		if l.Grant(interval[0], interval[1]) {
-			t.Fatalf("invalid/replayed grant accepted: %v", interval)
-		}
-	}
-	if !l.Grant(issued.Add(time.Second), expires.Add(time.Second)) {
-		t.Fatal("newer grant rejected")
-	}
-	// Advance just the room's authorization clock without sleeping.
-	routerTick(r, expires.Add(2*time.Second))
-	if l.view.Load().active {
-		t.Fatal("grant expiry did not disable outputs")
-	}
-	if l.Grant(issued, expires) {
-		t.Fatal("old grant revived expired authorization")
-	}
-	// Model an expiry occurring between ticks. Renewal must invalidate work
-	// queued before the expired authorization even if the slot stays occupied.
-	r.mu.Lock()
-	l.expires = now.Add(-time.Millisecond)
-	old := *l.view.Load()
-	old.active = true
-	old.expires = l.expires
-	l.view.Store(&old)
-	r.mu.Unlock()
-	if !l.Grant(now, now.Add(15*time.Second)) {
-		t.Fatal("live renewal after expiration rejected")
-	}
-	if got := l.view.Load().generations[0]; got <= old.generations[0] {
-		t.Fatal("renewal revived an expired generation")
-	}
+
 	l.Close()
-	if l.Grant(now, now.Add(time.Second)) {
-		t.Fatal("closed listener accepted grant")
+	source.Push(routerPacket(3, 1, 'x'), 0)
+	other := r.AddListener("other", routerCapture(output), nil)
+	other.Enable(0, true)
+	source.Push(routerPacket(4, 1, 'n'), 0)
+	if got := routerReceive(t, output); got.packet.Payload[2] != 'n' {
+		t.Fatal("closed listener forwarded audio")
 	}
 }
 
@@ -588,15 +540,14 @@ func TestRouterTickerEvictsWithoutNewPacketsAndClosedRoomStaysClosed(t *testing.
 	t.Cleanup(r.Close)
 	maps := make(chan [slotCount]string, 64)
 	l := r.AddListener("listener", nil, func(users [slotCount]string) { maps <- users })
-	routerGrant(t, l)
 	source := r.AddSource("author", true, nil)
 	source.Push(routerPacket(1, 1, 'a'), 0)
 	routerAwaitMap(t, maps, [slotCount]string{"author"})
 	routerAwaitMap(t, maps, [slotCount]string{})
 	r.Close()
 	r.Close()
-	if l.Grant(time.Now().Add(-time.Second), time.Now().Add(time.Second)) {
-		t.Fatal("closed room accepted grant")
+	if !l.closed.Load() {
+		t.Fatal("room close left listener open")
 	}
 	late := r.AddSource("late", true, nil)
 	late.Push(routerPacket(1, 1, 'x'), 0)

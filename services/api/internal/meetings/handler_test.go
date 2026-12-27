@@ -25,8 +25,6 @@ func TestAuthenticationAndValidation(t *testing.T) {
 		{"invalid invitation", "GET", "/v1/meetings", "", Principal{UserID: "guest", MeetingID: "bad.scope"}, nil, 401},
 
 		{"invalid path", "GET", "/v1/meetings/bad.id", "", Principal{UserID: "host", Organizer: true}, nil, 400},
-		{"participation requires auth", "GET", "/v1/meetings/m/participation", "", Principal{}, nil, 401},
-		{"participation invalid meeting", "GET", "/v1/meetings/bad.id/participation", "", Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
 		{"viewer creation", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"lecture"}`, Principal{UserID: "guest"}, nil, 403},
 		{"unknown create property", "POST", "/v1/meetings", `{"title":"Lecture","owner_user_id":"guest"}`, Principal{UserID: "host", Organizer: true}, nil, 400},
 		{"unknown scenario", "POST", "/v1/meetings", `{"title":"Lecture","scenario":"other"}`, Principal{UserID: "host", Organizer: true}, nil, 400},
@@ -51,10 +49,6 @@ func TestAuthenticationAndValidation(t *testing.T) {
 		{"null source", "POST", "/v1/meetings", `{"title":"Meeting","default_permissions":{"microphone":null,"camera":false,"screen":false}}`, Principal{UserID: "host", Organizer: true}, nil, 400},
 		{"wrong source type", "POST", "/v1/meetings", `{"title":"Meeting","default_permissions":{"microphone":0,"camera":false,"screen":false}}`, Principal{UserID: "host", Organizer: true}, nil, 400},
 		{"unknown source", "POST", "/v1/meetings", `{"title":"Meeting","default_permissions":{"microphone":false,"camera":false,"screen":false,"audio":true}}`, Principal{UserID: "host", Organizer: true}, nil, 400},
-		{"audio auth", "POST", "/v1/meetings/m/audio", `{"node_id":"edge"}`, Principal{}, nil, 401},
-		{"audio missing node", "POST", "/v1/meetings/m/audio", `{}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
-		{"audio wildcard node", "POST", "/v1/meetings/m/audio", `{"node_id":"edge.*"}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
-		{"audio identity injection", "POST", "/v1/meetings/m/audio", `{"node_id":"edge","user_id":"host"}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
 		{"join identity injection", "POST", "/v1/meetings/m/join", `{"user_id":"host"}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -84,6 +78,26 @@ func TestAuthenticationAndValidation(t *testing.T) {
 				t.Fatal("missing Bearer challenge")
 			}
 		})
+	}
+}
+
+func TestObsoleteRoomControlHTTPRoutesAreAbsent(t *testing.T) {
+	h := New(nil, nil, func(*http.Request) (Principal, error) {
+		t.Fatal("obsolete route authenticated a request")
+		return Principal{}, nil
+	})
+	for _, route := range []struct{ method, path string }{
+		{"POST", "/v1/meetings/meeting/audio"},
+		{"GET", "/v1/meetings/meeting/participation"},
+		{"PUT", "/v1/meetings/meeting/hand"},
+		{"DELETE", "/v1/meetings/meeting/hand"},
+		{"PATCH", "/v1/meetings/meeting/participants/student/permissions"},
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(route.method, route.path, strings.NewReader(`{}`)))
+		if w.Code != http.StatusNotFound {
+			t.Fatalf("%s %s returned %d", route.method, route.path, w.Code)
+		}
 	}
 }
 

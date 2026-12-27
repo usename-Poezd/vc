@@ -40,7 +40,8 @@ var (
 )
 
 type meetingDB interface {
-	participantReader
+	rowQuerier
+	Query(context.Context, string, ...any) (pgx.Rows, error)
 	BeginTx(context.Context, pgx.TxOptions) (pgx.Tx, error)
 }
 
@@ -64,11 +65,6 @@ func New(db *pgxpool.Pool, placement Placement, authenticate func(*http.Request)
 	}
 
 	mux.HandleFunc("POST /v1/meetings/{meeting_id}/join", h.wrap(h.join))
-	mux.HandleFunc("POST /v1/meetings/{meeting_id}/audio", h.wrap(h.audio))
-	mux.HandleFunc("GET /v1/meetings/{meeting_id}/participation", h.wrap(h.participation))
-	mux.HandleFunc("PUT /v1/meetings/{meeting_id}/hand", h.wrap(h.hand(true)))
-	mux.HandleFunc("DELETE /v1/meetings/{meeting_id}/hand", h.wrap(h.hand(false)))
-	mux.HandleFunc("PATCH /v1/meetings/{meeting_id}/participants/{user_id}/permissions", h.wrap(h.setPermission))
 
 	return mux
 }

@@ -105,7 +105,7 @@ uplink_avail_mbps = max(0, uplink_cap_mbps − uplink_used_mbps)
 | Хост | Сервисы | Сетевой режим |
 |---|---|---|
 | Origin | Кастомный LiveKit Origin, Node Agent, Go Recorder | `NIC_SOURCE=host`, агент в `network_mode: host` на Linux. Порты LiveKit доступны агенту через loopback; нативные слоты находятся в SFU. |
-| Edge 1…N | Кастомный LiveKit Edge, Node Agent, Go Cascading Bridge | Такой же отдельный агент на каждом хосте. Bridge слушает `bridge.<node_id>.cmd`, SFU — `audio.<node_id>.grant` со своим логином. |
+| Edge 1…N | Кастомный LiveKit Edge, Node Agent, Go Cascading Bridge | Такой же отдельный агент на каждом хосте. Bridge слушает `bridge.<node_id>.cmd`, SFU — адресный `roomctl.<node_id>.from.<source>` и API-only `roomctl.<node_id>.lifecycle` со своим логином. |
 | Control & AI | Go API, NATS, PostgreSQL, RustFS, Media Worker, ASR Worker, AI Orchestrator, локальный LLM | API читает `nodes`, управляет `room_routes` и отправляет команды мостам. БД и ИИ-воркеры не требуют доступа к медиа-хостам. |
 
 Для `host` агенту нужен сетевой namespace **хоста**. Совместное использование namespace LiveKit равнозначно этому только тогда, когда сам LiveKit работает в сети хоста. Если LiveKit в Docker bridge, его HTTP-порты для агента на хосте следует привязать к loopback. Метрики не публикуются в интернет.

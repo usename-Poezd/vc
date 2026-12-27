@@ -15,72 +15,85 @@ if (natsURL.protocol !== 'nats:' || natsURL.username || natsURL.password) {
 }
 const nodeID = process.env.LIVEKIT_NODE_ID || 'origin-1';
 const meetingID = `top5-smoke-${randomUUID()}`;
-const identities = new Set(['alice', 'bob', 'listener', 'intruder']);
+const edgeNodeID = process.env.LIVEKIT_EDGE_NODE_ID || 'edge-1';
+const edgeURL = process.env.LIVEKIT_EDGE_URL || 'ws://127.0.0.1:18880';
+const mode = process.env.SMOKE_MODE || 'all';
+if (!['all', 'audio', 'control'].includes(mode)) throw new Error('SMOKE_MODE must be all, audio or control');
+const identities = new Set(['alice', 'bob', 'listener', 'intruder', 'host', 'guest', 'remote']);
+const admissions = new Map();
+const generations = new Map();
 const capability = randomUUID();
 const sdk = await readFile(new URL('../../web/node_modules/livekit-client/dist/livekit-client.umd.js', import.meta.url));
-const browserScript = await readFile(new URL('./scenario.js', import.meta.url));
+const browserScript = await readFile(new URL(mode === 'audio' ? './scenario.js' : './room-control.js', import.meta.url));
+const audioScript = await readFile(new URL('./scenario.js', import.meta.url));
+const controlScript = await readFile(new URL('./control-client.js', import.meta.url));
 const sdkPackage = JSON.parse(await readFile(new URL('../../web/node_modules/livekit-client/package.json', import.meta.url)));
 if (sdkPackage.version !== '2.26.3') throw new Error(`Expected livekit-client 2.26.3, got ${sdkPackage.version}`);
 const temporary = await mkdtemp(join(tmpdir(), 'livekit-top5-smoke-'));
 const config = join(temporary, 'agent-browser.json');
 await writeFile(config, '{}');
 
-function token(identity) {
+function token(identity, joinID, video = { roomJoin: true, room: meetingID, canPublish: false, canSubscribe: true, canPublishData: true }) {
   const now = Math.floor(Date.now() / 1000);
   const encode = (value) => Buffer.from(JSON.stringify(value)).toString('base64url');
   const input = `${encode({ alg: 'HS256', typ: 'JWT' })}.${encode({
     iss: process.env.LIVEKIT_API_KEY || 'devkey', sub: identity, nbf: now - 5, exp: now + 600,
-    video: { roomJoin: true, room: meetingID, canPublish: true, canSubscribe: true, canPublishData: true },
+    attributes: { vks_join_id: joinID },
+    video,
   })}`;
   return `${input}.${createHmac('sha256', process.env.LIVEKIT_API_SECRET || 'secret').update(input).digest('base64url')}`;
 }
 
-// A fresh TCP connection and private inbox per request: Core NATS, not JetStream.
-function requestGrant(grant) {
-  return new Promise((resolve, reject) => {
-    const socket = connect({ host: natsURL.hostname, port: Number(natsURL.port || 4222) });
-    let buffer = Buffer.alloc(0);
-    let messageLength;
-    let complete = false;
-    const finish = (error, value) => {
-      if (complete) return;
-      complete = true;
-      socket.destroy();
-      error ? reject(error) : resolve(value);
-    };
-    socket.setTimeout(3000, () => finish(new Error('NATS grant request timed out (SFU grant handler missing?)')));
-    socket.on('error', (error) => finish(error));
-    socket.on('end', () => finish(new Error('NATS closed before grant acknowledgement')));
-    socket.on('connect', () => {
-      const inbox = `_INBOX.top5smoke.${randomUUID().replaceAll('-', '')}`;
-      const payload = JSON.stringify(grant);
-      socket.write(`CONNECT {"verbose":false,"pedantic":true}\r\nSUB ${inbox} 1\r\nUNSUB 1 1\r\nPUB audio.${nodeID}.grant ${inbox} ${Buffer.byteLength(payload)}\r\n${payload}\r\nPING\r\n`);
-    });
-    socket.on('data', (data) => {
-      buffer = Buffer.concat([buffer, data]);
-      while (buffer.length) {
-        if (messageLength !== undefined) {
-          if (buffer.length < messageLength + 2) return;
-          if (buffer.subarray(messageLength, messageLength + 2).toString() !== '\r\n') {
-            return finish(new Error('Malformed NATS MSG payload'));
-          }
-          // Do not trim: only these exact bytes constitute acknowledgement.
-          const bytes = buffer.subarray(0, messageLength);
-          if (!bytes.equals(Buffer.from('ok')) && !bytes.equals(Buffer.from('denied'))) {
-            return finish(new Error(`Unexpected NATS acknowledgement: ${JSON.stringify(bytes.toString())}`));
-          }
-          return finish(null, bytes.toString());
-        }
-        const end = buffer.indexOf('\r\n');
-        if (end < 0) return;
-        const line = buffer.subarray(0, end).toString();
-        buffer = buffer.subarray(end + 2);
-        if (line === 'PING') socket.write('PONG\r\n');
-        else if (line.startsWith('MSG ')) messageLength = Number(line.split(' ').at(-1));
-        else if (line.startsWith('-ERR')) return finish(new Error(line));
-      }
-    });
-  });
+// Only admission is a fixture. All commands, permissions, hands and snapshots
+// are implemented by the real SFU controller over real browser DataChannels.
+const nats = connect({ host: natsURL.hostname, port: Number(natsURL.port || 4222) });
+let natsBuffer = Buffer.alloc(0);
+let incoming;
+let natsFailure;
+let readyResolve;
+let readyReject;
+const natsReady = new Promise((resolve, reject) => { readyResolve = resolve; readyReject = reject; });
+nats.setTimeout(5000, () => readyReject(new Error('NATS admission fixture startup timed out')));
+nats.on('connect', () => nats.write('CONNECT {"verbose":false,"pedantic":true}\r\nSUB roomctl.api.admit.* 1\r\nPING\r\n'));
+nats.on('error', (error) => { natsFailure = error; readyReject(error); });
+nats.on('end', () => { natsFailure = new Error('NATS admission fixture disconnected'); readyReject(natsFailure); });
+nats.on('data', (data) => {
+  natsBuffer = Buffer.concat([natsBuffer, data]);
+  while (natsBuffer.length) {
+    if (incoming) {
+      if (natsBuffer.length < incoming.length + 2) return;
+      const payload = natsBuffer.subarray(0, incoming.length);
+      natsBuffer = natsBuffer.subarray(incoming.length + 2);
+      let reply = 'denied';
+      try {
+        const request = JSON.parse(payload.toString());
+        const admission = admissions.get(request.user_id);
+        if (admission && request.version === 1 && request.meeting_id === admission.meeting_id &&
+          request.join_id === admission.join_id && request.node_id === admission.node_id &&
+          [nodeID, edgeNodeID].some((node) => incoming.subject === `roomctl.api.admit.${node}`)) reply = JSON.stringify(admission);
+      } catch { /* Invalid admissions are denied, never granted by default. */ }
+      if (incoming.reply) nats.write(`PUB ${incoming.reply} ${Buffer.byteLength(reply)}\r\n${reply}\r\n`);
+      incoming = undefined;
+      continue;
+    }
+    const end = natsBuffer.indexOf('\r\n');
+    if (end < 0) return;
+    const line = natsBuffer.subarray(0, end).toString();
+    natsBuffer = natsBuffer.subarray(end + 2);
+    if (line === 'PING') nats.write('PONG\r\n');
+    else if (line === 'PONG') { nats.setTimeout(0); readyResolve(); }
+    else if (line.startsWith('MSG ')) {
+      const fields = line.split(' ');
+      incoming = { subject: fields[1], reply: fields.length === 5 ? fields[3] : undefined, length: Number(fields.at(-1)) };
+    } else if (line.startsWith('-ERR')) { natsFailure = new Error(line); readyReject(natsFailure); }
+  }
+});
+try {
+  await natsReady;
+} catch (error) {
+  nats.destroy();
+  await rm(temporary, { recursive: true, force: true });
+  throw error;
 }
 
 let resolveResult;
@@ -93,9 +106,11 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET') {
       if (route === 'sdk.js') { res.setHeader('content-type', 'application/javascript'); res.end(sdk); return; }
       if (route === 'scenario.js') { res.setHeader('content-type', 'application/javascript'); res.end(browserScript); return; }
+      if (route === 'audio.js') { res.setHeader('content-type', 'application/javascript'); res.end(audioScript); return; }
+      if (route === 'control-client.js') { res.setHeader('content-type', 'application/javascript'); res.end(controlScript); return; }
       if (route === '') {
         res.setHeader('content-type', 'text/html');
-        res.end('<!doctype html><meta charset="utf-8"><title>Native Top-5 smoke</title><pre id="status">running</pre><script src="sdk.js"></script><script src="scenario.js"></script>');
+        res.end(`<!doctype html><meta charset="utf-8"><title>Native SFU smoke</title><pre id="status">running</pre><script>window.smokeMode=${JSON.stringify(mode)}</script><script src="sdk.js"></script><script src="control-client.js"></script><script src="scenario.js"></script>`);
         return;
       }
     }
@@ -106,16 +121,27 @@ const server = createServer(async (req, res) => {
     res.setHeader('content-type', 'application/json');
     if (route === 'token') {
       if (!identities.has(body.identity)) throw new Error('Unexpected smoke identity');
-      res.end(JSON.stringify({ token: token(body.identity), wsURL, meetingID, nodeID }));
-    } else if (route === 'grant') {
-      if (!identities.has(body.user_id)) throw new Error('Unexpected grant identity');
-      const issued = Math.floor(Date.now() / 1000);
-      const utc = (seconds) => new Date(seconds * 1000).toISOString().replace('.000Z', 'Z');
-      const grant = { version: 1, node_id: nodeID, meeting_id: meetingID,
-        user_id: body.user_id, participant_sid: body.participant_sid,
-        issued_at: utc(issued), expires_at: utc(issued + 15), ...body.overrides };
-      const acknowledgement = await requestGrant(grant);
-      res.end(JSON.stringify({ acknowledgement, grant }));
+      if (natsFailure) throw natsFailure;
+      const assignedNode = body.edge ? edgeNodeID : nodeID;
+      const generation = (generations.get(body.identity) || 0) + 1;
+      generations.set(body.identity, generation);
+      const joinID = randomUUID();
+      const canPublish = ['alice', 'bob', 'host'].includes(body.identity);
+      admissions.set(body.identity, { version: 1, meeting_id: meetingID, user_id: body.identity,
+        join_id: joinID, node_id: assignedNode, origin_id: nodeID, generation,
+        is_host: ['alice', 'host'].includes(body.identity),
+        default_permissions: { microphone: canPublish || body.identity === 'guest', camera: canPublish, screen: canPublish } });
+      res.end(JSON.stringify({ token: token(body.identity, joinID), wsURL: body.edge ? edgeURL : wsURL,
+        meetingID, nodeID: assignedNode }));
+    } else if (route === 'room-exists') {
+      const endpoint = new URL('/twirp/livekit.RoomService/ListRooms', wsURL.replace(/^ws/, 'http'));
+      const response = await fetch(endpoint, { method: 'POST', headers: {
+        authorization: `Bearer ${token('smoke-admin', undefined, { roomList: true })}`,
+        'content-type': 'application/json',
+      }, body: JSON.stringify({ names: [meetingID] }) });
+      if (!response.ok) throw new Error(`ListRooms failed: ${response.status} ${await response.text()}`);
+      const value = await response.json();
+      res.end(JSON.stringify({ exists: (value.rooms || []).some((room) => room.name === meetingID) }));
     } else if (route === 'event') {
       console.log(JSON.stringify(body));
       res.end('{}');
@@ -153,6 +179,7 @@ async function cleanup() {
   stopping = true;
   clearTimeout(timeout);
   try { await browser('close'); } catch (error) { console.error(error.message); }
+  nats.destroy();
   server.closeAllConnections();
   await new Promise((resolve) => server.close(resolve));
   await rm(temporary, { recursive: true, force: true });
@@ -161,13 +188,13 @@ for (const signal of ['SIGINT', 'SIGTERM']) process.once(signal, () => {
   void cleanup().finally(() => process.exit(128 + (signal === 'SIGINT' ? 2 : 15)));
 });
 try {
-  console.log(JSON.stringify({ smoke: 'native-top5', sdk: sdkPackage.version, meetingID, wsURL, nats: natsURL.href, nodeID }));
+  console.log(JSON.stringify({ smoke: mode, sdk: sdkPackage.version, meetingID, wsURL, edgeURL, nats: natsURL.href, nodeID, edgeNodeID }));
   await browser('open', `http://127.0.0.1:${server.address().port}/${capability}/`);
   const outcome = await Promise.race([result, new Promise((_, reject) => {
-    timeout = setTimeout(() => reject(new Error('Browser smoke exceeded 180 seconds')), 180000);
+    timeout = setTimeout(() => reject(new Error('Browser smoke exceeded 240 seconds')), 240000);
   })]);
   if (!outcome.ok) throw new Error(JSON.stringify(outcome, null, 2));
-  console.log('PASS native Top-5 browser smoke');
+  console.log(`PASS native SFU ${mode} browser smoke`);
 } catch (error) {
   console.error(error.stack || error);
   process.exitCode = 1;

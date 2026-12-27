@@ -1,6 +1,8 @@
+diff --git a/cmd/server/main.go b/cmd/server/main.go
+index 51962c6..5658495 100644
 --- a/cmd/server/main.go
 +++ b/cmd/server/main.go
-@@ -265,6 +265,12 @@
+@@ -265,6 +265,12 @@ func startServer(ctx context.Context, c *cli.Command) error {
  		return err
  	}
  
@@ -13,26 +15,79 @@
  	if cpuProfile := c.String("cpuprofile"); cpuProfile != "" {
  		if f, err := os.Create(cpuProfile); err != nil {
  			return err
+diff --git a/pkg/rtc/participant.go b/pkg/rtc/participant.go
+index d617cf0..3e942d3 100644
+--- a/pkg/rtc/participant.go
++++ b/pkg/rtc/participant.go
+@@ -326,6 +326,7 @@ type ParticipantImpl struct {
+ 	*UpTrackManager
+ 	*UpDataTrackManager
+ 	*SubscriptionManager
++	slots atomic.Pointer[slotSession]
+ 
+ 	nextSubscribedDataTrackHandle uint16
+ 
+@@ -993,7 +994,7 @@ func (p *ParticipantImpl) SetPermission(permission *livekit.ParticipantPermissio
+ 
+ 	p.listener().OnParticipantUpdate(p)
+ 
+-	if onClaimsChanged != nil {
++	if onClaimsChanged != nil && grants.Attributes["vks_join_id"] == "" {
+ 		onClaimsChanged(p)
+ 	}
+ 	return true
+@@ -2678,7 +2679,7 @@ func (p *ParticipantImpl) handlePendingRemoteTracks() {
+ }
+ 
+ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, data []byte) {
+-	if p.IsDisconnected() || !p.CanPublishData() {
++	if p.IsDisconnected() || len(data) > 65536 {
+ 		return
+ 	}
+ 
+@@ -2690,6 +2691,9 @@ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, da
+ 		return
+ 	}
+ 
++	if p.interceptControl(kind, dp) || !p.CanPublishData() {
++		return
++	}
+ 	dp.ParticipantSid = string(p.ID())
+ 	if kind == livekit.DataPacket_RELIABLE && dp.Sequence > 0 {
+ 		if p.reliableDataInfo.stopReliableByMigrateOut.Load() {
+@@ -3088,6 +3092,9 @@ func (p *ParticipantImpl) subscriberRTCPWorker() {
+ 		batchSize := 0
+ 		var pkts []rtcp.Packet
+ 		var sd []rtcp.SourceDescriptionChunk
++		if slots := p.slots.Load(); slots != nil {
++			pkts, sd = slots.reports()
++		}
+ 		for _, subTrack := range subscribedTracks {
+ 			sr := subTrack.DownTrack().CreateSenderReport()
+ 			chunks := subTrack.DownTrack().CreateSourceDescriptionChunks()
+diff --git a/pkg/rtc/room.go b/pkg/rtc/room.go
+index 7f9a5d9..73418c6 100644
 --- a/pkg/rtc/room.go
 +++ b/pkg/rtc/room.go
-@@ -106,6 +106,8 @@
+@@ -106,6 +106,9 @@ type Room struct {
  
  	lock sync.RWMutex
  
-+	slots *slotRoom
++	slots         *slotRoom
++	controlJoinMu sync.Mutex
 +
  	protoRoom  *livekit.Room
  	internal   *livekit.RoomInternal
  	protoProxy *utils.ProtoProxy[*livekit.Room]
-@@ -311,6 +313,7 @@
+@@ -311,6 +314,7 @@ func NewRoom(
  		}),
  	}
  	r.trackManager = NewRoomTrackManager(r.logger)
-+	r.slots = newSlotRoom(room.Name)
++	r.slots = newSlotRoom(r)
  	r.localParticipantListener = &localParticipantListener{room: r}
  	r.participantTelemetryListener = &participantTelemetryListener{room: r}
  
-@@ -528,6 +531,9 @@
+@@ -528,6 +532,9 @@ func (r *Room) Join(
  	participant.AddOnClose(types.ParticipantCloseKeyJoinTimer, func(types.LocalParticipant) { joinTimer.Stop() })
  
  	joinResponse := r.createJoinResponseLocked(participant, iceServers)
@@ -42,7 +97,7 @@
  	if err := participant.SendJoinResponse(joinResponse); err != nil {
  		prometheus.RecordServiceOperationError("participant_join", "send_response")
  		return err
-@@ -548,6 +554,9 @@
+@@ -548,6 +555,9 @@ func (r *Room) Join(
  	} else {
  		if participant.IsUsingSinglePeerConnection() {
  			go r.subscribeToExistingTracks(participant, false)
@@ -52,7 +107,7 @@
  		}
  	}
  
-@@ -620,6 +629,10 @@
+@@ -620,6 +630,10 @@ func (r *Room) ResumeParticipant(
  
  	// include the local participant's info as well, since metadata could have been changed
  	updates := GetOtherParticipantInfo(nil, false, toParticipants(r.GetParticipants()), false)
@@ -63,7 +118,7 @@
  	if err := p.SendParticipantUpdate(updates); err != nil {
  		return err
  	}
-@@ -703,6 +716,10 @@
+@@ -703,6 +717,10 @@ func (r *Room) onSyncState(participant types.LocalParticipant, state *livekit.Sy
  		return nil
  	}
  
@@ -74,7 +129,7 @@
  	// synthesize a track setting for each disabled track,
  	// can be set before adding subscriptions,
  	// in fact it is done before so that setting can be updated immediately upon subscription.
-@@ -722,6 +739,9 @@
+@@ -722,6 +740,9 @@ func (r *Room) onUpdateSubscriptionPermission(participant types.LocalParticipant
  	if err := participant.UpdateSubscriptionPermission(subscriptionPermission, utils.TimedVersion(0), r.GetParticipantByID); err != nil {
  		return err
  	}
@@ -84,7 +139,7 @@
  	for _, track := range participant.GetPublishedTracks() {
  		r.trackManager.NotifyTrackChanged(track.ID())
  	}
-@@ -744,6 +764,9 @@
+@@ -744,6 +765,9 @@ func (r *Room) ResolveMediaTrackForSubscriber(sub types.LocalParticipant, trackI
  	res.TrackRemovedNotifier = r.trackManager.GetOrCreateTrackRemoveNotifier(trackID)
  	res.PublisherIdentity = info.PublisherIdentity
  	res.PublisherID = info.PublisherID
@@ -94,7 +149,16 @@
  
  	pub := r.GetParticipantByID(info.PublisherID)
  	// when publisher is not found, we will assume it doesn't have permission to access
-@@ -841,6 +864,9 @@
+@@ -790,7 +814,7 @@ func (r *Room) IsClosed() bool {
+ func (r *Room) CloseIfEmpty() {
+ 	r.lock.Lock()
+ 
+-	if r.IsClosed() || r.holds.Load() > 0 {
++	if r.IsClosed() || r.holds.Load() > 0 || r.hasRemoteControlParticipants() {
+ 		r.lock.Unlock()
+ 		return
+ 	}
+@@ -841,6 +865,9 @@ func (r *Room) Close(reason types.RoomCloseReason) {
  		_ = p.Close(true, participantCloseReason, false)
  	}
  
@@ -104,7 +168,7 @@
  	r.protoProxy.Stop()
  
  	if r.onClose != nil {
-@@ -1121,6 +1147,9 @@
+@@ -1121,6 +1148,9 @@ func (r *Room) createJoinResponseLocked(
  // a ParticipantImpl in the room added a new track, subscribe other participants to it
  func (r *Room) onTrackPublished(participant types.Participant, track types.MediaTrack) {
  	r.trackManager.AddTrack(track, participant.Identity(), participant.ID())
@@ -114,7 +178,7 @@
  
  	// publish participant update, since track state is changed
  	r.broadcastParticipantState(participant, broadcastOptions{skipSource: true})
-@@ -1202,7 +1231,10 @@
+@@ -1202,7 +1232,10 @@ func (r *Room) onTrackPublished(participant types.Participant, track types.Media
  	}
  }
  
@@ -126,7 +190,8 @@
  	// send track updates to everyone, especially if track was updated by admin
  	r.broadcastParticipantState(p, broadcastOptions{})
  	if r.onParticipantChanged != nil {
-@@ -1297,5 +1329,8 @@
+@@ -1295,6 +1328,9 @@ func (r *Room) onStateChange(p types.LocalParticipant) {
+ 
  	switch p.State() {
  	case livekit.ParticipantInfo_ACTIVE:
 +		if session := sessionFor(p); session != nil {
@@ -135,49 +200,9 @@
  		// subscribe participant to existing published tracks
  		r.subscribeToExistingTracks(p, false)
  
---- a/pkg/rtc/participant.go
-+++ b/pkg/rtc/participant.go
-@@ -326,6 +326,7 @@
- 	*UpTrackManager
- 	*UpDataTrackManager
- 	*SubscriptionManager
-+	slots atomic.Pointer[slotSession]
- 
- 	nextSubscribedDataTrackHandle uint16
- 
-@@ -993,7 +994,7 @@
- 
- 	p.listener().OnParticipantUpdate(p)
- 
--	if onClaimsChanged != nil {
-+	if onClaimsChanged != nil && grants.Attributes["vks_join_id"] == "" {
- 		onClaimsChanged(p)
- 	}
- 	return true
-@@ -3088,6 +3089,9 @@
- 		batchSize := 0
- 		var pkts []rtcp.Packet
- 		var sd []rtcp.SourceDescriptionChunk
-+		if slots := p.slots.Load(); slots != nil {
-+			pkts, sd = slots.reports()
-+		}
- 		for _, subTrack := range subscribedTracks {
- 			sr := subTrack.DownTrack().CreateSenderReport()
- 			chunks := subTrack.DownTrack().CreateSourceDescriptionChunks()
---- a/pkg/service/roommanager.go
-+++ b/pkg/service/roommanager.go
-@@ -1200,6 +1200,11 @@
- 	}
- 
- 	grants := participant.ClaimGrants()
-+	if grants.Attributes["vks_join_id"] != "" {
-+		grants = grants.Clone()
-+		grants.Video.SetCanPublish(false)
-+		grants.Video.SetCanPublishSources(nil)
-+	}
- 
- 	// Preserve the original token's expiry
- 	validFor := tokenDefaultTTL
+diff --git a/pkg/service/permissions_test.go b/pkg/service/permissions_test.go
+new file mode 100644
+index 0000000..64d157c
 --- /dev/null
 +++ b/pkg/service/permissions_test.go
 @@ -0,0 +1,35 @@
@@ -216,9 +241,110 @@
 +		require.Equal(t, grants.Attributes, refreshed.Attributes)
 +	}
 +}
+diff --git a/pkg/service/roommanager.go b/pkg/service/roommanager.go
+index 4ca387e..d4a83d1 100644
+--- a/pkg/service/roommanager.go
++++ b/pkg/service/roommanager.go
+@@ -192,6 +192,13 @@ func NewLocalRoomManager(
+ 		return nil, err
+ 	}
+ 
++	rtc.SetControlRoomFactory(func(ctx context.Context, name string) (func(), error) {
++		room, err := r.getOrCreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
++		if err != nil {
++			return nil, err
++		}
++		return room.Release, nil
++	})
+ 	initialized = true
+ 	return r, nil
+ }
+@@ -347,7 +354,32 @@ func (r *RoomManager) StartSession(
+ 	// since this is used for TURN server credentials, we don't want to fail the request even if there's no TURN for the session
+ 	apiKey, _, _ := r.getFirstKeyPair()
+ 
++	managedControl := pi.Grants != nil && pi.Grants.Attributes["vks_join_id"] != ""
++	if managedControl {
++		unlock := room.LockControlAdmission()
++		defer unlock()
++	}
+ 	participant := room.GetParticipant(pi.Identity)
++	sid := livekit.ParticipantID(guid.New(utils.ParticipantPrefix))
++	// A failed resume must not retire an already live transport registration.
++	admissionTransferred := pi.Reconnect && participant != nil
++	defer func() {
++		if managedControl && !admissionTransferred {
++			rtc.CancelControlAdmission(string(room.Name()), string(pi.Identity), string(sid))
++		}
++	}()
++	if pi.Grants != nil && pi.Grants.Attributes["vks_join_id"] != "" {
++		join := pi.Grants.Attributes["vks_join_id"]
++		if pi.Reconnect && participant != nil {
++			if pi.ID != participant.ID() || participant.ClaimGrants().Attributes["vks_join_id"] != join {
++				return errors.New("stale_session")
++			}
++			sid = participant.ID()
++		}
++		if err := rtc.AdmitControl(ctx, string(room.Name()), string(pi.Identity), join, string(sid)); err != nil {
++			return err
++		}
++	}
+ 	if participant != nil {
+ 		// When reconnecting, it means WS has interrupted but underlying peer connection is still ok in this state,
+ 		// we'll keep the participant SID, and just swap the sink for the underlying connection
+@@ -414,6 +446,7 @@ func (r *RoomManager) StartSession(
+ 			go room.HandleSyncState(participant, pi.SyncState)
+ 
+ 			go r.rtcSessionWorker(room, participant, requestSource)
++			admissionTransferred = true
+ 			return nil
+ 		}
+ 
+@@ -445,7 +478,6 @@ func (r *RoomManager) StartSession(
+ 		return errors.New("could not restart participant")
+ 	}
+ 
+-	sid := livekit.ParticipantID(guid.New(utils.ParticipantPrefix))
+ 	pLogger := rtc.LoggerWithParticipant(
+ 		rtc.LoggerWithRoom(logger.GetLogger(), room.Name(), room.ID()),
+ 		pi.Identity,
+@@ -578,6 +610,11 @@ func (r *RoomManager) StartSession(
+ 		prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
+ 		return err
+ 	}
++	if managedControl {
++		participant.AddOnClose("vks:admission", func(types.LocalParticipant) {
++			rtc.CancelControlAdmission(string(room.Name()), string(pi.Identity), string(sid))
++		})
++	}
+ 	iceConfig := r.setIceConfig(room.Name(), participant, pi.CandidateProtocol)
+ 
+ 	// join room
+@@ -595,6 +632,7 @@ func (r *RoomManager) StartSession(
+ 		return err
+ 	}
+ 
++	admissionTransferred = true
+ 	var participantServerClosers utils.Closers
+ 	participantTopic := rpc.FormatParticipantTopic(room.Name(), participant.Identity())
+ 	participantServer := must.Get(rpc.NewTypedParticipantServer(r, r.bus))
+@@ -1200,6 +1238,11 @@ func (r *RoomManager) refreshToken(participant types.LocalParticipant) error {
+ 	}
+ 
+ 	grants := participant.ClaimGrants()
++	if grants.Attributes["vks_join_id"] != "" {
++		grants = grants.Clone()
++		grants.Video.SetCanPublish(false)
++		grants.Video.SetCanPublishSources(nil)
++	}
+ 
+ 	// Preserve the original token's expiry
+ 	validFor := tokenDefaultTTL
+diff --git a/pkg/sfu/receiver_base.go b/pkg/sfu/receiver_base.go
+index eae22f2..780306b 100644
 --- a/pkg/sfu/receiver_base.go
 +++ b/pkg/sfu/receiver_base.go
-@@ -150,6 +150,7 @@
+@@ -150,6 +150,7 @@ type ReceiverBase struct {
  	onMaxLayerChange func(mimeType mime.MimeType, maxLayer int32)
  
  	redTransformer atomic.Pointer[REDTransformer]
@@ -226,7 +352,7 @@
  
  	forwardersGeneration atomic.Uint32
  	forwardersWaitGroup  *sync.WaitGroup
-@@ -990,6 +991,9 @@
+@@ -990,6 +991,9 @@ func (r *ReceiverBase) forwardRTP(
  			continue
  		}
  

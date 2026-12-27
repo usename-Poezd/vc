@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "SFU-authoritative room control v1",
+  "x-owner": "sfu",
+  "oneOf": [{"$ref":"#/$defs/admission_request"},{"$ref":"#/$defs/admission"},{"$ref":"#/$defs/lifecycle"},{"$ref":"#/$defs/request"},{"$ref":"#/$defs/state"}],
+  "$defs": {
+    "sid": {"type":"string","pattern":"^PA_[A-Za-z0-9]+$","maxLength":128},
+    "request_id": {"type":"string","minLength":1,"maxLength":128},
+    "admission_request": {
+      "type":"object","additionalProperties":false,
+      "required":["version","meeting_id","user_id","join_id","node_id"],
+      "properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"join_id":{"$ref":"common.schema.json#/$defs/id"},"node_id":{"$ref":"common.schema.json#/$defs/id"}}
+    },
+    "admission": {
+      "type":"object","additionalProperties":false,
+      "required":["version","meeting_id","user_id","join_id","node_id","origin_id","generation","is_host","default_permissions"],
+      "properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"join_id":{"$ref":"common.schema.json#/$defs/id"},"node_id":{"$ref":"common.schema.json#/$defs/id"},"origin_id":{"$ref":"common.schema.json#/$defs/id"},"generation":{"type":"integer","minimum":1},"is_host":{"type":"boolean"},"default_permissions":{"$ref":"common.schema.json#/$defs/media_permissions"}}
+    },
+    "lifecycle": {"type":"object","additionalProperties":false,"required":["version","meeting_id","state"],"properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"},"state":{"const":"ended"}},"description":"API-only durable end delivery over Core NATS. Reply exact ASCII ok after terminal ended is applied or room is absent. End explicitly revokes ordinary publication and blocks new controls/admissions; existing transports/listening remain until actual room closes. Repeated delivery is idempotent."},
+    "request": {
+      "type":"object","additionalProperties":false,"required":["version","request_id","action"],
+      "description":"Reserved reliable DataChannel vks.control.request.v1, intercepted by SFU and never forwarded. Authenticated managed session only, explicit assignments with bounded per-session deduplication. No arbitrary data permission. Host control remains valid for the admitted session regardless of API JWT expiry.",
+      "properties":{"version":{"const":1},"request_id":{"$ref":"#/$defs/request_id"},"action":{"enum":["sync","set_hand","set_permission"]},"raised":{"type":"boolean"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"participant_sid":{"$ref":"#/$defs/sid"},"source":{"enum":["microphone","camera","screen"]},"allowed":{"type":"boolean"}},
+      "allOf":[
+        {"if":{"properties":{"action":{"const":"set_hand"}}},"then":{"required":["raised"]},"else":{"not":{"required":["raised"]}}},
+        {"if":{"properties":{"action":{"const":"set_permission"}}},"then":{"required":["user_id","participant_sid","source","allowed"]},"else":{"not":{"anyOf":[{"required":["user_id"]},{"required":["participant_sid"]},{"required":["source"]},{"required":["allowed"]}]}}}
+      ]
+    },
+    "participant": {"type":"object","additionalProperties":false,"required":["user_id","participant_sid","permissions","pending"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"},"participant_sid":{"$ref":"#/$defs/sid"},"permissions":{"$ref":"common.schema.json#/$defs/media_permissions"},"pending":{"type":"boolean"}}},
+    "participation": {
+      "type":"object","additionalProperties":false,"required":["is_host","self","raised_hands","count"],
+      "properties":{
+        "is_host":{"type":"boolean"},
+        "self":{"type":"object","additionalProperties":false,"required":["user_id","hand_raised"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"},"hand_raised":{"type":"boolean"}}},
+        "raised_hands":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["user_id"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"}}}},
+        "count":{"type":"integer","minimum":0},"participants":{"type":"array","items":{"$ref":"#/$defs/participant"}}
+      },
+      "allOf":[{"if":{"properties":{"is_host":{"const":true}}},"then":{"required":["participants"]},"else":{"not":{"required":["participants"]}}}]
+    },
+    "state": {
+      "type":"object","additionalProperties":false,"required":["version","epoch","revision"],
+      "properties":{"version":{"const":1},"epoch":{"type":"string","minLength":1,"maxLength":128},"revision":{"type":"integer","minimum":0},"request_id":{"$ref":"#/$defs/request_id"},"error":{"enum":["forbidden","stale_session","stale_revision","meeting_ended","authority_unavailable","invalid_request"]},"participation":{"$ref":"#/$defs/participation"}},
+      "anyOf":[{"required":["participation"]},{"required":["error"]}],
+      "description":"Reliable vks.control.state.v1 from vks:control. Revisions are monotonic within epoch; a new epoch requires full sync. Correlated snapshots acknowledge explicit commands; unsolicited pushes omit request_id. Errors include current participation when available. Host participants excludes self. Rights/hands/presence live only in the actual Origin room, not SQL or leases."
+    }
+  }
+}

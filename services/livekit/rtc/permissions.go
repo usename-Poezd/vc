@@ -17,14 +17,14 @@ func (s *slotSession) startPermissions() {
 		if p.IsClosed() || p.slots.Load() != s {
 			return
 		}
-		s.permissions = slotBus.RegisterPermissions(s.meeting, string(p.Identity()), join, string(p.ID()), func(permissions top5.MediaPermissions) bool {
+		s.permissions = slotBus.Attach(s.meeting, string(p.Identity()), string(p.ID()), func(permissions top5.MediaPermissions) bool {
 			if p.IsClosed() || p.slots.Load() != s {
 				return false
 			}
 			p.SetPermission(publicationPermission(p, permissions))
 			// SetPermission returns false for identical grants, not an application failure.
 			return !p.IsClosed()
-		})
+		}, func(snapshot top5.ControlSnapshot) { s.sendControl(snapshot) })
 	})
 }
 

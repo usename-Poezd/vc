@@ -28,7 +28,7 @@ type slotSession struct {
 	tracks               [5]*slotTrack
 	mu                   sync.Mutex
 	permissionOnce       sync.Once
-	permissions          *top5.PermissionSession
+	permissions          *top5.LocalSession
 	subscribed, disabled [5]bool
 }
 
@@ -76,17 +76,14 @@ func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response 
 		}
 	}
 	p.slots.Store(s)
-	unregister := slotBus.Register(r.name, string(p.Identity()), string(p.ID()), func(issued, expires time.Time) bool {
-		return !p.IsClosed() && p.CanSubscribe() && s.listener.Grant(issued, expires)
-	})
 	p.AddOnClose("audio:slots", func(types.LocalParticipant) {
 		p.slots.CompareAndSwap(s, nil)
+		CancelControlAdmission(r.name, string(p.Identity()), string(p.ID()))
 		s.mu.Lock()
 		if s.permissions != nil {
 			s.permissions.Close()
 		}
 		s.mu.Unlock()
-		unregister()
 		s.listener.Close()
 		if n := s.listener.Dropped(); n != 0 {
 			p.GetLogger().Warnw("audio slot queue drops", nil, "packets", n)

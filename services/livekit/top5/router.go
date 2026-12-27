@@ -80,8 +80,6 @@ type listenerView struct {
 	sources     [slotCount]*Source
 	generations [slotCount]uint64
 	enabled     [slotCount]bool
-	expires     time.Time
-	active      bool
 }
 
 // Listener has independent bounded RTP and coalescing map queues, so a blocked
@@ -93,9 +91,6 @@ type Listener struct {
 	sendMap   func([slotCount]string)
 	closed    atomic.Bool
 	view      atomic.Pointer[listenerView]
-	issued    time.Time // room.mu
-	expires   time.Time // room.mu
-	granted   bool      // room.mu; also remembers an expired grant's watermark
 	enabled   [slotCount]bool
 	queue     chan queuedPacket
 	maps      chan struct{}
@@ -203,6 +198,8 @@ func (r *Room) AddListener(self string, write func(int, *rtp.Packet), sendMap fu
 		l.closeLocked()
 	} else {
 		r.listeners[l] = struct{}{}
+		r.rebuildLocked(time.Now())
+		l.signalMap()
 	}
 	r.mu.Unlock()
 	go l.runPackets()
@@ -359,42 +356,6 @@ func (l *Listener) closeLocked() {
 	close(l.done)
 }
 
-// Grant accepts a live, at-most-15-second UTC-independent instant interval.
-// An exact retransmission is idempotent. Conflicting or older grants cannot
-// shorten or extend the latest grant, including after that grant expires.
-func (l *Listener) Grant(issued, expires time.Time) bool {
-	now := time.Now()
-	if issued.IsZero() || issued.After(now) || !expires.After(now) || !expires.After(issued) || expires.Sub(issued) > 15*time.Second {
-		return false
-	}
-	r := l.room
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed || l.closed.Load() {
-		return false
-	}
-	if l.granted {
-		if issued.Equal(l.issued) {
-			return expires.Equal(l.expires)
-		}
-		if issued.Before(l.issued) || expires.Before(l.expires) {
-			return false
-		}
-	}
-	// Never let an expired grant's queued audio become live after renewal.
-	if l.granted && !l.expires.After(now) {
-		old := *l.view.Load()
-		for i := range old.generations {
-			old.generations[i]++
-		}
-		l.view.Store(&old)
-	}
-	l.granted, l.issued, l.expires = true, issued, expires
-	r.rebuildLocked(now)
-	l.signalMap()
-	return true
-}
-
 func (l *Listener) Refresh() {
 	if !l.closed.Load() {
 		l.signalMap()
@@ -475,26 +436,21 @@ func (r *Room) rebuildLocked(now time.Time) {
 	for l := range r.listeners {
 		old := l.view.Load()
 		next := *old
-		next.active = l.granted && l.expires.After(now)
-		next.expires, next.enabled = l.expires, l.enabled
-		var users []string
-		if next.active {
-			var selected [slotCount]string
-			n := 0
-			for _, user := range r.ranked {
-				source := r.current[user].source
-				if source != nil && source.permits(l.self) {
-					selected[n] = user
-					n++
-					if n == slotCount {
-						break
-					}
+		next.enabled = l.enabled
+		var selected [slotCount]string
+		n := 0
+		for _, user := range r.ranked {
+			source := r.current[user].source
+			if source != nil && source.permits(l.self) {
+				selected[n] = user
+				n++
+				if n == slotCount {
+					break
 				}
 			}
-			users = selected[:n]
 		}
 		assigned := layout(next.users)
-		assigned.assign(users, l.self)
+		assigned.assign(selected[:n], l.self)
 		next.users = [slotCount]string(assigned)
 		for i, user := range next.users {
 			var source *Source
@@ -502,7 +458,7 @@ func (r *Room) rebuildLocked(now time.Time) {
 				source = r.current[user].source
 			}
 			next.sources[i] = source
-			if source != old.sources[i] || next.active != old.active || next.enabled[i] != old.enabled[i] {
+			if source != old.sources[i] || next.enabled[i] != old.enabled[i] {
 				next.generations[i]++
 			}
 		}
@@ -511,7 +467,7 @@ func (r *Room) rebuildLocked(now time.Time) {
 			*updated = next
 			l.view.Store(updated)
 			changed = true
-			if next.users != old.users || next.active != old.active {
+			if next.users != old.users {
 				l.signalMap()
 			}
 		}
@@ -550,7 +506,7 @@ func (r *Room) routesLocked() {
 	routes := make(map[*Source][]route)
 	for l := range r.listeners {
 		view := l.view.Load()
-		if !view.active || l.closed.Load() {
+		if l.closed.Load() {
 			continue
 		}
 		for i, source := range view.sources {
@@ -624,7 +580,7 @@ func (l *Listener) runPackets() {
 func (l *Listener) deliver(q queuedPacket) {
 	now := time.Now()
 	view := l.view.Load()
-	if l.closed.Load() || !view.active || !view.expires.After(now) || now.Sub(q.at) >= packetTTL ||
+	if l.closed.Load() || now.Sub(q.at) >= packetTTL ||
 		!view.enabled[q.index] || view.generations[q.index] != q.generation || view.sources[q.index] != q.source ||
 		q.source.epoch.Load() != q.epoch {
 		return
@@ -644,35 +600,22 @@ func (l *Listener) deliver(q queuedPacket) {
 func (l *Listener) runMaps() {
 	ticker := time.NewTicker(mapInterval)
 	defer ticker.Stop()
-	sent := false
 	for {
-		periodic := false
 		select {
 		case <-l.done:
 			return
 		case <-l.maps:
 		case <-ticker.C:
-			periodic = true
 		}
 		view := l.view.Load()
 		if l.closed.Load() || l.sendMap == nil {
 			continue
 		}
-		live := view.active && view.expires.After(time.Now())
-		if !live && (!sent || periodic) {
-			continue
-		}
 		users := view.users
-		if !live {
-			users = [slotCount]string{}
-			sent = false
-		} else {
-			sent = true
-			for i, source := range view.sources {
-				if source != nil && !source.permits(l.self) {
-					users[i] = ""
-					l.room.wakeUp()
-				}
+		for i, source := range view.sources {
+			if source != nil && !source.permits(l.self) {
+				users[i] = ""
+				l.room.wakeUp()
 			}
 		}
 		l.sendMap(users)

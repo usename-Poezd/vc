@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
 import { test } from 'node:test';
 import { RoomEvent, ParticipantEvent, LocalParticipant, LocalVideoTrack, ConnectionState, DataPacket_Kind, Track, LogLevel } from 'livekit-client';
-import { browser, Element, load } from './helpers.mjs';
+import { browser, Element, flush, load } from './helpers.mjs';
 
 const stage = await load('stage');
+const controlModule = await load('room-control');
 async function setup({ failProcessor = false, deferProcessor = false, deferCapture = false, deferPublish = false, offered = [],
-  allowed = ['microphone', 'camera', 'screen'], sdkVideo = false } = {}) {
-  browser();
+  allowed = ['microphone', 'camera', 'screen'], sdkVideo = false, respondControl = true } = {}) {
+  const dom = browser();
+  const packets = [];
+  const server = { identity: 'vks:control', trackPublications: new Map() };
   const rooms = [];
   const captured = [], notifications = [], published = [];
   let finishCapture, finishPublish;
@@ -51,6 +54,14 @@ async function setup({ failProcessor = false, deferProcessor = false, deferCaptu
         permissions: { canPublish: true, canPublishSources: allowed.map(proto) },
         getTrackPublication: source => [...publications.values()].find(p => p.source === source),
         createTracks: async () => [await capture()],
+        publishData: async (payload, options) => {
+          const request = JSON.parse(new TextDecoder().decode(payload));
+          packets.push({ request, options });
+          if (respondControl) this.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({
+            version: 1, epoch: 'origin-room', revision: 1, request_id: request.request_id,
+            participation: { is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: 1 },
+          })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', undefined, 'vks:control');
+        },
         publishTrack: async (track, options) => {
           if (options.source === Track.Source.Microphone) assert.ok(track.processor, 'voice gate must be ready before encoding begins');
           track.source = options.source;
@@ -64,6 +75,7 @@ async function setup({ failProcessor = false, deferProcessor = false, deferCaptu
     async connect(_url, _token, options) {
       this.connection = options;
       for (const participant of offered) this.remoteParticipants.set(participant.identity, participant);
+      this.remoteParticipants.set(server.identity, server);
       this.state = ConnectionState.Connected;
       this.emit(RoomEvent.Connected);
     }
@@ -75,7 +87,7 @@ async function setup({ failProcessor = false, deferProcessor = false, deferCaptu
   });
   class VoiceGate { async destroy() {} }
   const { Call } = await load('media', {
-    'livekit-client': { Room, RoomEvent, ParticipantEvent, ConnectionState, Track, LogLevel, setLogLevel() {}, supportsVP9: () => true,
+    'livekit-client': { Room, RoomEvent, ParticipantEvent, ConnectionState, DataPacket_Kind, Track, LogLevel, setLogLevel() {}, supportsVP9: () => true,
       LocalVideoTrack: sdkVideo ? LocalVideoTrack : class {
         constructor(raw, _constraints, userProvided) { raw.owner.isUserProvided = userProvided; return raw.owner; }
       },
@@ -84,12 +96,13 @@ async function setup({ failProcessor = false, deferProcessor = false, deferCaptu
         return [await capture()];
       } },
     './stage': sdkVideo ? { ...stage, Stage: class { count = 1; update() {} clear() {} speakersChanged() {} } } : stage,
-    './audio': { PersonalAudio }, './vad': { VoiceGate },
+    './audio': { PersonalAudio }, './vad': { VoiceGate }, './room-control': controlModule,
   });
   const root = new Element();
-  const call = new Call(root, () => {}, () => {}, () => {}, () => {}, message => notifications.push(message));
+  const call = new Call(root, () => {}, () => {}, () => {}, message => notifications.push(message));
   await call.connect('wss://edge', 'main');
-  return { call, room: rooms[0], rooms, root, captured, published, notifications,
+  await flush();
+  return { ...dom, packets, server, call, room: rooms[0], rooms, root, captured, published, notifications,
     finishCapture: () => finishCapture(), finishPublish: () => finishPublish(),
     permissions(sources) {
       rooms[0].localParticipant.permissions = { canPublish: sources.length > 0, canPublishSources: sources.map(proto) };
@@ -168,7 +181,6 @@ test('native first room description explicitly subscribes all five slots without
   assert.equal(app.rooms.length, 1);
   assert.deepEqual(slots.map(p => p.requests), [[true], [true], [true], [true], [true]]);
   assert.equal(app.call.count, 1, 'the virtual publisher is not a person');
-  assert.equal(app.call.participantSID, 'PA_main');
   const camera = publication(Track.Kind.Video, 'camera');
   const microphone = publication(Track.Kind.Audio, 'microphone');
   microphone.isDesired = true;
@@ -177,7 +189,6 @@ test('native first room description explicitly subscribes all five slots without
   assert.equal(camera.isDesired, true);
   assert.equal(microphone.isDesired, false);
   assert.equal(slots.every(p => p.isDesired), true, 'video refresh must not cancel slots');
-  app.call.authorizeAudio(new Date(Date.now() + 15_000).toISOString());
   assert.equal(app.rooms.length, 1);
   await app.call.startAudio();
   assert.equal(app.room.started, true);
@@ -327,6 +338,38 @@ test('reconnected rereads permissions without a second room or recapture', async
   assert.equal(app.rooms.length, 1);
   assert.equal(app.captured.length, 1);
   await app.call.disconnect();
+});
+
+test('Call authenticates reliable reserved server snapshots and resyncs on SDK reconnect', async () => {
+  const app = await setup({ respondControl: false });
+  assert.deepEqual(app.packets[0].options, { reliable: true, topic: 'vks.control.request.v1' });
+  assert.equal(app.packets[0].request.action, 'sync');
+  const payload = new TextEncoder().encode(JSON.stringify({
+    version: 1, epoch: 'origin', revision: 1, request_id: app.packets[0].request.request_id,
+    participation: { is_host: false, self: { user_id: 'me', hand_raised: true }, raised_hands: [{ user_id: 'me' }], count: 42 },
+  }));
+  const deliver = (participant, kind = DataPacket_Kind.RELIABLE, topic = 'vks.control.state.v1', identity = 'vks:control') =>
+    app.room.emit(RoomEvent.DataReceived, payload, participant, kind, topic, undefined, identity);
+  deliver({ identity: 'vks:control' });
+  deliver(app.server);
+  deliver(undefined, DataPacket_Kind.LOSSY);
+  deliver(undefined, DataPacket_Kind.RELIABLE, 'other');
+  deliver(undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', 'attacker');
+  assert.equal(app.call.control.ready, false);
+  deliver(undefined);
+  await flush();
+  assert.equal(app.call.count, 42, 'count is authoritative, not media topology');
+  assert.equal(app.call.control.participation.self.hand_raised, true);
+  app.room.emit(RoomEvent.SignalReconnecting);
+  assert.equal(app.call.control.ready, false);
+  app.room.emit(RoomEvent.Reconnected);
+  await flush();
+  assert.equal(app.packets.at(-1).request.action, 'sync');
+  assert.notEqual(app.packets.at(-1).request.request_id, app.packets[0].request.request_id);
+  await app.call.disconnect();
+  assert.equal(app.timers.size, 0);
+  deliver(undefined);
+  assert.equal(app.call.control.participation, undefined);
 });
 
 test('SDK automatic unpublish and stopped screen can be followed by an explicit new capture', async () => {

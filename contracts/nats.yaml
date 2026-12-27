@@ -6,7 +6,7 @@ info:
   description: >-
     JSON UTF-8. Этап 2 использует KV nodes и room_routes; этап 3 добавляет
     Core-команды и статусы Go Media Recorder на Origin и двунаправленного Bridge на Edge.
-    Нативные Opus-слоты управляются Core request audio.<node_id>.grant на каждой SFU.
+    Origin SFU owns room-local controls; admitted sessions receive native Opus slots without renewals.
     Durable-импорт результатов относится к следующим этапам.
     JetStream обеспечивает at-least-once, Core NATS не сохраняет сообщения.
     Subject и идентификаторы payload сверяются потребителем. Межполевые ограничения,
@@ -86,79 +86,49 @@ channels:
     x-transport: core
     x-publisher: bridge-{node_id}
     x-consumer: api
-  audioGrant:
-    address: audio.{node_id}.grant
-    description: >-
-      Core request после проверки live, доступа и последней ноды join пользователя.
-      participant_sid — SID текущего room.localParticipant в основной комнате.
-      API ждёт не более 1 с: точные байты ok означают принятие разрешения SFU;
-      denied — отказ (REST 403). Timeout, отсутствие получателя, ошибка NATS или
-      любой иной ответ — REST 503. JWT в запросе и ответе отсутствуют.
+  roomAdmission:
+    address: roomctl.api.admit.{node_id}
     parameters:
       node_id:
-        description: Один токен по common.schema.json#/$defs/id, ID локальной SFU
+        description: Configured SFU; subject must match payload node_id and reply inbox prefix.
     messages:
-      grant:
-        $ref: '#/components/messages/AudioGrant'
-    x-transport: core
-    x-publisher: api
-    x-consumer: audio-{node_id}
-    x-reply:
-      contentType: text/plain
-      schema:
-        type: string
-        enum: [ok, denied]
-      description: Ровно ASCII-байты ok или denied без кавычек, JSON и перевода строки.
-  permissionSync:
-    address: permissions.{node_id}.sync
-    description: >-
-      Core request SFU → API сразу при ACTIVE и раз в 5 с, таймаут 1 с.
-      API сверяет текущие live, meeting_id, user_id, node_id, join_id и SID,
-      подтверждает присутствие независимо от дорожек и срока REST-пропуска.
-      UTC RFC3339Nano, возраст запроса строго менее 1 с, без будущего времени.
-      Неизвестные/повторные ключи, null, неверные ID/SID и размер свыше 4096 байт
-      отклоняются. Ошибка БД не подменяется отзывом denied.
-    parameters:
-      node_id:
-        description: Настроенная нода SFU; один токен common id
-    messages:
-      sync:
-        $ref: '#/components/messages/PermissionSync'
+      admission:
+        $ref: '#/components/messages/RoomAdmissionRequest'
     x-transport: core
     x-publisher: audio-{node_id}
     x-consumer: api
-    x-queue-group: meeting-permissions
     x-reply:
-      contentType: application/json
       schema:
-        oneOf:
-          - $ref: schemas/permissions.schema.json#/$defs/snapshot
-          - type: string
-            const: denied
-      description: Снимок JSON либо точные ASCII-байты denied без кавычек и перевода строки.
-  permissionSet:
-    address: permissions.{node_id}.set
+        $ref: schemas/room-control.schema.json#/$defs/admission
+      description: Positive admission JSON or exact ASCII denied; dependency failure never grants admission.
+  roomControl:
+    address: roomctl.{target_node}.from.{source_node}
     description: >-
-      Немедленный Core request API → текущая подтверждённая нода участника
-      после SQL commit; таймаут 1 с. Узел сериализует применение со sync и
-      истечением срока; ok только после применения текущему SID, включая
-      идемпотентный повтор. Разрешение не включает устройство автоматически.
-      JWT, новые входы, маршрутизация и второе соединение не используются.
+      Authenticated SFU-only envelope owned by SFU implementation. ACL binds source;
+      recipient validates subject against envelope. Origin owns room state; Edge
+      transports sessions and applies projections. Full reconciliation follows reconnect;
+      room/node liveness is not a permission lease or per-user renewal.
+    parameters:
+      target_node:
+        description: Configured recipient SFU.
+      source_node:
+        description: Configured authenticated sender SFU.
+    x-transport: core
+    x-publisher: audio-{source_node}
+    x-consumer: audio-{target_node}
+  roomLifecycle:
+    address: roomctl.{node_id}.lifecycle
     parameters:
       node_id:
-        description: Последняя подтверждённая нода адресата, не нода владельца
+        description: Configured target SFU.
     messages:
-      snapshot:
-        $ref: '#/components/messages/PermissionSnapshot'
+      ended:
+        $ref: '#/components/messages/RoomLifecycle'
     x-transport: core
     x-publisher: api
     x-consumer: audio-{node_id}
     x-reply:
-      contentType: text/plain
-      schema:
-        type: string
-        enum: [ok, denied]
-      description: Ровно ASCII-байты ok или denied без кавычек, JSON и перевода строки.
+      description: Exact ASCII ok after terminal ended applied or already absent. End revokes human publication and new controls/admissions, not transports or listening. API retries durable end delivery.
   recorderCommand:
     address: recorder.{node_id}.cmd
     parameters:
@@ -222,18 +192,14 @@ components:
       x-owner: bridge-{node_id}
       payload:
         $ref: schemas/bridge.schema.json#/$defs/status
-    AudioGrant:
+    RoomAdmissionRequest:
+      x-owner: sfu
+      payload:
+        $ref: schemas/room-control.schema.json#/$defs/admission_request
+    RoomLifecycle:
       x-owner: api
       payload:
-        $ref: schemas/audio.schema.json#/$defs/grant
-    PermissionSync:
-      x-owner: audio-{node_id}
-      payload:
-        $ref: schemas/permissions.schema.json#/$defs/sync
-    PermissionSnapshot:
-      x-owner: api
-      payload:
-        $ref: schemas/permissions.schema.json#/$defs/snapshot
+        $ref: schemas/room-control.schema.json#/$defs/lifecycle
     RecorderCommand:
       x-owner: api
       payload:
@@ -323,19 +289,36 @@ x-recorder:
     - Переходы монотонны recording -> finalizing -> recorded либо failed; Core может потерять промежуточные статусы, поэтому API допускает пропуск вперёд. Терминальный исход не заменяется другим; поздний recording/finalizing/failed не откатывает recorded, а старый observed_at не заменяет новый.
     - API транзакционно сохраняет recorded на основании Core-подтверждения уже полученного PubAck и фиксирует recording_id в processed_events; уведомление клиента только после commit. Дубликат после commit не повторяет эффекты. Ошибка commit не делает статус сохранённым, повтор команды вызывает новое терминальное подтверждение.
     - API проверяет конкретное сообщение через $JS.API.STREAM.MSG.GET.MEETINGS по stream_seq, включая subject, Nats-Msg-Id и тело события. Чтение не сдвигает позицию будущего durable pull consumer api. Топология MEETINGS, KV и S3-права не меняются.
+x-room-control:
+  schema:
+    $ref: schemas/room-control.schema.json
+  authority: actual Origin room instance; state disappears on deletion or Origin restart
+  nats_user: audio-<node_id>
+  inbox_prefix: _INBOX.permissions.<node_id>
+  publish_only: [roomctl.api.admit.<self>, roomctl.<target>.from.<self>]
+  subscribe: [roomctl.<self>.from.*, roomctl.<self>.lifecycle, _INBOX.permissions.<self>.>]
+  respond_only: {max: 1, expires: 5s}
+  browser:
+    request_topic: vks.control.request.v1
+    state_topic: vks.control.state.v1
+    sender: vks:control
+    delivery: reliable
+    request:
+      $ref: schemas/room-control.schema.json#/$defs/request
+    state:
+      $ref: schemas/room-control.schema.json#/$defs/state
+  x-rules:
+    - API persists latest admission, verified host and monotonic manual admission generation, not hands, dynamic rights or presence.
+    - SFU checks current admission before managed duplicate replacement or new transport admission. Stale join cannot replace newer session.
+    - Origin owns hands, count and rights; Edge participants keep actual Origin room alive even with no local humans.
+    - Browser commands are explicit assignments, authenticated by transport/session and bounded deduplication; client control packets are intercepted, never forwarded.
+    - Only host receives participants excluding self; count includes humans without tracks and excludes services.
+    - Rights do not expire on API JWT expiry or NATS failure. Partition keeps last applied rights but blocks new controls/admissions until reconciliation.
+    - Manual join resets hand and temporary true overrides to defaults; explicit false survives only while actual Origin room exists. SDK resume preserves state.
+    - New Origin epoch invalidates old commands and requires full sync. API retries lifecycle end until terminal-ended/absent acknowledgment; ended revokes publication and controls, not transport/listening.
+    - Only microphone, camera and screen are allowed; screen audio and arbitrary client data remain forbidden. Permission never starts capture automatically.
 x-audio:
   implementation: native-livekit
-  nats_user: audio-<node_id>
-  subscribe: [audio.<node_id>.grant, permissions.<node_id>.set, _INBOX.permissions.<node_id>.>]
-  publish_only: [permissions.<node_id>.sync]
-  inbox_prefix: _INBOX.permissions.<node_id>
-  respond_only: {max: 1, expires: 1s}
-  request_subject: audio.<node_id>.grant
-  request_timeout_seconds: 1
-  response_bytes: [ok, denied]
-  publisher: api
-  request_interval_seconds: 5
-  lease_seconds: 15
   slots: ['slot:0', 'slot:1', 'slot:2', 'slot:3', 'slot:4']
   livekit_data:
     topic: audio.slots
@@ -347,19 +330,10 @@ x-audio:
     payload:
       $ref: schemas/audio.schema.json#/$defs/slots
   x-rules:
-    - Единый join принимает только {}; ответ всегда содержит audio_mode=native. Аудиоразрешение управляет только прослушиванием Top-5, не публикацией источников.
-    - POST /audio содержит node_id последнего успешного join и participant_sid текущего room.localParticipant.sid. API проверяет live, доступ и факт join.
-    - 'API отправляет audio.<node_id>.grant с UTC-секундами и lease ровно 15 с. Только exact ok даёт REST {audio_mode: native, expires_at: RFC3339 UTC} без token; denied даёт 403, timeout/ошибка/неизвестный ответ — 503.'
-    - SFU принимает grant только для текущего участника с совпадением node_id, meeting_id, user_id и participant_sid. Просроченный, будущий или чужой SID отклоняется; повторы идемпотентны, старое разрешение не продлевает новое.
-    - На expires_at прекращаются RTP и карты, очищается очередь; новые разрешения не создают вторые выходы.
-    - Основная комната содержит пять адресных слотов и адресные reliable audio.slots. Обычным пользователям сервер запрещает прямые подписки на исходные микрофоны; Bridge и Recorder получают оригиналы, видео сохраняет прежние права.
-    - Top-5 не включает собственный голос; источники сохраняют слоты при изменении ранга. Пустая строка означает свободный слот, непустые user_id уникальны.
-    - Уровень каждого локального и пришедшего через Bridge микрофона определяется одинаково из согласованного расширения RFC6464 текущего RTP-пакета, а при его отсутствии — существующей эвристикой Opus. Оценка принимающей SFU и передача уровней через NATS не используются.
-    - На каждой SFU audio-<node_id> обслуживает только свои grant, permissions.set/sync и inbox; allow_responses даёт один ответ за 1 с без общего publish _INBOX. Для прав нет JetStream/KV.
-    - API подписан на точные permissions.origin-1.sync и permissions.edge-1.sync, публикует только соответствующие set и ответы в _INBOX.permissions.<node_id>.>; reply prefix строго сверяется с нодой запроса.
-    - Права привязаны к meeting_id/user_id/node_id/join_id/SID и монотонной ревизии. Один номер с иным набором прав и меньшая ревизия отклоняются; неизменный повтор продлевает срок только вперёд.
-    - Снимок действует ровно 15 с; denied на sync немедленно отзывает публикацию, отсутствие подтверждения отзывает по сроку снимка. Свежий снимок после восстановления не включает устройства автоматически.
-    - Разрешены только MICROPHONE, CAMERA и SCREEN_SHARE; SCREEN_SHARE_AUDIO и публикация data запрещены. Пустой набор означает canPublish=false, подписки остаются.
+    - Admitted managed sessions receive native Top-5 without audio grants, leases or REST renewals.
+    - Original microphone subscriptions are denied to humans, retained for Bridge and Recorder; no fallback to all microphones.
+    - Top-5 excludes self, preserves stable slots and sends five empty strings during silence; nonempty user IDs are unique.
+    - Local and Bridge audio levels use current RTP RFC6464 or Opus heuristic without decoding; NATS carries no audio levels.
 x-s3:
   bucket: recordings
   key_mapping: Удалить ровно начальный recordings/ логического пути; имя бакета не входит в S3 Key.
@@ -412,4 +386,4 @@ x-kv:
     write_policy: create-or-compare-and-set-kv-revision
 x-inbox:
   prefix: _INBOX.{role}
-  description: Раздельные CustomInboxPrefix для api, recorder, media, asr, ai, node-origin-1, node-edge-1; SFU использует _INBOX.permissions.<node_id>. Права ответов не пересекаются. Recorder сохраняет _INBOX.recorder для PubAck и подписан на recorder.origin-1.cmd; Bridge не использует inbox и подписан только на собственный bridge.<node_id>.cmd. audio-<node_id> использует только свои grant и permissions; allow_responses разрешает один ответ в reply inbox за 1 с без общего publish _INBOX. API получает ответы grant/set в своём _INBOX.api, а ответы sync публикует только в _INBOX.permissions соответствующей ноды.
+  description: Separate role inboxes remain unchanged. SFU uses _INBOX.permissions.<node_id> for admission and SFU reconciliation replies; API uses _INBOX.api for lifecycle acknowledgments. ACL binds admission requests, inter-node source and recipient, and API-only lifecycle to exact configured nodes. allow_responses gives one reply within 5s without general inbox publish permission.

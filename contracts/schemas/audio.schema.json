@@ -1,25 +1,9 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "Нативные аудиослоты: Core grant и LiveKit data",
-  "x-owner": "api",
-  "$ref": "#/$defs/grant",
+  "title": "Нативные аудиослоты: LiveKit data",
+  "x-owner": "sfu",
+  "$ref": "#/$defs/slots",
   "$defs": {
-    "grant": {
-      "x-owner": "api",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["version", "node_id", "meeting_id", "user_id", "participant_sid", "issued_at", "expires_at"],
-      "properties": {
-        "version": {"const": 1},
-        "node_id": {"$ref": "common.schema.json#/$defs/id"},
-        "meeting_id": {"$ref": "common.schema.json#/$defs/id"},
-        "user_id": {"$ref": "common.schema.json#/$defs/id"},
-        "participant_sid": {"type": "string", "pattern": "^PA_[A-Za-z0-9]+$", "maxLength": 128},
-        "issued_at": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"},
-        "expires_at": {"type": "string", "format": "date-time", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"}
-      },
-      "description": "Core request audio.<node_id>.grant, таймаут API 1 с, без JWT. Узел сверяет subject/node_id, встречу, user_id и текущий participant_sid реального участника; служебные identity не принимаются. issued_at <= now < expires_at, expires_at = issued_at + 15 с, UTC с точностью до секунды. Ответ — ровно байты ok после принятия или denied при отказе, без JSON и перевода строки. Повторы идемпотентны; старое разрешение не продлевает новое. Неизвестные/повторяющиеся поля, иной SID, истёкшее или будущее разрешение отклоняются. API возвращает успех только после ok; по истечении прекращаются RTP и карты, очищается очередь."
-    },
     "slots": {
       "x-owner": "audio-{node_id}",
       "type": "object",

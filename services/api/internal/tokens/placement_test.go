@@ -3,35 +3,11 @@ package tokens
 import (
 	"context"
 	"testing"
-	"time"
 
 	"dipl/api/internal/routing"
 
 	"github.com/golang-jwt/jwt/v5"
-	"github.com/nats-io/nats.go"
 )
-
-type audioBroker struct {
-	connected  bool
-	requestErr error
-	reply      []byte
-	deadline   time.Time
-	subject    string
-	data       []byte
-}
-
-func (b *audioBroker) IsConnected() bool { return b.connected }
-func (b *audioBroker) RequestWithContext(ctx context.Context, subject string, data []byte) (*nats.Msg, error) {
-	b.subject, b.data = subject, data
-	b.deadline, _ = ctx.Deadline()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	if b.requestErr != nil {
-		return nil, b.requestErr
-	}
-	return &nats.Msg{Data: b.reply}, nil
-}
 
 type placementRoutes struct {
 	RoutePlanner
@@ -41,7 +17,7 @@ func (r *placementRoutes) Select(_ context.Context, _ string) (routing.Node, err
 	return routing.Node{ID: "edge", URL: "ws://edge"}, nil
 }
 
-func TestJoinUsesEdgeWithClosedSessionBoundGrants(t *testing.T) {
+func TestJoinUsesEdgeWithAdmissionBoundToken(t *testing.T) {
 	routes := &placementRoutes{}
 	p := Placement{RoutePlanner: routes, Keys: map[string]LiveKitKey{
 		"origin": {"origin-key", []byte("origin secret")}, "edge": {"edge-key", []byte("edge secret")},
@@ -50,7 +26,7 @@ func TestJoinUsesEdgeWithClosedSessionBoundGrants(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if conn.NodeID != "edge" {
+	if conn.NodeID != "edge" || conn.AudioMode != "native" {
 		t.Fatal("participant did not use the shared route")
 	}
 	key := p.Keys["edge"]

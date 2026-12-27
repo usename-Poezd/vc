@@ -8,9 +8,6 @@
   const fatal = [];
   let owner;
   let context;
-  let renewTimer;
-  let renewing = false;
-  let lastGrant;
   let stage = 'initializing';
   const post = async (path, body) => {
     const response = await fetch(path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) });
@@ -77,6 +74,7 @@
     const room = new Room({ adaptiveStream: false, dynacast: false, singlePeerConnection: true });
     room.smoke = { identity, credentials, maps: [], subscribed: [], unsubscribed: [], elements: new Map(),
       requestedSlots: new WeakSet(), reconnected: 0 };
+    room.smoke.control = window.smokeControl(room);
     rooms.push(room);
     room.on(RoomEvent.TrackSubscribed, (track, publication, participant) => {
       room.smoke.subscribed.push({ sid: publication.trackSid, owner: participant.identity });
@@ -113,27 +111,9 @@
     });
     owner = room;
     await room.connect(credentials.wsURL, credentials.token, { autoSubscribe: false });
+    await room.smoke.control.command('sync');
     subscribeSlots(room);
     return room;
-  }
-  async function grant(room, expected = 'ok', overrides = {}, participantSID = room.localParticipant.sid) {
-    const reply = await post('grant', { user_id: room.smoke.identity, participant_sid: participantSID, overrides });
-    assert(reply.acknowledgement === expected, `Grant expected ${expected}, got ${reply.acknowledgement}: ${JSON.stringify(reply.grant)}`);
-    return reply.grant;
-  }
-  async function renew(room) {
-    if (renewing) return;
-    renewing = true;
-    try { lastGrant = await grant(room); }
-    finally { renewing = false; }
-  }
-  async function startRenew(room) {
-    await renew(room);
-    renewTimer = setInterval(() => { renew(room).catch((error) => fatal.push(error.message)); }, 4000);
-  }
-  async function stopRenew() {
-    clearInterval(renewTimer);
-    await until('in-flight grant completes', () => !renewing);
   }
   async function tone(room, frequency) {
     const oscillator = context.createOscillator();
@@ -275,29 +255,18 @@
     const a = await tone(alice, 440);
     const b = await tone(bob, 880);
     const listener = await join('listener');
-    await startRenew(listener);
     const empty = await readySlots(listener);
     assert(audioTracks(empty).every((track) => track.bytes === 0), 'Empty slots received RTP before a microphone was enabled');
     await event('five-empty-slots-without-TrackSubscribed', { state: summarize(empty) });
 
     const intruder = await join('intruder');
-    await grant(intruder);
     const foreign = await readySlots(intruder);
     const foreignSIDs = new Set(foreign.publications.map((publication) => publication.sid));
     assert(empty.publications.every((publication) => !foreignSIDs.has(publication.sid)), 'Personal slot SIDs shared across listeners');
     // Raw SDK signal request deliberately bypasses its publication lookup. This
     // is an adversarial client, not just autoSubscribe:false on a polite client.
     await intruder.engine.client.sendUpdateSubscription({ trackSids: empty.publications.map((publication) => publication.sid), participantTracks: [], subscribe: true });
-    await grant(listener, 'denied', {}, intruder.localParticipant.sid);
-    await grant(listener, 'denied', {}, 'PA_nonexistent_smoke');
-    await grant(listener, 'denied', { meeting_id: `${listener.smoke.credentials.meetingID}-wrong` });
-    await grant(listener, 'denied', { node_id: 'wrong-node' });
-    const past = new Date(Date.now() - 30000).toISOString().replace(/\.\d{3}Z$/, 'Z');
-    await grant(listener, 'denied', { issued_at: past, expires_at: past });
-    await event('foreign-SID-and-invalid-grants-denied');
-
-    // Let intruder's genuine grant expire, but retain both valid and stolen
-    // requested subscriptions: neither may bypass the authorization gate.
+    await event('foreign-personal-slot-SIDs-requested');
     await a.track.unmute();
     let active = await audible(listener, 'alice', 440);
     const slot = active.slot;
@@ -331,8 +300,7 @@
         for (const publication of participant.audioTrackPublications.values()) publication.setSubscribed(true);
       }
     }
-    // Self exclusion is exercised by granting Alice while her microphone flows.
-    await grant(alice);
+    // Every admitted listener receives personal slots without a lease.
     await readySlots(alice);
     const steadyStart = Date.now();
     const steadyMapCount = listener.smoke.maps.length;
@@ -372,17 +340,14 @@
       JSON.stringify(audioTracks(beforeResume).map((track) => [track.id, track.ssrc])), 'Resume replaced slots/SSRCs');
     await event('signal-resume', { state: summarize(resumed.state) });
 
-    // Full reconnect intentionally rebuilds PeerConnection; renew against the
-    // current localParticipant.sid, never the captured initial session SID.
-    await stopRenew();
+    // SDK transport replacement retains its verified admission without a lease.
     const previousSID = listener.localParticipant.sid;
     const reconnectEvents = listener.smoke.reconnected;
     const mapsBeforeFullReconnect = listener.smoke.maps.length;
     owner = listener;
     await listener.simulateScenario('full-reconnect');
     await until('full reconnect event', () => listener.smoke.reconnected > reconnectEvents, 25000);
-    if (listener.localParticipant.sid !== previousSID) await grant(listener, 'denied', {}, previousSID);
-    await startRenew(listener);
+    await listener.smoke.control.command('sync');
     await readySlots(listener);
     await until('fresh map after full reconnect', () => listener.smoke.maps.length > mapsBeforeFullReconnect);
     const rebuilt = await audible(listener, 'alice', 440);
@@ -393,28 +358,13 @@
     }
     await event('full-reconnect-current-SID', { previousSID, state: summarize(rebuilt.state) });
 
-    // Expiry is real wall-clock 15 s, not a shortened test-only timeout.
-    await stopRenew();
-    lastGrant = await grant(listener);
-    await event('waiting-for-real-15s-expiry', { grant: lastGrant });
-    await delay(Math.max(0, Date.parse(lastGrant.expires_at) - Date.now() + 1200));
-    await until('terminal empty map after expiry', () => listener.smoke.maps.at(-1)?.sources.every((source) => source === ''), 3000);
-    const mapsAfterExpiry = listener.smoke.maps.length;
-    const expired = await noMedia(listener, 2300);
-    assert(listener.smoke.maps.length === mapsAfterExpiry, 'Slot maps continued after grant expiry');
-    // Intruder has long since expired. Stolen SIDs and explicit microphone
-    // requests must not have created an extra receiver or delivered any audio.
-    const isolated = await noMedia(intruder);
-    assert(audioTracks(isolated).length === 5, 'Foreign SID request created a receiver');
-    assert(isolated.publications.every((publication) => foreignSIDs.has(publication.sid)), 'Foreign SID entered own publication set');
-    await event('expiry-stops-RTP-decoded-audio-and-maps', { state: summarize(expired), intruder: summarize(isolated) });
-
-    await startRenew(listener);
-    await readySlots(listener);
-    const renewed = await audible(listener, 'alice', 440);
-    assert(JSON.stringify(renewed.state.publications) === JSON.stringify(expired.publications), 'Renewal created a second slot set');
-    assert(audioTracks(renewed.state).length === 5, 'Renewal duplicated receivers');
-    await event('renewal-restores-same-five-slots', { state: summarize(renewed.state) });
+    // Listening is continuous without grant or renewal commands.
+    const uninterrupted = await audible(listener, 'alice', 440);
+    const isolated = await audible(intruder, 'alice', 440);
+    assert(audioTracks(isolated.state).length === 5, 'Foreign SID request created a receiver');
+    assert(isolated.state.publications.every((publication) => foreignSIDs.has(publication.sid)), 'Foreign SID entered own publication set');
+    assert(JSON.stringify(uninterrupted.state.publications) === JSON.stringify(rebuilt.state.publications), 'Lease-free listening replaced slots');
+    await event('admission-only-decoded-audio-persists', { state: summarize(uninterrupted.state), intruder: summarize(isolated.state) });
     assert(fatal.length === 0, fatal.join('\n'));
     outcome = { ok: true };
   } catch (error) {
@@ -425,7 +375,6 @@
     }
     outcome = { ok: false, stage, error: error.stack || String(error), fatal, diagnostics };
   } finally {
-    clearInterval(renewTimer);
     for (const room of rooms) { try { await room.disconnect(); } catch { /* Continue releasing the other test sessions. */ } }
     for (const { source, analyser, silent } of probes.values()) { source.disconnect(); analyser.disconnect(); silent.disconnect(); }
     if (context) await context.close();

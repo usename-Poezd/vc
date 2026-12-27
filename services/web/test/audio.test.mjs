@@ -56,7 +56,6 @@ function snapshot(room, sources, identity = 'audio:slots', topic = 'audio.slots'
 
 test('five permanent slots play before maps, through silent assignments, with no element churn', async () => {
   const app = await setup();
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   const room = app.rooms[0];
   assert.deepEqual(room.connection.options, { autoSubscribe: false });
   const slots = Array.from({ length: 5 }, (_, i) => slot(`slot:${i}`));
@@ -81,7 +80,6 @@ test('five permanent slots play before maps, through silent assignments, with no
 
 test('only server slots subscribe and only authenticated exact topic maps affect highlighting', async () => {
   const app = await setup();
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   const room = app.rooms[0];
   const valid = slot();
   const rogue = slot();
@@ -111,15 +109,13 @@ test('only server slots subscribe and only authenticated exact topic maps affect
   await app.audio.disconnect();
 });
 
-test('grant renewal preserves playback elements and disconnect clears playback without owning the room', async () => {
+test('track updates preserve playback elements and disconnect clears playback without owning the room', async () => {
   const app = await setup();
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   const room = app.rooms[0];
   const track = slot();
   publisher(room, [track]);
   snapshot(room, ['alice', '', '', '', '']);
   const elements = [...app.root.children];
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   room.emit(RoomEvent.TrackSubscribed);
   assert.deepEqual(app.root.children, elements);
   assert.equal(track.track.attached.size, 1);
@@ -130,14 +126,13 @@ test('grant renewal preserves playback elements and disconnect clears playback w
   assert.deepEqual(app.maps.at(-1), ['', '', '', '', '']);
   await app.audio.disconnect();
   assert.equal(room.disposed, 0);
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   room.emit(RoomEvent.TrackSubscribed);
   snapshot(room, ['alice', '', '', '', '']);
   assert.equal(app.root.children.length, 0);
   assert.equal(app.timers.size, 0);
 });
 
-test('native subscriptions are explicit before RTP, audio never changes video, and expiry silences a borrowed room', async () => {
+test('native subscriptions are explicit before RTP and playback never requires grants', async () => {
   const app = await setup();
   const room = app.rooms[0];
   const slots = Array.from({ length: 5 }, (_, i) => slot(`slot:${i}`));
@@ -156,22 +151,15 @@ test('native subscriptions are explicit before RTP, audio never changes video, a
   assert.equal(original.isDesired, false);
   assert.deepEqual(video.subscriptions, []);
   assert.equal(app.root.children.length, 0);
-  const expires = new Date(Date.now() + 15_000).toISOString();
-  app.audio.authorize(expires);
   for (const publication of slots) publication.track = publication.savedTrack;
   room.emit(RoomEvent.TrackSubscribed);
   assert.equal(app.root.children.length, 5);
   snapshot(room, ['alice', '', '', '', '']);
   assert.equal(app.maps.at(-1)[0], 'alice');
-  const [expiryID, expiry] = [...app.timers].find(([, timer]) => timer.delay > 5000);
-  app.timers.delete(expiryID);
-  expiry();
-  assert.equal(app.root.children.length, 0);
+  assert.equal([...app.timers.values()].every(timer => timer.delay === 5000), true, 'only speaker maps expire');
+  await app.tick(5000);
   assert.deepEqual(app.maps.at(-1), ['', '', '', '', '']);
-  snapshot(room, ['bob', '', '', '', '']);
   room.emit(RoomEvent.TrackSubscribed);
-  assert.equal(app.root.children.length, 0, 'late RTP cannot restore expired playback');
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   assert.equal(app.root.children.length, 5);
   assert.equal(app.rooms.length, 1);
   await app.audio.disconnect();
@@ -180,19 +168,17 @@ test('native subscriptions are explicit before RTP, audio never changes video, a
   assert.equal(room.listenerCount(RoomEvent.TrackSubscribed), 0);
 });
 
-test('native reconnect discards grants and maps, restores slots on renewal without another room', async () => {
+test('native reconnect discards stale maps and restores slots immediately without another room', async () => {
   const app = await setup();
   const room = app.rooms[0];
   publisher(room, [slot()]);
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   snapshot(room, ['alice', '', '', '', '']);
   room.emit(RoomEvent.SignalReconnecting);
   assert.equal(app.root.children.length, 0);
   assert.deepEqual(app.maps.at(-1), ['', '', '', '', '']);
   assert.equal(app.timers.size, 0);
   room.emit(RoomEvent.Reconnected);
-  assert.equal(app.root.children.length, 0);
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
+  assert.equal(app.root.children.length, 1);
   snapshot(room, ['bob', '', '', '', '']);
   assert.equal(app.root.children.length, 1);
   assert.equal(app.maps.at(-1)[0], 'bob');
@@ -203,7 +189,6 @@ test('native reconnect discards grants and maps, restores slots on renewal witho
 
 test('slot maps expire despite malformed, stale-sender or unreliable snapshots', async () => {
   const app = await setup();
-  app.audio.authorize(new Date(Date.now() + 15_000).toISOString());
   const room = app.rooms[0];
   const participant = publisher(room, [slot()]);
   snapshot(room, ['alice', '', '', '', '']);
@@ -214,7 +199,7 @@ test('slot maps expire despite malformed, stale-sender or unreliable snapshots',
   room.emit(RoomEvent.DataReceived, new TextEncoder().encode('null'), participant, DataPacket_Kind.RELIABLE, 'audio.slots');
   room.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({ sources: ['bob', '', '', '', ''], extra: true })),
     participant, DataPacket_Kind.RELIABLE, 'audio.slots');
-  assert.equal(app.timers.size, 2);
+  assert.equal(app.timers.size, 1);
   assert.equal(app.maps.at(-1)[0], 'alice');
   app.timers.delete(id);
   expire();
@@ -224,11 +209,3 @@ test('slot maps expire despite malformed, stale-sender or unreliable snapshots',
   assert.equal(app.timers.size, 0);
 });
 
-test('native grants reject malformed, expired or non-UTC deadlines', async () => {
-  const app = await setup();
-  for (const deadline of ['invalid', new Date(Date.now() - 1_000).toISOString(), '2099-01-01T00:00:00+00:00', '2099-02-31T00:00:00Z']) {
-    assert.throws(() => app.audio.authorize(deadline), /Invalid native/);
-  }
-  assert.equal(app.timers.size, 0);
-  await app.audio.disconnect();
-});

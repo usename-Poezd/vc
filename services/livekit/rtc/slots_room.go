@@ -15,8 +15,7 @@ import (
 	"github.com/livekit/protocol/livekit"
 )
 
-// The custom binary starts only with a working grant channel. There is no
-// fallback to unprotected microphone subscriptions on a NATS failure.
+// The custom binary starts only with the admission and room authority channel.
 var slotBus *top5.Bus
 
 func StartAudioSlots() (func(), error) {
@@ -29,19 +28,22 @@ func StartAudioSlots() (func(), error) {
 }
 
 type slotRoom struct {
-	name   string
-	router *top5.Room
-	inputs sync.Map // types.MediaTrack -> *top5.Source; publications can reuse a SID
+	name      string
+	authority *top5.Authority
+	router    *top5.Room
+	inputs    sync.Map // types.MediaTrack -> *top5.Source; publications can reuse a SID
 }
 
-func newSlotRoom(name string) *slotRoom {
+func newSlotRoom(room *Room) *slotRoom {
+	name := string(room.Name())
 	if slotBus == nil || !top5.ValidID(name) {
 		return nil
 	}
-	return &slotRoom{name: name, router: top5.NewRoom()}
+	return &slotRoom{name: name, router: top5.NewRoom(), authority: slotBus.BindRoom(name)}
 }
 
 func (r *slotRoom) close() {
+	slotBus.UnbindRoom(r.name, r.authority)
 	r.router.Close()
 }
 

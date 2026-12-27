@@ -1,4 +1,5 @@
-import { Api, type Connection, type Meeting, type Participation, RequestError } from './api';
+import type { Connection, Meeting } from './api';
+import type { Participation, ControlError } from './room-control';
 import { Call, type Source } from './media';
 
 const panel = document.querySelector<HTMLElement>('#room')!;
@@ -24,23 +25,13 @@ const names: Record<Source, string> = {
 export async function enterRoom(
   meeting: Meeting,
   connection: Connection,
-  api: Api,
   onExit: (message?: string) => void,
   notify: (message?: string) => void,
-  onExpired: () => void,
 ) {
   let closed = false;
   let connected = false;
   let controlBusy = false;
-  let apiAvailable = true;
-  let expiredMessage = '';
-  let audioMessage = '';
-  let audioTimer: number | undefined;
-  let audioVersion = 0;
-  let audioLifetime = new AbortController();
-  let revision = 0;
   let state: Participation | undefined;
-  let pollTimer: number | undefined;
   let participationMessage = '';
   const lifetime = new AbortController();
   const pending = new Map<Source, number>();
@@ -61,17 +52,17 @@ export async function enterRoom(
     void close('Соединение прервано. Войдите во встречу повторно.');
   }, message => {
     if (!closed) report(message);
-  }, () => {
-    if (!closed) resetAudio();
   }, message => {
     if (!closed) mediaStatus.textContent = message;
-  });
+  }, controlError);
 
   function update() {
     if (closed) return;
 
+    if (state !== call.control.participation) participationMessage = '';
+    state = call.control.participation;
     status.textContent = !connected ? 'Подключение…' : call.reconnecting
-      ? 'Восстановление связи…' : `${connection.node_id} · Участников: ${call.count}`;
+      ? 'Восстановление связи…' : `${connection.node_id} · Участников: ${call.count ?? '…'}`;
     play.hidden = !connected || !call.blockedAudio;
 
     for (const button of devices) {
@@ -84,11 +75,11 @@ export async function enterRoom(
       button.title = call.allowed(source) ? `${active ? 'Выключить' : 'Включить'} ${names[source]}` : 'Запрещено организатором';
     }
 
-    const disabled = !connected || controlBusy || !apiAvailable || !state;
+    const disabled = !connected || call.reconnecting || controlBusy || !call.control.ready || !state;
     hand.hidden = false;
     hand.disabled = disabled;
     hand.textContent = state?.self.hand_raised ? 'Опустить руку' : 'Поднять руку';
-    participationStatus.textContent = expiredMessage || audioMessage || participationMessage;
+    participationStatus.textContent = participationMessage;
     participationStatus.hidden = !participationStatus.textContent;
     requests.hidden = false;
     participants.hidden = !state?.is_host;
@@ -127,10 +118,8 @@ export async function enterRoom(
           button.onclick = () => void control(async () => {
             const sid = rows.get(person.user_id)!.sid;
             const allowed = !state!.participants!.find(item => item.user_id === person.user_id)!.permissions[source];
-            const result = await api.setPermission(meeting, person.user_id, sid, source, allowed, lifetime.signal);
-            if (closed || !apiAvailable) return;
-            const target = state?.participants?.find(item => item.user_id === person.user_id && item.participant_sid === sid);
-            if (target) { target.permissions[source] = allowed; target.pending = !!result?.pending; }
+            await call.command({ action: 'set_permission', user_id: person.user_id,
+              participant_sid: sid, source, allowed }, lifetime.signal);
           });
           buttons.set(source, button);
           element.append(button);
@@ -151,104 +140,36 @@ export async function enterRoom(
   }
 
   function report(message?: string) {
-    notify(expiredMessage || message);
+    notify(message);
   }
 
-  function resetAudio(start = true) {
-    audioVersion++;
-    audioLifetime.abort();
-    audioLifetime = new AbortController();
-    window.clearTimeout(audioTimer);
-    if (start && !closed && connected && apiAvailable) void renewAudio(audioVersion);
-  }
-
-  async function renewAudio(version: number) {
-    if (closed || version !== audioVersion || !apiAvailable) return;
-    const target = call;
-    const node = connection;
-    try {
-      const sid = target.participantSID;
-      if (!sid) throw new Error('Participant session is not ready.');
-      const result = await api.audio(meeting, node.node_id, sid, audioLifetime.signal);
-      if (closed || version !== audioVersion || !apiAvailable || target !== call || sid !== target.participantSID) return;
-      if (result.audio_mode !== 'native' || 'token' in result) {
-        throw new Error('Unexpected native audio response.');
-      }
-      target.authorizeAudio(result.expires_at);
-      if (closed || version !== audioVersion || !apiAvailable) return;
-      audioMessage = '';
-    } catch (error) {
-      if (closed || version !== audioVersion || !apiAvailable) return;
-      if (error instanceof RequestError && error.expired) apiError(error);
-      else audioMessage = error instanceof RequestError && [403, 404, 409].includes(error.status!)
-        ? 'Персональный звук недоступен: проверьте доступ и состояние встречи.'
-        : 'Не удалось восстановить персональный звук. Повторяем подключение…';
-    } finally {
-      if (!closed && version === audioVersion && apiAvailable) {
-        update();
-        audioTimer = window.setTimeout(() => void renewAudio(version), 5_000);
-      }
-    }
-  }
-
-  function apiError(error: unknown) {
-    if (closed) return;
-    if (error instanceof RequestError && error.expired && !expiredMessage) {
-      apiAvailable = false;
-      expiredMessage = 'Пропуск истёк. Звонок продолжается; для действий войдите заново после выхода.';
-      window.clearTimeout(pollTimer);
-      resetAudio(false);
-      onExpired();
-    }
-    report(error instanceof RequestError ? error.message : 'Не удалось выполнить запрос. Проверьте соединение и доступность API.');
+  function controlError(error: ControlError) {
+    if (closed || error.code === 'cancelled') return;
+    const messages: Record<string, string> = {
+      forbidden: 'Действие запрещено организатором.',
+      stale_session: 'Сессия участника изменилась. Выберите участника снова.',
+      stale_revision: 'Состояние комнаты изменилось. Повторите действие.',
+      meeting_ended: 'Встреча завершена. Текущее медиасоединение можно покинуть кнопкой ниже.',
+      authority_unavailable: 'Управление комнатой временно недоступно. Проверьте соединение.',
+      invalid_request: 'Не удалось выполнить действие.',
+      timeout: 'Сервер не подтвердил действие. Повторите запрос.',
+    };
+    participationMessage = messages[error.code] ?? 'Не удалось выполнить действие.';
+    report(participationMessage);
     update();
   }
 
-  // Опрос последовательный; ответ до действия не перезаписывает его результат.
-  async function poll() {
-    if (closed || !apiAvailable) return;
-    const version = revision;
-    try {
-      if (!controlBusy) {
-        const next = await api.participation(meeting, lifetime.signal);
-        if (closed || !apiAvailable) return;
-        if (version === revision) {
-          state = next;
-          participationMessage = '';
-        }
-      }
-    } catch (error) {
-      if (closed || expiredMessage) return;
-      if (error instanceof RequestError && error.expired) apiError(error);
-      else if (version === revision) {
-        participationMessage = error instanceof RequestError && error.status === 409
-          ? 'Встреча завершена. Текущее медиасоединение можно покинуть кнопкой ниже.'
-          : 'Не удалось обновить руки и разрешения. Повторяем запрос…';
-        if (error instanceof RequestError && [403, 404, 409].includes(error.status!)) apiAvailable = false;
-      }
-    } finally {
-      update();
-      if (!closed && apiAvailable) pollTimer = window.setTimeout(() => void poll(), 2_000);
-    }
-  }
-
   async function control(operation: () => Promise<void>) {
-    if (closed || controlBusy || !apiAvailable) return;
+    if (closed || controlBusy || !call.control.ready) return;
     controlBusy = true;
-    revision++;
+    participationMessage = '';
     report();
     update();
     try {
       await operation();
     } catch (error) {
-      if (!closed && error instanceof RequestError && error.status === 409) {
-        try {
-          const next = await api.participation(meeting, lifetime.signal);
-          if (!closed && apiAvailable) state = next;
-        } catch (refreshError) { apiError(refreshError); }
-      } else apiError(error);
+      controlError(error as ControlError);
     } finally {
-      revision++;
       controlBusy = false;
       update();
     }
@@ -258,8 +179,6 @@ export async function enterRoom(
     if (closed) return;
     closed = true;
     lifetime.abort();
-    resetAudio(false);
-    window.clearTimeout(pollTimer);
     window.removeEventListener('pagehide', pageHide);
     leave.disabled = true;
     play.onclick = leave.onclick = hand.onclick = null;
@@ -273,7 +192,7 @@ export async function enterRoom(
     }
 
     panel.hidden = true;
-    onExit(expiredMessage || message);
+    onExit(message);
   }
 
   function pageHide() {
@@ -308,8 +227,7 @@ export async function enterRoom(
   leave.onclick = () => void close();
   hand.onclick = () => void control(async () => {
     const raised = !state!.self.hand_raised;
-    await api.hand(meeting, raised, lifetime.signal);
-    if (!closed && apiAvailable && state) state.self.hand_raised = raised;
+    await call.command({ action: 'set_hand', raised }, lifetime.signal);
   });
   play.onclick = () => {
     call.startAudio().catch(() => {
@@ -329,8 +247,6 @@ export async function enterRoom(
     if (closed) return;
     connected = true;
     update();
-    void poll();
-    resetAudio();
   } catch {
     await close('Не удалось подключиться к медиасерверу. Проверьте адрес LiveKit и доступность сети.');
   }

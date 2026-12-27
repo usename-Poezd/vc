@@ -25,8 +25,7 @@ type RoutePlanner interface {
 // Список доверенных нод и их ключи задаёт оператор, а не телеметрия агента.
 type Placement struct {
 	RoutePlanner
-	Keys      map[string]LiveKitKey
-	AudioNATS CorePublisher
+	Keys map[string]LiveKitKey
 }
 
 // Join повторно проверяет маршрут при каждом ручном входе.

@@ -28,7 +28,7 @@ function notify(message = '') {
   notice.hidden = !message;
 }
 
-function logout(duringCall = false) {
+function logout() {
   session = undefined;
   list.replaceChildren();
   more.onclick = null;
@@ -37,9 +37,9 @@ function logout(duringCall = false) {
   document.querySelector('#user')!.textContent = '';
 
   lobby.hidden = profile.hidden = true;
-  welcome.hidden = duringCall;
+  welcome.hidden = false;
   notify();
-  if (!duringCall) token.focus();
+  token.focus();
 }
 
 // Последовательная отправка не допускает двойного создания встречи и двух
@@ -78,12 +78,12 @@ async function open(meeting: Meeting) {
   const connection = await api.join(meeting);
   lobby.hidden = header.hidden = true;
 
-  await enterRoom(meeting, connection, api, message => {
+  await enterRoom(meeting, connection, message => {
     header.hidden = false;
     lobby.hidden = !session;
     welcome.hidden = !!session;
     notify(message);
-  }, notify, () => logout(true));
+  }, notify);
 }
 
 const labels = {
