@@ -19,7 +19,7 @@ git apply --no-index "$root/livekit.patch"
 # These versions already have checksums in upstream go.sum.
 go mod edit -require=github.com/nats-io/nats.go@v1.53.1 -require=github.com/nats-io/nkeys@v0.4.16 -require=github.com/nats-io/nuid@v1.0.1
 mkdir pkg/top5
-cp "$root"/top5/*.go "$root"/../bridge/internal/audio/selector.go pkg/top5/
+cp "$root"/top5/*.go pkg/top5/
 cp "$root"/rtc/*.go pkg/rtc/
 export GOFLAGS="${GOFLAGS:-} -mod=readonly"
 go "$@"

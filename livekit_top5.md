@@ -43,7 +43,7 @@ Opus не декодируется, не смешивается и не пере
 
 В [livekit-go.sh](services/livekit/livekit-go.sh) закреплены `github.com/livekit/livekit-server@v1.14.1`, ревизия и контрольная сумма исходников. Скрипт работает во временном каталоге, не изменяя кэш Go. Базовые образы [Dockerfile](services/livekit/Dockerfile) закреплены по digest.
 
-[Патч](services/livekit/livekit.patch) изменяет точки запуска, комнату, участника, приём RTP и обновление SDK-токена в RoomManager. Для управляемого входа изменение прав не вызывает выпуск нового JWT, но сохраняет SDK-уведомление. Продление токена клонирует grants с запретом публикации; живые права не меняются при подписи, новый транспорт ждёт sync, старый JWT не возвращает отозванный источник. [Адаптер RTC](services/livekit/rtc/) и [маршрутизация с NATS](services/livekit/top5/) добавляются отдельными файлами. [Селектор и шкала RTP](services/bridge/internal/audio/selector.go) берутся при сборке без второй копии в Git. Патч клиентского SDK Bridge независим.
+[Патч](services/livekit/livekit.patch) изменяет точки запуска, комнату, участника, приём RTP и обновление SDK-токена в RoomManager. Для управляемого входа изменение прав не вызывает выпуск нового JWT, но сохраняет SDK-уведомление. Продление токена клонирует grants с запретом публикации; живые права не меняются при подписи, новый транспорт ждёт sync, старый JWT не возвращает отозванный источник. [Адаптер RTC](services/livekit/rtc/) и [маршрутизация с NATS](services/livekit/top5/) добавляются отдельными файлами. [Селектор и шкала RTP](services/livekit/top5/selector.go) находятся в `services/livekit/top5/` и копируются при сборке вместе с остальными файлами Top-5. Патч клиентского SDK Bridge независим.
 
 Для нового релиза:
 
@@ -54,21 +54,15 @@ Opus не декодируется, не смешивается и не пере
 ```sh
 services/livekit/livekit-go.sh test -race ./pkg/top5
 services/livekit/livekit-go.sh test -race ./pkg/rtc -run '^(TestPermission.*|TestRoomJoin|TestResumeUsesFallbackLearnedOnReconnect|TestJoinWatchdogRegistersCloseCleanup|TestJoinedState)$'
-(cd services/bridge && sh sdk-go.sh test ./internal/audio ./internal/media ./internal/control)
+(cd services/bridge && sh sdk-go.sh test ./internal/media ./internal/control)
 (cd services/api && go test ./internal/tokens ./internal/meetings ./cmd/api)
 (cd services/web && node --test test/{api,main,room,media,audio,stage}.test.mjs && npm run build)
 docker compose build livekit-origin livekit-edge
 ```
 
-[Инструкция Chromium](services/livekit/smoke/README.md) проверяет настоящий декодированный звук, стабильные идентификаторы, подписки, права, resume, полный reconnect и реальное истечение 15 с. Для каскада запустите вторую изолированную SFU с `NODE_ID=edge-1` и портами `17980`…`17982` вместо `17880`…`17882`:
+[Инструкция Chromium](services/livekit/smoke/README.md) проверяет настоящий декодированный звук, стабильные идентификаторы, подписки, права, resume, полный reconnect и реальное истечение 15 с.
 
-```sh
-(cd services/bridge && sh sdk-go.sh build -o /tmp/top5probe ./cmd/top5probe)
-/tmp/top5probe -n 12 -duration 2s
-/tmp/top5probe -n 150 -duration 5s -join-interval 45ms
-```
-
-Нужен FFmpeg с libopus. Строки JSON `begin` и `end` ограничивают окно для снятия CPU, RSS и аллокаций двух SFU и `media_pid`; не учитывайте процесс клиентов. Счётчик переполнения SFU — `livekit_audio_slot_queue_drops_total`. `window` содержит фактический приём Opus, проверенный по меткам в заполнении кодека. Подписчик с правами Recorder сверяет оригиналы; это не заменяет проверку файлов записи.
+Счётчик переполнения SFU — `livekit_audio_slot_queue_drops_total`.
 
 ## Предварительные измерения 75 + 75
 

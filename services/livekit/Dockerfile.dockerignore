@@ -3,4 +3,3 @@
 !services/livekit/livekit.patch
 !services/livekit/top5/*.go
 !services/livekit/rtc/*.go
-!services/bridge/internal/audio/selector.go
