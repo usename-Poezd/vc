@@ -20,21 +20,6 @@
       },
       "description": "Core request audio.<node_id>.grant, таймаут API 1 с, без JWT. Узел сверяет subject/node_id, встречу, user_id и текущий participant_sid реального участника; служебные identity не принимаются. issued_at <= now < expires_at, expires_at = issued_at + 15 с, UTC с точностью до секунды. Ответ — ровно байты ok после принятия или denied при отказе, без JSON и перевода строки. Повторы идемпотентны; старое разрешение не продлевает новое. Неизвестные/повторяющиеся поля, иной SID, истёкшее или будущее разрешение отклоняются. API возвращает успех только после ok; по истечении прекращаются RTP и карты, очищается очередь."
     },
-    "levels": {
-      "x-owner": "livekit-{node_id}",
-      "type": "object",
-      "additionalProperties": false,
-      "required": ["at", "active"],
-      "properties": {
-        "at": {"$ref": "common.schema.json#/$defs/timestamp"},
-        "active": {
-          "type": "object",
-          "minProperties": 1,
-          "propertyNames": {"$ref": "common.schema.json#/$defs/id"},
-          "additionalProperties": {"type": "number", "exclusiveMinimum": 0, "maximum": 1}
-        }
-      }
-    },
     "slots": {
       "x-owner": "audio-{node_id}",
       "type": "object",

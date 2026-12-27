@@ -268,7 +268,7 @@ func (s *Source) Mute(muted bool) {
 // Push borrows packet only for this call. One pooled payload copy is shared by
 // all destinations; no copy is made when this source has no enabled outputs.
 // Queue overflow drops the new packet, and stale queued packets have a TTL.
-func (s *Source) Push(packet *rtp.Packet, levelID uint8, reported float32) {
+func (s *Source) Push(packet *rtp.Packet, levelID uint8) {
 	if packet == nil || packet.PayloadType == 13 || s.closed.Load() || s.muted.Load() {
 		return
 	}
@@ -298,7 +298,7 @@ func (s *Source) Push(packet *rtp.Packet, levelID uint8, reported float32) {
 		}
 	}
 	s.started, s.ssrc, s.sequence, s.stamp = true, packet.SSRC, packet.SequenceNumber, packet.Timestamp
-	s.levels.push(s.user, packet, levelID, reported, now)
+	s.levels.push(s.user, packet, levelID, now)
 	epoch := s.epoch.Load()
 	routes := s.routes.Load()
 	s.mu.Unlock()

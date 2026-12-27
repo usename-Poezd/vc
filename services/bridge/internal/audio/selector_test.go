@@ -27,17 +27,17 @@ func withLevel(t *testing.T, level byte, id uint8) *rtp.Packet {
 func TestSelectorUsesNegotiatedLevelAndDoesNotRequireVBit(t *testing.T) {
 	var s selector
 	now := time.Time{} // All state, including timestamps, really supports zero values.
-	s.push("loud", withLevel(t, 12, 4), 4, 0, now)
-	s.push("quiet", withLevel(t, 50|0x80, 4), 4, 0, now)
-	s.push("silent", withLevel(t, 127|0x80, 4), 4, 0, now)
-	s.push("noise", withLevel(t, 66, 4), 4, 0, now)
-	s.push("", voicePacket(1, 0, 0), 0, 0, now)
-	s.push("nil", nil, 0, 0, now)
+	s.push("loud", withLevel(t, 12, 4), 4, now)
+	s.push("quiet", withLevel(t, 50|0x80, 4), 4, now)
+	s.push("silent", withLevel(t, 127|0x80, 4), 4, now)
+	s.push("noise", withLevel(t, 66, 4), 4, now)
+	s.push("", voicePacket(1, 0, 0), 0, now)
+	s.push("nil", nil, 0, now)
 	if got := s.top(now); !reflect.DeepEqual(got, []string{"loud", "quiet"}) {
 		t.Fatalf("RFC 6464 ranking: %v", got)
 	}
 	// The same extension number from another PeerConnection must not be used.
-	s.push("missing-extension", withLevel(t, 127, 2), 4, 0, now)
+	s.push("missing-extension", withLevel(t, 127, 2), 4, now)
 	if got := s.top(now); !reflect.DeepEqual(got, []string{"loud", "missing-extension", "quiet"}) {
 		t.Fatalf("negotiated ID and fallback ranking: %v", got)
 	}
@@ -56,16 +56,16 @@ func TestSelectorFallbackRejectsDTXAndComfortNoise(t *testing.T) {
 	} {
 		packet := withLevel(t, 1|0x80, 1)
 		packet.Payload = payload
-		s.push("noise", packet, 1, 0, now)
+		s.push("noise", packet, 1, now)
 		if got := s.top(now); len(got) != 0 {
 			t.Fatalf("DTX %x selected as speech: %v", payload, got)
 		}
 	}
 	packet := voicePacket(1, 960, 5)
 	packet.PayloadType = 13 // RFC 3389 CN is not Opus speech.
-	s.push("cn", packet, 0, 0, now)
+	s.push("cn", packet, 0, now)
 	packet.PayloadType = 111
-	s.push("speech", packet, 0, 0, now)
+	s.push("speech", packet, 0, now)
 	if got := s.top(now); !reflect.DeepEqual(got, []string{"speech"}) {
 		t.Fatalf("extension-free speech: %v", got)
 	}
@@ -74,21 +74,21 @@ func TestSelectorFallbackRejectsDTXAndComfortNoise(t *testing.T) {
 func TestSelectorShortPauseLongPauseRemovalAndRestart(t *testing.T) {
 	var s selector
 	now := time.Unix(10, 0)
-	s.push("speaker", voicePacket(1, 0, 1), 0, 0, now)
+	s.push("speaker", voicePacket(1, 0, 1), 0, now)
 	silence := withLevel(t, 127, 1)
-	s.push("speaker", silence, 1, 0, now.Add(20*time.Millisecond))
+	s.push("speaker", silence, 1, now.Add(20*time.Millisecond))
 	if got := s.top(now.Add(100 * time.Millisecond)); !reflect.DeepEqual(got, []string{"speaker"}) {
 		t.Fatalf("short pause lost its slot: %v", got)
 	}
 	// Continued silence is not activity, and lack of packets needs no callback.
-	s.push("speaker", silence, 1, 0, now.Add(170*time.Millisecond))
+	s.push("speaker", silence, 1, now.Add(170*time.Millisecond))
 	if got := s.top(now.Add(speechHold)); len(got) != 0 {
 		t.Fatalf("silent source stuck: %v", got)
 	}
 	if len(s.voices) != 0 {
 		t.Fatal("inactive source retained indefinitely")
 	}
-	s.push("speaker", voicePacket(2, 960, 1), 0, 0, now.Add(time.Second))
+	s.push("speaker", voicePacket(2, 960, 1), 0, now.Add(time.Second))
 	if got := s.top(now.Add(time.Second)); !reflect.DeepEqual(got, []string{"speaker"}) {
 		t.Fatalf("resumed speech was debounced: %v", got)
 	}
@@ -105,17 +105,17 @@ func TestSelectorKeepsPrimaryAndReserveOnTies(t *testing.T) {
 	level := withLevel(t, 30, 1)
 	primary := []string{"b", "c", "d", "e", "f"}
 	for _, user := range primary {
-		s.push(user, level, 1, 0, now)
+		s.push(user, level, 1, now)
 	}
 	s.top(now)
 	// Both later arrivals sort before the incumbents by ID. Waiting should
 	// neither promote the reserve into the five nor evict it on a tie.
-	s.push("a", level, 1, 0, now)
+	s.push("a", level, 1, now)
 	s.top(now)
-	s.push("0", level, 1, 0, now)
+	s.push("0", level, 1, now)
 	at := now.Add(onsetDelay)
 	for _, user := range []string{"0", "a", "b", "c", "d", "e", "f"} {
-		s.push(user, level, 1, 0, at)
+		s.push(user, level, 1, at)
 	}
 	want := []string{"b", "c", "d", "e", "f", "a"}
 	if got := s.top(at); !reflect.DeepEqual(got, want) {
@@ -132,19 +132,19 @@ func TestSelectorDistinguishesMissingRTPFromSilence(t *testing.T) {
 	now := time.Unix(1, 0)
 	level := withLevel(t, 30, 1)
 	for _, user := range []string{"a", "b", "c", "d", "e", "f"} {
-		s.push(user, level, 1, 0, now)
+		s.push(user, level, 1, now)
 	}
 	s.top(now)
 	// A single slightly louder packet must not win by aging in the queue.
-	s.push("g", withLevel(t, 29, 1), 1, 0, now)
+	s.push("g", withLevel(t, 29, 1), 1, now)
 	at := now.Add(onsetDelay)
 	for _, user := range []string{"b", "c", "d", "e", "f"} {
-		s.push(user, level, 1, 0, at)
+		s.push(user, level, 1, at)
 	}
 	if got := s.top(at); !reflect.DeepEqual(got, []string{"a", "b", "c", "d", "e", "f"}) {
 		t.Fatalf("missing RTP changed the selection: %v", got)
 	}
-	s.push("a", withLevel(t, 127, 1), 1, 0, at)
+	s.push("a", withLevel(t, 127, 1), 1, at)
 	if got := s.top(at); len(got) < slotCount || got[slotCount-1] != "f" {
 		t.Fatalf("explicit silence did not yield to speech: %v", got)
 	}
@@ -154,14 +154,14 @@ func TestSelectorRestartBeforeExpirationTickLosesPriority(t *testing.T) {
 	var s selector
 	now := time.Unix(1, 0)
 	level := withLevel(t, 30, 1)
-	s.push("a", level, 1, 0, now)
+	s.push("a", level, 1, now)
 	s.top(now)
 	for _, user := range []string{"b", "c", "d", "e", "f", "g"} {
-		s.push(user, level, 1, 0, now)
-		s.push(user, level, 1, 0, now.Add(onsetDelay))
-		s.push(user, level, 1, 0, now.Add(speechHold))
+		s.push(user, level, 1, now)
+		s.push(user, level, 1, now.Add(onsetDelay))
+		s.push(user, level, 1, now.Add(speechHold))
 	}
-	s.push("a", level, 1, 0, now.Add(speechHold))
+	s.push("a", level, 1, now.Add(speechHold))
 	if got := s.top(now.Add(speechHold)); !reflect.DeepEqual(got, []string{"b", "c", "d", "e", "f", "g"}) {
 		t.Fatalf("resumed voice inherited an expired rank: %v", got)
 	}
@@ -171,24 +171,24 @@ func TestSelectorHysteresisAndBoundedLoudOnset(t *testing.T) {
 	var s selector
 	now := time.Unix(1, 0)
 	for _, user := range []string{"a", "b", "c", "d", "e", "f"} {
-		s.push(user, withLevel(t, 35, 1), 1, 0, now)
+		s.push(user, withLevel(t, 35, 1), 1, now)
 	}
 	want := []string{"a", "b", "c", "d", "e", "f"}
 	if got := s.top(now); !reflect.DeepEqual(got, want) {
 		t.Fatalf("stable tie ordering: %v", got)
 	}
-	s.push("new", withLevel(t, 33, 1), 1, 0, now)
+	s.push("new", withLevel(t, 33, 1), 1, now)
 	if got := s.top(now); !reflect.DeepEqual(got, want) {
 		t.Fatalf("2 dB jitter evicted an incumbent: %v", got)
 	}
 	// A genuinely louder onset must enter promptly, not wait for a long dwell.
-	s.push("new", withLevel(t, 0, 1), 1, 0, now.Add(20*time.Millisecond))
+	s.push("new", withLevel(t, 0, 1), 1, now.Add(20*time.Millisecond))
 	got := s.top(now.Add(20 * time.Millisecond))
 	if len(got) != slotCount+1 || got[0] != "new" {
 		t.Fatalf("strong onset delayed: %v", got)
 	}
 	// An old callback cannot revive speech or change its level.
-	s.push("new", withLevel(t, 127, 1), 1, 0, now.Add(-time.Second))
+	s.push("new", withLevel(t, 127, 1), 1, now.Add(-time.Second))
 	if got := s.top(now.Add(20 * time.Millisecond)); got[0] != "new" {
 		t.Fatalf("late sample changed ranking: %v", got)
 	}
@@ -202,19 +202,19 @@ func TestSelectorHysteresisCannotStarveMarginallyLouderSpeech(t *testing.T) {
 	now := time.Unix(1, 0)
 	users := []string{"a", "b", "c", "d", "e", "f"}
 	for _, user := range users {
-		s.push(user, withLevel(t, 35, 1), 1, 0, now)
+		s.push(user, withLevel(t, 35, 1), 1, now)
 	}
 	s.top(now)
-	s.push("new", withLevel(t, 34, 1), 1, 0, now)
+	s.push("new", withLevel(t, 34, 1), 1, now)
 	if got := s.top(now); got[0] == "new" {
 		t.Fatalf("marginal onset bypassed hysteresis: %v", got)
 	}
 	for tick := range 6 {
 		at := now.Add(time.Duration(tick+1) * 20 * time.Millisecond)
 		for _, user := range users {
-			s.push(user, withLevel(t, 35, 1), 1, 0, at)
+			s.push(user, withLevel(t, 35, 1), 1, at)
 		}
-		s.push("new", withLevel(t, 34, 1), 1, 0, at)
+		s.push("new", withLevel(t, 34, 1), 1, at)
 		got := s.top(at)
 		if tick == 5 && got[0] != "new" {
 			t.Fatalf("incumbent bonus starved a louder source after %v: %v", onsetDelay, got)
@@ -255,7 +255,7 @@ func TestLayoutUsesSixthRankedSourceForSelf(t *testing.T) {
 		if user == "self" {
 			level = 1
 		}
-		s.push(user, withLevel(t, level, 1), 1, 0, now)
+		s.push(user, withLevel(t, level, 1), 1, now)
 	}
 	var l layout
 	l.assign(s.top(now), "self")

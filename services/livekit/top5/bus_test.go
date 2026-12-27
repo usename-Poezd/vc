@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"net/url"
 	"os"
 	"os/exec"
@@ -38,7 +37,7 @@ func busJSON(t *testing.T, value any) []byte {
 }
 
 func testGrantBus() *Bus {
-	return &Bus{node: "edge-1", grants: make(map[grantKey]*registration), rooms: make(map[string]*Levels)}
+	return &Bus{node: "edge-1", grants: make(map[grantKey]*registration)}
 }
 
 func TestGrantValidation(t *testing.T) {
@@ -175,127 +174,6 @@ func TestUnregisterWaitsForInFlightGrant(t *testing.T) {
 	}
 }
 
-func TestLevelSnapshotValidation(t *testing.T) {
-	now := time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC)
-	valid := func(at time.Time) []byte { return busJSON(t, levelSnapshot{at, map[string]float32{"alice": 0.6}}) }
-	for _, age := range []time.Duration{0, levelTTL - time.Nanosecond, -100 * time.Millisecond} {
-		if _, ok := parseLevels(valid(now.Add(-age)), now); !ok {
-			t.Fatalf("valid age %s rejected", age)
-		}
-	}
-	for _, age := range []time.Duration{levelTTL, levelTTL + time.Nanosecond, -100*time.Millisecond - time.Nanosecond} {
-		if _, ok := parseLevels(valid(now.Add(-age)), now); ok {
-			t.Fatalf("invalid age %s accepted", age)
-		}
-	}
-	for _, active := range []string{
-		`null`, `[]`, `{"alice":null}`, `{"alice":0}`, `{"alice":-0.1}`, `{"alice":1.01}`,
-		`{"alice":1e100}`, `{"alice":"0.5"}`, `{"alice":0.4,"alice":0.8}`, `{"invalid.user":0.5}`,
-	} {
-		data := []byte(fmt.Sprintf(`{"at":%q,"active":%s}`, now.Format(time.RFC3339Nano), active))
-		if _, ok := parseLevels(data, now); ok {
-			t.Fatalf("invalid active object accepted: %s", active)
-		}
-	}
-	for _, data := range []string{
-		`null`, `{}`, `{"at":"2026-12-26T12:00:00Z"}`, `{"at":"2026-12-26T12:00:00Z","active":{},"extra":1}`,
-		`{"at":"2026-12-26T12:00:00+00:00","active":{}}`,
-		`{"at":"2026-12-26T12:00:00Z","active":{},"active":{}}`,
-		`{"At":"2026-12-26T12:00:00Z","active":{}}`, string(valid(now)) + `{}`, strings.Repeat(" ", 64<<10+1),
-	} {
-		if _, ok := parseLevels([]byte(data), now); ok {
-			t.Fatal("malformed snapshot accepted")
-		}
-	}
-	if _, ok := parseLevels(busJSON(t, levelSnapshot{now, map[string]float32{}}), now); ok {
-		t.Fatal("empty snapshot violates the audio-levels contract")
-	}
-}
-
-func TestRemoteLevelsRespectBridgeOrderingClearsAndTTL(t *testing.T) {
-	b := testGrantBus()
-	l := &Levels{bus: b}
-	now := time.Now().UTC()
-	l.accept("origin-1", levelSnapshot{now, map[string]float32{"alice": 0.8}}, now)
-	l.accept("edge-2", levelSnapshot{now.Add(time.Millisecond), map[string]float32{"alice": 0.3}}, now)
-	if l.Remote("alice", "origin-1") != 0.8 || l.Remote("alice", "edge-2") != 0.3 || l.Remote("alice", "edge-1") != 0.3 {
-		t.Fatal("levels were attributed to the wrong bridge, or wildcard chose strength rather than recency")
-	}
-	if l.Remote("alice", "bridge:origin-1") != 0 || l.Remote("missing", "edge-1") != 0 {
-		t.Fatal("unknown bridge/user inherited a level")
-	}
-	l.accept("edge-2", levelSnapshot{now.Add(-time.Millisecond), map[string]float32{"alice": 0.9}}, now)
-	if l.Remote("alice", "edge-2") != 0.3 {
-		t.Fatal("older snapshot replaced a newer one")
-	}
-	l.accept("edge-2", levelSnapshot{now.Add(2 * time.Millisecond), map[string]float32{"bob": 0.6}}, now)
-	if l.Remote("alice", "edge-2") != 0 || l.Remote("alice", "edge-1") != 0.8 {
-		t.Fatal("replacement snapshot retained an absent author, or erased another bridge's author")
-	}
-	// No timer/callback is allowed to be necessary for expiry on the read path.
-	l.remote.Store(&remoteLevels{
-		byBridge:  map[string]levelSnapshot{"origin-1": {At: now.Add(-time.Second), Active: map[string]float32{"alice": 1}}},
-		anyBridge: map[string]levelReading{"alice": {at: now.Add(-time.Second), level: 1}},
-	})
-	if l.Remote("alice", "origin-1") != 0 || l.Remote("alice", "edge-1") != 0 {
-		t.Fatal("expired cached snapshot survived without new traffic")
-	}
-	l.closed.Store(true)
-	l.accept("origin-1", levelSnapshot{now, map[string]float32{"alice": 1}}, now)
-	if l.Remote("alice", "origin-1") != 0 {
-		t.Fatal("closed room retained a usable snapshot")
-	}
-}
-
-func TestLocalMeasurementsDoNotRenewThemselves(t *testing.T) {
-	l := &Levels{local: make(map[string]levelReading)}
-	l.Local("alice", 0.5)
-	l.Local("bad.user", 1)
-	l.Local("alice", float32(math.NaN()))
-	l.Local("alice", float32(math.Inf(1)))
-	l.Local("alice", -1)
-	l.Local("alice", 2)
-	now := time.Now().UTC()
-	first := l.snapshot(now)
-	if len(first.Active) != 1 || first.Active["alice"] != 0.5 || first.At.After(now) {
-		t.Fatal("local level validation or measurement timestamp failed")
-	}
-	next := l.snapshot(now.Add(200 * time.Millisecond))
-	if !next.At.Equal(first.At) || next.Active["alice"] != 0.5 {
-		t.Fatal("publishing renewed a measurement without an RTC update")
-	}
-	if snap := l.snapshot(first.At.Add(levelTTL)); len(snap.Active) != 0 {
-		t.Fatal("stale local measurement was republished beyond its TTL")
-	}
-	l.Local("alice", 0.8)
-	l.Local("alice", 0)
-	if snap := l.snapshot(time.Now()); len(snap.Active) != 0 {
-		t.Fatal("explicit silence retained an active measurement")
-	}
-	l.closed.Store(true)
-	l.Local("alice", 1)
-	if len(l.local) != 0 {
-		t.Fatal("closed room accepted local levels")
-	}
-}
-
-func TestLevelsDoNotCrossRoomOrTrustOwnReports(t *testing.T) {
-	b := testGrantBus()
-	l := &Levels{bus: b}
-	b.rooms["meeting"] = l
-	data := busJSON(t, levelSnapshot{time.Now().UTC(), map[string]float32{"alice": 0.8}})
-	for _, subject := range []string{"audio-levels.edge-1.meeting", "audio-levels.origin-1.other", "audio-levels.origin-1.meeting.extra", "other.origin-1.meeting"} {
-		b.handleLevels(&nats.Msg{Subject: subject, Data: data})
-	}
-	if l.Remote("alice", "origin-1") != 0 {
-		t.Fatal("unrelated or local snapshot was accepted")
-	}
-	b.handleLevels(&nats.Msg{Subject: "audio-levels.origin-1.meeting", Data: data})
-	if l.Remote("alice", "origin-1") != 0.8 {
-		t.Fatal("the intended remote room did not receive its snapshot")
-	}
-}
-
 func TestConnectRejectsInvalidConfiguration(t *testing.T) {
 	for _, c := range []struct{ node, endpoint, password, ca string }{
 		{"edge.*", "nats://127.0.0.1:4222", "secret", ""},
@@ -336,13 +214,13 @@ func startGrantNATS(t *testing.T, port string) (string, func()) {
 authorization {
   users: [
     {user: "audio-edge-1", password: "secret", permissions: {
-      publish: {allow: ["audio-levels.edge-1.*"]}
-      subscribe: {allow: ["audio.edge-1.grant", "audio-levels.*.*"]}
+      publish: {allow: ["permissions.edge-1.sync"]}
+      subscribe: {allow: ["audio.edge-1.grant", "permissions.edge-1.set", "_INBOX.permissions.edge-1.>"]}
       allow_responses: {max: 1, expires: "1s"}
     }},
     {user: "api", password: "secret", permissions: {
-      publish: {allow: ["audio.edge-1.grant", "audio-levels.origin-1.*"]}
-      subscribe: {allow: ["_INBOX.api.>", "audio-levels.edge-1.*"]}
+      publish: {allow: ["audio.edge-1.grant", "permissions.edge-1.set", "_INBOX.permissions.edge-1.>"]}
+      subscribe: {allow: ["_INBOX.api.>", "permissions.edge-1.sync"]}
     }}
   ]
 }
@@ -421,7 +299,7 @@ func drainGrantBus(t *testing.T, sender *nats.Conn, b *Bus) {
 	awaitBus(t, done)
 }
 
-func TestBusNATSGrantsAndBackgroundLevels(t *testing.T) {
+func TestBusNATSGrants(t *testing.T) {
 	endpoint, _ := startGrantNATS(t, "-1")
 	b, err := Connect("edge-1", endpoint, "secret", "")
 	if err != nil {
@@ -457,54 +335,6 @@ func TestBusNATSGrantsAndBackgroundLevels(t *testing.T) {
 	if got := grantResponse(t, api, data); got != "denied" {
 		t.Fatalf("unregistered request response = %q", got)
 	}
-
-	sub, err := api.SubscribeSync("audio-levels.edge-1.meeting")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sub.Unsubscribe()
-	if err := api.FlushTimeout(time.Second); err != nil {
-		t.Fatal(err)
-	}
-	levels := b.Levels("meeting")
-	levels.Local("local", 0.7)
-	msg, err := sub.NextMsg(time.Second)
-	if err != nil {
-		t.Fatal(err)
-	}
-	snapshot, ok := parseLevels(msg.Data, time.Now())
-	if !ok || snapshot.Active["local"] != 0.7 {
-		t.Fatalf("background did not publish the measured local level: %s", msg.Data)
-	}
-	if err := api.Publish("audio-levels.origin-1.meeting", busJSON(t, levelSnapshot{time.Now().UTC(), map[string]float32{"remote": 0.8}})); err != nil {
-		t.Fatal(err)
-	}
-	drainGrantBus(t, api, b)
-	if levels.Remote("remote", "origin-1") != 0.8 {
-		t.Fatal("remote level did not cross the broker")
-	}
-	levels.Close()
-	if levels.Remote("remote", "origin-1") != 0 {
-		t.Fatal("closed room retained its remote level")
-	}
-	replacement := b.Levels("meeting")
-	defer replacement.Close()
-	if replacement.Remote("remote", "origin-1") != 0 {
-		t.Fatal("a new room inherited an old room's cached measurement")
-	}
-	third := b.Levels("meeting")
-	defer third.Close()
-	replacement.Close()
-	if third == replacement || third.closed.Load() {
-		t.Fatal("a recreated room shared its retired Levels instance")
-	}
-	if err := api.Publish("audio-levels.origin-1.meeting", busJSON(t, levelSnapshot{time.Now().UTC(), map[string]float32{"remote": 0.6}})); err != nil {
-		t.Fatal(err)
-	}
-	drainGrantBus(t, api, b)
-	if third.Remote("remote", "origin-1") != 0.6 {
-		t.Fatal("old Close detached the replacement room's levels")
-	}
 }
 
 func TestBusReconnectDropsBufferedPublications(t *testing.T) {
@@ -519,7 +349,7 @@ func TestBusReconnectDropsBufferedPublications(t *testing.T) {
 	b.nc.SetReconnectHandler(func(*nats.Conn) { reconnected <- struct{}{} })
 	stop()
 	awaitBus(t, disconnected)
-	if err := b.nc.Publish("audio-levels.edge-1.meeting", []byte(`{"stale":true}`)); !errors.Is(err, nats.ErrReconnectBufExceeded) {
+	if err := b.nc.Publish("permissions.edge-1.sync", []byte(`{"stale":true}`)); !errors.Is(err, nats.ErrReconnectBufExceeded) {
 		t.Fatalf("disconnected publication was buffered: %v", err)
 	}
 	u, err := url.Parse(endpoint)

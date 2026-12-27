@@ -4,8 +4,6 @@ import (
 	"os"
 	"strings"
 	"sync"
-	"sync/atomic"
-	"time"
 
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/pion/sdp/v3"
@@ -33,7 +31,6 @@ func StartAudioSlots() (func(), error) {
 type slotRoom struct {
 	name   string
 	router *top5.Room
-	levels *top5.Levels
 	inputs sync.Map // types.MediaTrack -> *top5.Source; publications can reuse a SID
 }
 
@@ -41,12 +38,11 @@ func newSlotRoom(name string) *slotRoom {
 	if slotBus == nil || !top5.ValidID(name) {
 		return nil
 	}
-	return &slotRoom{name: name, router: top5.NewRoom(), levels: slotBus.Levels(name)}
+	return &slotRoom{name: name, router: top5.NewRoom()}
 }
 
 func (r *slotRoom) close() {
 	r.router.Close()
-	r.levels.Close()
 }
 
 // Colons are reserved by the API, not supplied by a publishing client.
@@ -80,11 +76,9 @@ func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
 		return
 	}
 	var levelID uint8
-	if !remote {
-		for _, ext := range wr.HeaderExtensions() {
-			if ext.URI == sdp.AudioLevelURI {
-				levelID = uint8(ext.ID)
-			}
+	for _, ext := range wr.HeaderExtensions() {
+		if ext.URI == sdp.AudioLevelURI {
+			levelID = uint8(ext.ID)
 		}
 	}
 	src := r.router.AddSource(user, !remote, func(self string) bool {
@@ -92,23 +86,11 @@ func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
 	})
 	r.inputs.Store(track, src)
 	r.update(track)
-	var last atomic.Int64
 	tap := func(pkt *buffer.ExtPacket) {
 		if pkt.IsOutOfOrder || track.IsMuted() || p.IsClosed() {
 			return
 		}
-		var reported float32
-		if remote {
-			reported = r.levels.Remote(user, edge)
-		} else if prev := last.Load(); pkt.Arrival-prev >= int64(100*time.Millisecond) && last.CompareAndSwap(prev, pkt.Arrival) {
-			level, active := wr.GetAudioLevel()
-			if active {
-				r.levels.Local(user, float32(level))
-			} else {
-				r.levels.Local(user, 0)
-			}
-		}
-		src.Push(pkt.Packet, levelID, reported)
+		src.Push(pkt.Packet, levelID)
 	}
 	wr.AudioTap.Store(&tap)
 	detach := func(bool) {

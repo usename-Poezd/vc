@@ -88,6 +88,56 @@ func routerAwaitMap(t *testing.T, maps <-chan [slotCount]string, wanted [slotCou
 	}
 }
 
+func TestRouterUsesPacketAudioLevelForLocalAndBridgeSources(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		local bool
+	}{
+		{name: "local", local: true},
+		{name: "bridge", local: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := routerTestRoom(t)
+			output := make(chan routerOutput, 4)
+			maps := make(chan [slotCount]string, 16)
+			listener := r.AddListener("listener", routerCapture(output), func(users [slotCount]string) { maps <- users })
+			routerGrant(t, listener)
+			routerEnableAll(listener)
+
+			source := r.AddSource("speaker", tc.local, nil)
+			quiet := routerPacket(1, 1, 'q')
+			if err := quiet.SetExtension(4, []byte{127 | 0x80}); err != nil {
+				t.Fatal(err)
+			}
+			source.Push(quiet, 4)
+
+			// A silent extension with an unnegotiated ID must not suppress
+			// the Opus fallback, for either a local or a bridge source.
+			for _, user := range []string{"a", "b", "c", "d", "e"} {
+				fallback := r.AddSource(user, tc.local, nil)
+				fallback.Push(quiet, 5)
+			}
+			routerTick(r, time.Now())
+			routerAwaitMap(t, maps, [slotCount]string{"a", "b", "c", "d", "e"})
+
+			active := routerPacket(2, 1, 'a')
+			if err := active.SetExtension(4, []byte{12}); err != nil {
+				t.Fatal(err)
+			}
+			source.Push(active, 4)
+			routerTick(r, time.Now())
+			routerAwaitMap(t, maps, [slotCount]string{"a", "b", "c", "d", "speaker"})
+
+			active.SequenceNumber++
+			active.Timestamp += 960
+			source.Push(active, 4)
+			if got := routerReceive(t, output); got.index != slotCount-1 || got.packet.Payload[2] != 'a' {
+				t.Fatalf("active packet was not routed to the speaker slot: %+v", got)
+			}
+		})
+	}
+}
+
 func TestRouterIngressDuringRankingRetainsSlot(t *testing.T) {
 	r := routerTestRoom(t)
 	out := make(chan routerOutput, 1)
@@ -96,9 +146,9 @@ func TestRouterIngressDuringRankingRetainsSlot(t *testing.T) {
 	l.Enable(0, true)
 	src := r.AddSource("alice", true, nil)
 	tick := time.Now().Add(-time.Millisecond)
-	src.Push(routerPacket(1, 123, 1), 0, 0)
+	src.Push(routerPacket(1, 123, 1), 0)
 	routerTick(r, tick)
-	src.Push(routerPacket(2, 123, 2), 0, 0)
+	src.Push(routerPacket(2, 123, 2), 0)
 	if got := routerReceive(t, out); got.index != 0 || got.packet.Payload[2] != 2 {
 		t.Fatal("fresh microphone displaced at the tick boundary")
 	}
@@ -113,20 +163,20 @@ func TestRouterSixAuthorsSelfExclusionDisabledAndSlotStability(t *testing.T) {
 	var sources [6]*Source
 	for i := range sources {
 		sources[i] = r.AddSource(string(rune('a'+i)), true, nil)
-		sources[i].Push(routerPacket(1, uint32(i+1), byte('a'+i)), 0, 0)
+		sources[i].Push(routerPacket(1, uint32(i+1), byte('a'+i)), 0)
 	}
 	routerTick(r, time.Now())
 	wanted := [slotCount]string{"b", "c", "d", "e", "f"}
 	routerAwaitMap(t, maps, wanted)
 	for i, source := range sources {
-		source.Push(routerPacket(2, uint32(i+1), byte('a'+i)), 0, 0)
+		source.Push(routerPacket(2, uint32(i+1), byte('a'+i)), 0)
 	}
 	if len(output) != 0 {
 		t.Fatal("disabled slots forwarded audio")
 	}
 	routerEnableAll(l)
 	for i, source := range sources {
-		source.Push(routerPacket(3, uint32(i+1), byte('a'+i)), 0, 0)
+		source.Push(routerPacket(3, uint32(i+1), byte('a'+i)), 0)
 	}
 	for range slotCount {
 		got := routerReceive(t, output)
@@ -164,7 +214,7 @@ func TestRouterPermissionsUseReserveBeyondSixAndRecheckBeforeWrite(t *testing.T)
 	for i := range sources {
 		i := i
 		sources[i] = r.AddSource(string(rune('a'+i)), true, func(string) bool { return i >= 4 && !denied.Load() })
-		sources[i].Push(routerPacket(1, uint32(i+1), byte('a'+i)), 0, 0)
+		sources[i].Push(routerPacket(1, uint32(i+1), byte('a'+i)), 0)
 	}
 	routerTick(r, time.Now())
 	wanted := [slotCount]string{"e", "f", "g", "h", "i"}
@@ -172,7 +222,7 @@ func TestRouterPermissionsUseReserveBeyondSixAndRecheckBeforeWrite(t *testing.T)
 		t.Fatalf("restricted ranking did not reach reserve: %v", got)
 	}
 	for i, source := range sources {
-		source.Push(routerPacket(2, uint32(i+1), byte('a'+i)), 0, 0)
+		source.Push(routerPacket(2, uint32(i+1), byte('a'+i)), 0)
 	}
 	for range slotCount {
 		got := routerReceive(t, output)
@@ -183,14 +233,14 @@ func TestRouterPermissionsUseReserveBeyondSixAndRecheckBeforeWrite(t *testing.T)
 	denied.Store(true)
 	// Deliberately do not announce the change: the final send guard is mandatory.
 	for i, source := range sources {
-		source.Push(routerPacket(3, uint32(i+1), byte('a'+i)), 0, 0)
+		source.Push(routerPacket(3, uint32(i+1), byte('a'+i)), 0)
 	}
 	// A sentinel on another allowed source establishes that all preceding queue
 	// entries have been consumed; no timing-based assertion of silence is needed.
 	sentinel := r.AddSource("sentinel", true, nil)
-	sentinel.Push(routerPacket(1, 100, 's'), 0, 0)
+	sentinel.Push(routerPacket(1, 100, 's'), 0)
 	r.PermissionsChanged()
-	sentinel.Push(routerPacket(2, 100, 's'), 0, 0)
+	sentinel.Push(routerPacket(2, 100, 's'), 0)
 	got := routerReceive(t, output)
 	if got.packet.Payload[2] != 's' {
 		t.Fatalf("revoked audio was sent: %v", got.packet.Payload)
@@ -207,28 +257,28 @@ func TestRouterDuplicatesPreferLocalAndRetireReplacedPublication(t *testing.T) {
 	routerGrant(t, l)
 	routerEnableAll(l)
 	bridge := r.AddSource("author", false, nil)
-	bridge.Push(routerPacket(1, 10, 'b'), 0, 0)
+	bridge.Push(routerPacket(1, 10, 'b'), 0)
 	local := r.AddSource("author", true, nil)
-	local.Push(routerPacket(1, 10, 'l'), 0, 0)
+	local.Push(routerPacket(1, 10, 'l'), 0)
 	routerTick(r, time.Now())
-	bridge.Push(routerPacket(2, 10, 'b'), 0, 0)
-	local.Push(routerPacket(2, 10, 'l'), 0, 0)
+	bridge.Push(routerPacket(2, 10, 'b'), 0)
+	local.Push(routerPacket(2, 10, 'l'), 0)
 	if got := routerReceive(t, output); got.packet.Payload[2] != 'l' {
 		t.Fatalf("bridge duplicate won over local: %v", got.packet.Payload)
 	}
 	// A new publication may reuse SSRC and restart sequence numbers. It has a
 	// distinct timeline identity; the old publication cannot return afterwards.
 	replacement := r.AddSource("author", true, nil)
-	replacement.Push(routerPacket(1, 10, 'n'), 0, 0)
+	replacement.Push(routerPacket(1, 10, 'n'), 0)
 	routerTick(r, time.Now())
-	local.Push(routerPacket(3, 10, 'l'), 0, 0)
-	replacement.Push(routerPacket(2, 10, 'n'), 0, 0)
+	local.Push(routerPacket(3, 10, 'l'), 0)
+	replacement.Push(routerPacket(2, 10, 'n'), 0)
 	if got := routerReceive(t, output); got.packet.Payload[2] != 'n' {
 		t.Fatalf("replaced publication returned: %v", got.packet.Payload)
 	}
 	replacement.Close()
-	local.Push(routerPacket(4, 10, 'l'), 0, 0)
-	bridge.Push(routerPacket(3, 10, 'b'), 0, 0)
+	local.Push(routerPacket(4, 10, 'l'), 0)
+	bridge.Push(routerPacket(3, 10, 'b'), 0)
 	if got := routerReceive(t, output); got.packet.Payload[2] != 'b' {
 		t.Fatalf("duplicate fallback used retired local source: %v", got.packet.Payload)
 	}
@@ -255,9 +305,9 @@ func TestRouterSlowReceiverBoundedQueueDoesNotBlockRTPOrOtherListeners(t *testin
 		routerEnableAll(l)
 	}
 	source := r.AddSource("author", true, nil)
-	source.Push(routerPacket(1, 1, 'a'), 0, 0)
+	source.Push(routerPacket(1, 1, 'a'), 0)
 	routerTick(r, time.Now())
-	source.Push(routerPacket(2, 1, 'a'), 0, 0)
+	source.Push(routerPacket(2, 1, 'a'), 0)
 	select {
 	case <-blocked:
 	case <-time.After(2 * time.Second):
@@ -267,7 +317,7 @@ func TestRouterSlowReceiverBoundedQueueDoesNotBlockRTPOrOtherListeners(t *testin
 	finished := make(chan struct{})
 	go func() {
 		for sequence := uint16(3); sequence < 200; sequence++ {
-			source.Push(routerPacket(sequence, 1, 'a'), 0, 0)
+			source.Push(routerPacket(sequence, 1, 'a'), 0)
 		}
 		close(finished)
 	}()
@@ -311,21 +361,21 @@ func TestRouterOwnsBorrowedPayloadAndInvalidatesQueuedGenerations(t *testing.T) 
 	routerGrant(t, l)
 	routerEnableAll(l)
 	source := r.AddSource("author", true, nil)
-	source.Push(routerPacket(1, 1, 'a'), 0, 0)
+	source.Push(routerPacket(1, 1, 'a'), 0)
 	routerTick(r, time.Now())
 	borrowed := routerPacket(2, 1, 'a')
-	source.Push(borrowed, 0, 0)
+	source.Push(borrowed, 0)
 	select {
 	case <-entered:
 	case <-time.After(2 * time.Second):
 		t.Fatal("write did not start")
 	}
 	borrowed.Payload[2] = 'x'
-	source.Push(routerPacket(3, 1, 'o'), 0, 0)
+	source.Push(routerPacket(3, 1, 'o'), 0)
 	// Disable/re-enable cannot revive a packet queued under the old generation.
 	l.Enable(0, false)
 	l.Enable(0, true)
-	source.Push(routerPacket(4, 1, 'n'), 0, 0)
+	source.Push(routerPacket(4, 1, 'n'), 0)
 	once.Do(func() { close(release) })
 	if got := routerReceive(t, output); got.packet.Payload[2] != 'a' {
 		t.Fatalf("borrowed payload changed after Push: %v", got.packet.Payload)
@@ -357,9 +407,9 @@ func TestRouterMapCallbackCannotBlockRTP(t *testing.T) {
 		t.Fatal("map callback did not start")
 	}
 	source := r.AddSource("author", true, nil)
-	source.Push(routerPacket(1, 1, 'a'), 0, 0)
+	source.Push(routerPacket(1, 1, 'a'), 0)
 	routerTick(r, time.Now())
-	source.Push(routerPacket(2, 1, 'a'), 0, 0)
+	source.Push(routerPacket(2, 1, 'a'), 0)
 	if got := routerReceive(t, output); got.packet.Payload[2] != 'a' {
 		t.Fatal("map callback blocked RTP")
 	}
@@ -540,7 +590,7 @@ func TestRouterTickerEvictsWithoutNewPacketsAndClosedRoomStaysClosed(t *testing.
 	l := r.AddListener("listener", nil, func(users [slotCount]string) { maps <- users })
 	routerGrant(t, l)
 	source := r.AddSource("author", true, nil)
-	source.Push(routerPacket(1, 1, 'a'), 0, 0)
+	source.Push(routerPacket(1, 1, 'a'), 0)
 	routerAwaitMap(t, maps, [slotCount]string{"author"})
 	routerAwaitMap(t, maps, [slotCount]string{})
 	r.Close()
@@ -549,7 +599,7 @@ func TestRouterTickerEvictsWithoutNewPacketsAndClosedRoomStaysClosed(t *testing.
 		t.Fatal("closed room accepted grant")
 	}
 	late := r.AddSource("late", true, nil)
-	late.Push(routerPacket(1, 1, 'x'), 0, 0)
+	late.Push(routerPacket(1, 1, 'x'), 0)
 	late.Close()
 	lateListener := r.AddListener("late", nil, nil)
 	lateListener.Refresh()

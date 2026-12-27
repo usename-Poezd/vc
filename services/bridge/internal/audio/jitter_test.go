@@ -66,7 +66,7 @@ func runJitter(t *testing.T, n int, shuffled bool) {
 			for ; p.pending > 0; p.pending-- {
 				p.packet.SequenceNumber++
 				p.packet.Timestamp += 960
-				sel.push(p.user, p.packet, 1, 0, now)
+				sel.push(p.user, p.packet, 1, now)
 				if !slices.Contains(top, p.user) {
 					continue
 				}

@@ -32,15 +32,15 @@ type voice struct {
 // strength keep the primary five ahead of the reserve, then prefer the reserve
 // to outsiders. Otherwise a tie at rank six changes almost every listener's map.
 // Six candidates let a five-slot recipient exclude its own microphone.
-// Prefer per-packet RFC 6464 to the SFU's quantized active speaker estimate.
-// Without either, assign equal priority to non-DTX frames.
+// Use per-packet RFC 6464 levels when present; otherwise assign equal priority
+// to non-DTX frames.
 // This is an encoded-frame heuristic, not a substitute for decoded-signal VAD.
 // A zero value is ready for use.
 type selector struct {
 	voices map[string]*voice
 }
 
-func (s *selector) push(user string, packet *rtp.Packet, levelID uint8, reported float32, now time.Time) {
+func (s *selector) push(user string, packet *rtp.Packet, levelID uint8, now time.Time) {
 	if user == "" || packet == nil || packet.PayloadType == 13 {
 		return
 	}
@@ -49,11 +49,6 @@ func (s *selector) push(user string, packet *rtp.Packet, levelID uint8, reported
 		return
 	}
 	strength := float64(87) // Missing level: equivalent to -40 dBov, not full scale.
-	if reported > 0 {
-		// LiveKit rounds active levels up to multiples of 1/8. Prioritize
-		// measured voices, but do not gate the onset on a delayed level event.
-		strength = 95 + 32*float64(reported)
-	}
 	if levelID != 0 {
 		if ext := packet.GetExtension(levelID); len(ext) == 1 {
 			level := ext[0] & 0x7f

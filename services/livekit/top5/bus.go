@@ -8,17 +8,12 @@ import (
 	"net/url"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/nats-io/nats.go"
 )
 
-const (
-	levelTTL      = 500 * time.Millisecond
-	levelInterval = 100 * time.Millisecond
-	grantLifetime = 15 * time.Second
-)
+const grantLifetime = 15 * time.Second
 
 type grantKey struct{ meeting, user string }
 
@@ -31,9 +26,9 @@ type registration struct {
 	granted bool
 }
 
-// Bus uses the Audio account: only this node's grants and level publications,
-// all nodes' level subscriptions, and one ACL-authorized response per request.
-// Neither grants nor measurements are buffered through a reconnect.
+// Bus uses the Audio account for this node's grants and permission sessions,
+// with one ACL-authorized response per request. Messages are not buffered
+// through a reconnect.
 type Bus struct {
 	nc   *nats.Conn
 	node string
@@ -95,9 +90,8 @@ func Connect(node, endpoint, password, ca string) (*Bus, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := &Bus{nc: nc, node: node, grants: make(map[grantKey]*registration), rooms: make(map[string]*Levels)}
+	b := &Bus{nc: nc, node: node, grants: make(map[grantKey]*registration)}
 	if _, err = nc.Subscribe("audio."+node+".grant", b.handleGrant); err == nil {
-		_, err = nc.Subscribe("audio-levels.*.*", b.handleLevels)
 	}
 	if err == nil {
 		err = nc.FlushTimeout(2 * time.Second)
@@ -156,14 +150,12 @@ func (b *Bus) Close() {
 		return
 	}
 	b.closed = true
-	grants, rooms := b.grants, b.rooms
-	b.grants, b.rooms = nil, nil
+	grants, permissions := b.grants, b.permissions
+	b.grants, b.permissions = nil, nil
 	b.mu.Unlock()
 	for _, r := range grants {
 		r.disable()
 	}
-	for _, l := range rooms {
-		l.Close()
 	}
 	if b.nc != nil {
 		b.nc.Close()
@@ -255,245 +247,4 @@ func (b *Bus) handleGrant(msg *nats.Msg) {
 		response = []byte("ok")
 	}
 	_ = msg.Respond(response)
-}
-
-type levelSnapshot struct {
-	At     time.Time          `json:"at"`
-	Active map[string]float32 `json:"active"`
-}
-
-type levelReading struct {
-	at    time.Time
-	level float32
-}
-
-type remoteLevels struct {
-	byBridge  map[string]levelSnapshot
-	anyBridge map[string]levelReading
-}
-
-// Levels publishes only local measurements. Remote is a lock-free lookup and
-// checks TTL itself, so a stopped publisher cannot leave a sticky cached level.
-// A level is not RTP activity: callers must still require live source packets.
-type Levels struct {
-	bus           *Bus
-	meeting       string
-	closed        atomic.Bool
-	done, stopped chan struct{}
-	localMu       sync.Mutex
-	local         map[string]levelReading
-	remoteMu      sync.Mutex
-	remote        atomic.Pointer[remoteLevels]
-}
-
-func (b *Bus) Levels(meeting string) *Levels {
-	b.mu.Lock()
-	if b.closed || !ValidID(meeting) {
-		b.mu.Unlock()
-		l := new(Levels)
-		l.closed.Store(true)
-		return l
-	}
-	l := &Levels{bus: b, meeting: meeting, done: make(chan struct{}), stopped: make(chan struct{}), local: make(map[string]levelReading)}
-	old := b.rooms[meeting]
-	b.rooms[meeting] = l
-	b.workers.Add(1)
-	go l.run()
-	b.mu.Unlock()
-	if old != nil {
-		old.Close()
-	}
-	return l
-}
-
-func (l *Levels) Close() {
-	if l.closed.CompareAndSwap(false, true) {
-		close(l.done)
-		l.bus.mu.Lock()
-		if l.bus.rooms[l.meeting] == l {
-			delete(l.bus.rooms, l.meeting)
-		}
-		l.bus.mu.Unlock()
-		l.localMu.Lock()
-		l.local = nil
-		l.localMu.Unlock()
-		l.remoteMu.Lock()
-		l.remote.Store(nil)
-		l.remoteMu.Unlock()
-	}
-	if l.stopped != nil {
-		<-l.stopped
-	}
-}
-
-func (l *Levels) Local(user string, level float32) {
-	if l.closed.Load() || !ValidID(user) || !(level >= 0 && level <= 1) {
-		return
-	}
-	l.localMu.Lock()
-	defer l.localMu.Unlock()
-	if l.closed.Load() {
-		return
-	}
-	if level == 0 {
-		delete(l.local, user)
-	} else {
-		l.local[user] = levelReading{time.Now().UTC(), level}
-	}
-}
-
-func (l *Levels) Remote(user, bridge string) float32 {
-	if l.closed.Load() {
-		return 0
-	}
-	state := l.remote.Load()
-	if state == nil {
-		return 0
-	}
-	// On an Edge, its own Bridge also carries Origin and other Edges.
-	if bridge == l.bus.node {
-		r := state.anyBridge[user]
-		if time.Since(r.at) < levelTTL {
-			return r.level
-		}
-		return 0
-	}
-	snap := state.byBridge[bridge]
-	if time.Since(snap.At) < levelTTL {
-		return snap.Active[user]
-	}
-	return 0
-}
-
-func (l *Levels) snapshot(now time.Time) levelSnapshot {
-	snap := levelSnapshot{At: now.UTC(), Active: make(map[string]float32)}
-	l.localMu.Lock()
-	defer l.localMu.Unlock()
-	for user, r := range l.local {
-		if now.Sub(r.at) >= levelTTL {
-			delete(l.local, user)
-			continue
-		}
-		snap.Active[user] = r.level
-		// Republishing must not renew an old measurement's TTL.
-		if r.at.Before(snap.At) {
-			snap.At = r.at
-		}
-	}
-	return snap
-}
-
-func (l *Levels) run() {
-	defer l.bus.workers.Done()
-	defer close(l.stopped)
-	tick := time.NewTicker(levelInterval)
-	defer tick.Stop()
-	for {
-		select {
-		case <-l.done:
-			return
-		case <-tick.C:
-			l.bus.mu.Lock()
-			current := l.bus.rooms[l.meeting] == l
-			l.bus.mu.Unlock()
-			if !current || !l.bus.nc.IsConnected() {
-				continue
-			}
-			snapshot := l.snapshot(time.Now())
-			if len(snapshot.Active) == 0 {
-				continue
-			}
-			data, err := json.Marshal(snapshot)
-			if err == nil {
-				_ = l.bus.nc.Publish("audio-levels."+l.bus.node+"."+l.meeting, data)
-			}
-		}
-	}
-}
-
-func parseLevels(data []byte, now time.Time) (levelSnapshot, bool) {
-	var snap levelSnapshot
-	var at string
-	var active json.RawMessage
-	if len(data) > 64<<10 || !busObject(data, map[string]any{"at": &at, "active": &active}) || !strings.HasSuffix(at, "Z") {
-		return snap, false
-	}
-	var err error
-	snap.At, err = time.Parse(time.RFC3339Nano, at)
-	if err != nil || snap.At.After(now.Add(100*time.Millisecond)) || now.Sub(snap.At) >= levelTTL {
-		return snap, false
-	}
-	d := json.NewDecoder(bytes.NewReader(active))
-	if token, err := d.Token(); err != nil || token != json.Delim('{') {
-		return snap, false
-	}
-	snap.Active = make(map[string]float32)
-	for d.More() {
-		token, err := d.Token()
-		user, ok := token.(string)
-		if err != nil || !ok || !ValidID(user) {
-			return snap, false
-		}
-		if _, exists := snap.Active[user]; exists {
-			return snap, false
-		}
-		var level *float32
-		if d.Decode(&level) != nil || level == nil || !(*level > 0 && *level <= 1) {
-			return snap, false
-		}
-		snap.Active[user] = *level
-	}
-	token, err := d.Token()
-	return snap, len(snap.Active) > 0 && err == nil && token == json.Delim('}') && d.Decode(new(any)) == io.EOF
-}
-
-func (b *Bus) handleLevels(msg *nats.Msg) {
-	rest, ok := strings.CutPrefix(msg.Subject, "audio-levels.")
-	if !ok {
-		return
-	}
-	node, meeting, ok := strings.Cut(rest, ".")
-	if !ok || !ValidID(node) || !ValidID(meeting) || node == b.node {
-		return
-	}
-	b.mu.Lock()
-	l := b.rooms[meeting]
-	b.mu.Unlock()
-	if l == nil || l.closed.Load() {
-		return
-	}
-	now := time.Now()
-	snap, ok := parseLevels(msg.Data, now)
-	if ok {
-		l.accept(node, snap, now)
-	}
-}
-
-func (l *Levels) accept(node string, snap levelSnapshot, now time.Time) {
-	l.remoteMu.Lock()
-	defer l.remoteMu.Unlock()
-	if l.closed.Load() {
-		return
-	}
-	old := l.remote.Load()
-	if old != nil && !snap.At.After(old.byBridge[node].At) {
-		return
-	}
-	state := &remoteLevels{byBridge: make(map[string]levelSnapshot), anyBridge: make(map[string]levelReading)}
-	if old != nil {
-		for bridge, previous := range old.byBridge {
-			if bridge != node && now.Sub(previous.At) < levelTTL {
-				state.byBridge[bridge] = previous
-			}
-		}
-	}
-	state.byBridge[node] = snap
-	for _, s := range state.byBridge {
-		for user, level := range s.Active {
-			if r, ok := state.anyBridge[user]; !ok || s.At.After(r.at) || s.At.Equal(r.at) && level > r.level {
-				state.anyBridge[user] = levelReading{s.At, level}
-			}
-		}
-	}
-	l.remote.Store(state)
 }
