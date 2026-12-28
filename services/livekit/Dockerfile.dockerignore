@@ -3,3 +3,5 @@
 !services/livekit/livekit.patch
 !services/livekit/top5/*.go
 !services/livekit/rtc/*.go
+!services/livekit/service/*.go
+!services/livekit/sfu/**/*.go

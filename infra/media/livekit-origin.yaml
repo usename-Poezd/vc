@@ -5,9 +5,8 @@ prometheus:
   port: 6789
 rtc:
   tcp_port: 7881
-  udp_port: 7882
-  port_range_start: 0
-  port_range_end: 0
+  port_range_start: 50000
+  port_range_end: 50255
   use_external_ip: false
   # В локальном bridge TURN и SFU используют один netns: relay с адресом
   # 127.0.0.1 доступен SFU напрямую, без Docker NAT hairpin.

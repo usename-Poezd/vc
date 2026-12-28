@@ -48,12 +48,14 @@ func (r *slotRoom) close() {
 }
 
 // Colons are reserved by the API, not supplied by a publishing client.
+func isBridgeIdentity(id string) bool {
+	edge, ok := strings.CutPrefix(id, "bridge:")
+	return ok && top5.ValidID(edge)
+}
+
 func slotService(p types.LocalParticipant) bool {
 	id := string(p.Identity())
-	if edge, ok := strings.CutPrefix(id, "bridge:"); ok {
-		return top5.ValidID(edge)
-	}
-	return p.IsRecorder() && strings.HasPrefix(id, "recorder:")
+	return isBridgeIdentity(id) || p.IsRecorder() && strings.HasPrefix(id, "recorder:")
 }
 
 func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
@@ -61,8 +63,8 @@ func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
 		return
 	}
 	user := string(p.Identity())
-	edge, remote := strings.CutPrefix(user, "bridge:")
-	if remote && top5.ValidID(edge) {
+	remote := isBridgeIdentity(user)
+	if remote {
 		user = track.Name()
 	}
 	if !top5.ValidID(user) {

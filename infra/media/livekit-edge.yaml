@@ -4,9 +4,8 @@ prometheus:
   port: 6790
 rtc:
   tcp_port: 7981
-  udp_port: 7982
-  port_range_start: 0
-  port_range_end: 0
+  port_range_start: 51000
+  port_range_end: 51255
   use_external_ip: false
   enable_loopback_candidate: true
   advertise_internal_ip: true

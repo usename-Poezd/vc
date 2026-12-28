@@ -25,14 +25,15 @@ nats-server -a 127.0.0.1 -p 14222
 
 Start two separate SFU processes in separate terminals. Nonempty `NATS_PASSWORD`
 is required by the custom binary even with an unauthenticated test NATS. Each SFU
-uses its own signaling, RTC TCP and RTC UDP ports. Short room timeouts are required
+uses its own signaling and RTC TCP ports and a private ICE UDP range separate
+from the local Compose stack. Short room timeouts are required
 for the bounded real room-deletion check; they apply only to these private servers.
 
 ```sh
 NODE_ID=origin-1 NATS_URL=nats://127.0.0.1:14222 NATS_PASSWORD=smoke \
   /tmp/livekit-room-smoke --dev --config-body 'port: 17880
 bind_addresses: [127.0.0.1]
-rtc: {node_ip: 127.0.0.1, enable_loopback_candidate: true, tcp_port: 17881, udp_port: 17882, port_range_start: 0, port_range_end: 0}
+rtc: {node_ip: 127.0.0.1, enable_loopback_candidate: true, tcp_port: 17881, port_range_start: 20000, port_range_end: 20255}
 audio: {update_interval: 100}
 room: {empty_timeout: 1, departure_timeout: 1, enabled_codecs: [{mime: audio/opus}, {mime: video/vp9}]}'
 ```
@@ -41,7 +42,7 @@ room: {empty_timeout: 1, departure_timeout: 1, enabled_codecs: [{mime: audio/opu
 NODE_ID=edge-1 NATS_URL=nats://127.0.0.1:14222 NATS_PASSWORD=smoke \
   /tmp/livekit-room-smoke --dev --config-body 'port: 18880
 bind_addresses: [127.0.0.1]
-rtc: {node_ip: 127.0.0.1, enable_loopback_candidate: true, tcp_port: 18881, udp_port: 18882, port_range_start: 0, port_range_end: 0}
+rtc: {node_ip: 127.0.0.1, enable_loopback_candidate: true, tcp_port: 18881, port_range_start: 21000, port_range_end: 21255}
 audio: {update_interval: 100}
 room: {empty_timeout: 1, departure_timeout: 1, enabled_codecs: [{mime: audio/opus}, {mime: video/vp9}]}'
 ```

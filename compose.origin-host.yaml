@@ -3,7 +3,7 @@
 # NODE_IP — доступный клиентам IPv4; MEDIA_BIND_IP — локальный IPv4 хоста
 # либо 0.0.0.0. При внешнем 1:1 NAT нужен корректный маршрут обратно к себе.
 # ICE TCP LiveKit слушает wildcard независимо от bind_addresses: ограничьте
-# firewall порт 7881/tcp; allowlist также для UDP 7882,3478.
+# firewall порт 7881/tcp; allowlist также для UDP 50000–50999 и 3478.
 # Relay 30000–30499 — локальные сокеты SFU, не открывайте их в firewall.
 name: dipl-vks-origin
 
@@ -64,9 +64,8 @@ services:
           port: 6789
         rtc:
           tcp_port: 7881
-          udp_port: 7882
-          port_range_start: 0
-          port_range_end: 0
+          port_range_start: 50000
+          port_range_end: 50999
           use_external_ip: false
           enable_loopback_candidate: true
           advertise_internal_ip: true

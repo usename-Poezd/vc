@@ -18,7 +18,7 @@ services:
       - "127.0.0.1:7980:7980/tcp"
       - "127.0.0.1:6790:6790/tcp"
       - "${EDGE_MEDIA_BIND_IP:-127.0.0.1}:7981:7981/tcp"
-      - "${EDGE_MEDIA_BIND_IP:-127.0.0.1}:7982:7982/udp"
+      - "${EDGE_MEDIA_BIND_IP:-127.0.0.1}:51000-51255:51000-51255/udp"
       - "${EDGE_MEDIA_BIND_IP:-127.0.0.1}:3479:3479/udp"
       # Relay 30500–30999 остаётся внутри сетевого namespace SFU.
     networks: [edge-media, audio-control]

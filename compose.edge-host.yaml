@@ -2,7 +2,7 @@
 # Host network убирает Docker NAT встроенного TURN. Не подключайте к нему
 # общую сеть хранилищ. HTTP/метрики/UI остаются на loopback.
 # ICE TCP слушает wildcard: firewall для 7981/tcp обязателен, UDP-порты:
-# 7982,3479. Relay 30500–30999 не открывать снаружи.
+# 51000–51999 и 3479. Relay 30500–30999 не открывать снаружи.
 # NODE_IP — доступный клиентам IPv4 SFU, MEDIA_BIND_IP — IP хоста.
 name: dipl-vks-edge
 
@@ -59,9 +59,8 @@ services:
           port: 6790
         rtc:
           tcp_port: 7981
-          udp_port: 7982
-          port_range_start: 0
-          port_range_end: 0
+          port_range_start: 51000
+          port_range_end: 51999
           use_external_ip: false
           enable_loopback_candidate: true
           advertise_internal_ip: true

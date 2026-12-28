@@ -53,12 +53,13 @@ Opus не декодируется, не смешивается и не пере
 Для нового релиза:
 
 1. Проверьте тег, `Origin.Hash` и `Sum` из `go mod download -json github.com/livekit/livekit-server@vX.Y.Z`; обновите закрепление в скрипте, тег образа в обеих ролевых конфигурациях и при необходимости Go и зависимости NATS.
-2. При конфликте переносите точки вызова, не копируйте изменённые файлы upstream в репозиторий.
+2. При конфликте переносите точки вызова, не копируйте изменённые файлы upstream в репозиторий. Логику допуска и обновления токена см. в [service/](services/livekit/service/), проверки пересылки VP9 — в [sfu/](services/livekit/sfu/). Эти файлы добавляются в соответствующие пакеты при сборке, а не через патч.
 3. Выполните точечные проверки, сборку, Chromium и каскад. Для NATS-тестов нужен `nats-server` в `PATH`, для `-race` — C-компилятор.
 
 ```sh
 services/livekit/livekit-go.sh test -race ./pkg/top5
 services/livekit/livekit-go.sh test -race ./pkg/rtc -run '^(TestPermission.*|TestRoomJoin|TestResumeUsesFallbackLearnedOnReconnect|TestJoinWatchdogRegistersCloseCleanup|TestJoinedState)$'
+services/livekit/livekit-go.sh test ./pkg/service ./pkg/sfu ./pkg/sfu/videolayerselector -run '^(TestPermissionRefreshTokenCannotRestorePublication|TestForwarderVP9PaddingBeforeKeyFrame|TestDependencyDescriptorRelayIndependentLayers)$'
 (cd services/bridge && sh sdk-go.sh test ./internal/media ./internal/control)
 (cd services/api && go test ./internal/tokens ./internal/meetings ./cmd/api)
 (cd services/web && node --test test/{api,main,room,media,audio,stage}.test.mjs && npm run build)
