@@ -18,7 +18,7 @@ func TestPermissionRefreshTokenCannotRestorePublication(t *testing.T) {
 		grants.Video.SetCanPublish(true)
 		grants.Video.SetCanPublishSources([]livekit.TrackSource{livekit.TrackSource_MICROPHONE})
 		if managed {
-			grants.Attributes = map[string]string{"vks_join_id": "join"}
+			grants.Attributes = map[string]string{"vks_join_id": "join", "vks_bridge_session": "cmd:instance"}
 		}
 		before := grants.Clone()
 		p := &typesfakes.FakeLocalParticipant{}

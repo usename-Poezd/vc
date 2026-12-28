@@ -69,20 +69,22 @@ func (k LiveKitKey) RecorderToken(room, recordingID string, now time.Time) (stri
 
 // BridgeToken разрешает двунаправленное медиареле на обеих SFU.
 // Служебная identity видима участникам, но не может публиковать данные.
-func (k LiveKitKey) BridgeToken(room, edgeID string, now time.Time) (string, error) {
+func (k LiveKitKey) BridgeToken(room, edgeID, originID, commandID string, now time.Time) (string, error) {
 	now = now.UTC().Truncate(time.Second)
 	claims := jwt.MapClaims{
-		"iss": k.APIKey,
-		"sub": "bridge:" + edgeID,
-		"nbf": now.Unix(),
-		"exp": now.Add(time.Minute).Unix(),
+		"iss":        k.APIKey,
+		"sub":        "bridge:" + edgeID,
+		"attributes": jwt.MapClaims{"vks_origin_id": originID, "vks_bridge_command": commandID},
+		"nbf":        now.Unix(),
+		"exp":        now.Add(time.Minute).Unix(),
 		"video": jwt.MapClaims{
-			"room":           room,
-			"roomJoin":       true,
-			"canSubscribe":   true,
-			"canPublish":     true,
-			"canPublishData": false,
-			"hidden":         false,
+			"room":                 room,
+			"roomJoin":             true,
+			"canSubscribe":         true,
+			"canPublish":           true,
+			"canPublishData":       false,
+			"hidden":               false,
+			"canUpdateOwnMetadata": false,
 		},
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(k.Secret)
@@ -92,13 +94,17 @@ func (k LiveKitKey) connection(node routing.Node, room, user, joinID string) (me
 	// В JWT время задаётся в секундах. Вернём клиенту ту же границу без долей секунды.
 	now := time.Now().UTC().Truncate(time.Second)
 	expires := now.Add(time.Minute)
+	attributes := jwt.MapClaims{"vks_join_id": joinID}
+	if node.BridgeSession != "" {
+		attributes["vks_bridge_session"] = node.BridgeSession
+	}
 
 	claims := jwt.MapClaims{
 		"iss":        k.APIKey,
 		"sub":        user,
 		"nbf":        now.Unix(),
 		"exp":        expires.Unix(),
-		"attributes": jwt.MapClaims{"vks_join_id": joinID},
+		"attributes": attributes,
 		"video": jwt.MapClaims{
 			"room":         room,
 			"roomJoin":     true,

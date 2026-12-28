@@ -6,7 +6,9 @@ info:
   description: >-
     JSON UTF-8. Этап 2 использует KV nodes и room_routes; этап 3 добавляет
     Core-команды и статусы Go Media Recorder на Origin и двунаправленного Bridge на Edge.
-    Origin SFU owns room-local controls; admitted sessions receive native Opus slots without renewals.
+    Origin владеет управлением комнатой; SFU обмениваются состоянием через надёжный
+    упорядоченный DataChannel работающего Bridge, не через NATS.
+    Допущенные участники получают нативные Opus-слоты без продления.
     Durable-импорт результатов относится к следующим этапам.
     JetStream обеспечивает at-least-once, Core NATS не сохраняет сообщения.
     Subject и идентификаторы payload сверяются потребителем. Межполевые ограничения,
@@ -101,23 +103,6 @@ channels:
       schema:
         $ref: schemas/room-control.schema.json#/$defs/admission
       description: Positive admission JSON or exact ASCII denied; dependency failure never grants admission.
-  roomControl:
-    address: roomctl.{target_node}.from.{source_node}
-    description: >-
-      Authenticated SFU-only envelope owned by SFU implementation. ACL binds source;
-      recipient validates subject against envelope. Origin owns room state; Edge
-      transports sessions and applies projections. Origin pushes changed projections
-      to other participating edges on the same subjects. Periodic reconciliation
-      repairs missed pushes; full reconciliation follows reconnect;
-      room/node liveness is not a permission lease or per-user renewal.
-    parameters:
-      target_node:
-        description: Configured recipient SFU.
-      source_node:
-        description: Configured authenticated sender SFU.
-    x-transport: core
-    x-publisher: audio-{source_node}
-    x-consumer: audio-{target_node}
   roomOccupancy:
     address: roomctl.{node_id}.occupancy
     description: >-
@@ -321,37 +306,57 @@ x-recorder:
 x-room-control:
   schema:
     $ref: schemas/room-control.schema.json
-  authority: actual Origin room instance; state disappears on deletion or Origin restart
+  authority: Реальная комната Origin; состояние исчезает при удалении комнаты или перезапуске Origin.
   nats_user: audio-<node_id>
   inbox_prefix: _INBOX.permissions.<node_id>
-  publish_only: [roomctl.api.admit.<self>, roomctl.<target>.from.<self>]
-  subscribe: [roomctl.<self>.from.*, roomctl.<self>.lifecycle, roomctl.<self>.occupancy, _INBOX.permissions.<self>.>]
+  publish_only: [roomctl.api.admit.<self>]
+  subscribe: [roomctl.<self>.lifecycle, roomctl.<self>.occupancy, _INBOX.permissions.<self>.>]
   respond_only: {max: 1, expires: 5s}
+  bridge:
+    label: vks.roomcontrol.v1
+    delivery: reliable-ordered
+    encoding: protobuf
+    max_frame_bytes: 16384
+    max_queued_frames: 128
+    max_buffered_bytes: 1048576
+    snapshot_participants_per_frame: 16
   browser:
-    request_topic: vks.control.request.v1
-    state_topic: vks.control.state.v1
+    request_topic: vks.control.request.v2
+    state_topic: vks.control.state.v2
     sender: vks:control
     delivery: reliable
+    max_request_bytes: 4096
+    max_state_bytes: 65536
+    max_participants: 512
+    snapshot_participants_per_frame: 32
     request:
       $ref: schemas/room-control.schema.json#/$defs/request
     state:
       $ref: schemas/room-control.schema.json#/$defs/state
   x-rules:
-    - API persists latest admission, verified host and monotonic manual admission generation, not hands, dynamic rights or presence.
-    - API alone requests occupancy on each assigned SFU. Only live local managed human registrations count, even before ACTIVE or without tracks; Bridge, Recorder, audio slots and lobby do not. Closed, cancelled and removed registrations do not count.
-    - Occupancy does not expire rights or end rooms locally. Install migration and ACL, update both SFUs, then deploy API/web; a missing or invalid response is unknown, never evidence of departure.
-    - SFU checks current admission before managed duplicate replacement or new transport admission. Stale join cannot replace newer session.
-    - Origin owns hands, count and rights; Edge participants keep actual Origin room alive even with no local humans.
-    - Browser commands are explicit assignments, authenticated by transport/session and bounded deduplication; client control packets are intercepted, never forwarded.
-    - Everyone receives roster with active user IDs including self, even without tracks. Count equals roster length. Only the host receives participants with SIDs and rights excluding self.
-    - Optional admission.display_name exists only in API responses, never admission requests; it is normalized display metadata from the last successful join, not identity, authority or presence.
-    - Browser participation.display_names is optional, maps common.id keys to common.display_name values, and its own keys must be a subset of the validated active roster. Browser rejects malformed names, service IDs and out-of-roster keys before ACK; standard JSON Schema validates structure but cannot enforce the cross-field subset or count equality.
-    - Equal names are valid for different IDs. Missing names use ID-based labels; names never replace IDs/SIDs in media attribution, DOM keys or permission targets. An empty names map is omitted.
-    - If display_names alone makes a control snapshot exceed 65536 bytes, SFU sends the same complete roster and permissions without names, without mutating its saved snapshot or raising the browser limit.
-    - Rights do not expire on API JWT expiry or NATS failure. Partition keeps last applied rights but blocks new controls/admissions until reconciliation.
-    - Manual join resets hand and temporary true overrides to defaults; explicit false survives only while actual Origin room exists. SDK resume preserves state.
-    - New Origin epoch invalidates old commands and requires full sync. API retries lifecycle end until terminal-ended/absent acknowledgment; ended revokes publication and controls, not transport/listening.
-    - Only microphone, camera and screen are allowed; screen audio and arbitrary client data remain forbidden. Permission never starts capture automatically.
+    - API хранит последний допуск, проверенную роль host и возрастающее поколение ручного входа, но не руки, динамические права или присутствие. Admission, lifecycle и occupancy сохраняют JSON version=1.
+    - Только API запрашивает occupancy у назначенных SFU. Учитываются живые местные регистрации управляемых людей, включая резерв до ACTIVE и участников без дорожек; не Bridge, Recorder, аудиослоты, lobby или удалённая проекция. Закрытые, отменённые и удалённые регистрации не учитываются.
+    - Occupancy не продлевает права и не завершает комнату локально. Отсутствующий или неверный ответ означает неизвестность, а не уход людей. ACL, API, Bridge, обе SFU и web обновляются согласованно между встречами, без смешивания версий.
+    - SFU проверяет актуальный API-допуск до замены дубля. Старый join или SID не вытесняет новый. Edge дополнительно требует подписанный vks_bridge_session текущей готовой пары command_id + ':' + bridge_instance_id; на Origin этот атрибут отсутствует.
+    - Origin комнаты определяется один раз из проверенного допуска API или доверенного Bridge JWT. Только реальная комната Origin владеет правами, руками и активным списком; Edge хранит читаемую проекцию и свои регистрации без Authority и удалённых join_id.
+    - Отдельный двунаправленный vks.roomcontrol.v1 открыт на publisher PC каждого плеча Bridge. Только надёжный упорядоченный бинарный поток; первым кадром Bridge посылает каждой SFU ровно 36 ASCII-байт своего канонического UUID, сначала Edge, затем Origin.
+    - После приветствия Origin первым отправляет полный Protobuf-снимок активных участников по 16 записей, включая пустой снимок. Все части предшествуют дельтам; Edge применяет снимок атомарно и первым обратным сообщением посылает Ready, байты 0a 00. Новый допуск Reserve → Reservation разрешён только после Ready; ожидание снимка и Ready ограничено запуском пары.
+    - У каждого направления один FIFO-писатель без потерь, объединения кадров или переноса очереди на новую пару. Пустой, текстовый, слишком большой, неизвестный, неверно направленный или фазовый кадр, некорректные ссылки, права и дубликаты снимка нарушают поток. Ошибка записи, переполнение или потеря канала сбрасывает пару.
+    - Обычные команды являются идемпотентными присваиваниями; решений применения прав, ACK, периодической сверки, request_id, номеров состояния и fallback через NATS нет. generation используется только при допуске, command_id и bridge_instance_id — при установлении связи и проверке нового входа.
+    - Браузер посылает только sync, set_hand или set_permission от живого managed transport по reliable vks.control.request.v2. Личность берётся из транспорта, не JSON; зарезервированный topic всегда поглощается SFU после штатной транспортной дедупликации, без пересылки другим людям.
+    - Завершение publishData означает только отправку, не решение Origin. Повторы set_hand или set_permission без видимого изменения не создают событие; изменение рассылается всем, включая отправителя. Ошибка forbidden, invalid_request, stale_session или authority_unavailable адресуется только инициатору.
+    - Браузерный vks.control.state.v2 от vks:control содержит ровно одну форму event — snapshot, participant_joined, participant_left, hand_changed, permissions_changed, error или room_ended. Старые version, epoch, revision, request_id и pending запрещены.
+    - Первый sync после connect или Reconnected запрашивает местный готовый снимок. Ранний sync откладывается до ACTIVE, Writable и собственного authoritative joined; снимок ставится в личный FIFO перед следующими дельтами. До него дельты клиенту не отправляются, но права применяются.
+    - Всем доступны отсортированные по ID roster и raised_hands, собственная рука и count, равный длине roster. Только host получает participants с SID и правами без себя, participant в чужом joined и permissions_changed. Клиент-цель получает фактические grants через SDK; гость никогда не получает чужие SID или права.
+    - Необязательный admission.display_name приходит только в ответе API и не задаёт личность, роль или права. participation.display_names содержит только имена активных ID из roster; ключи, уникальность, соответствие списков и count проверяются до применения. Межполевые ограничения не выражаются стандартной JSON Schema.
+    - Одинаковые имена разных ID допустимы. Без имени используется ID; имя не заменяет ID или SID в атрибуции медиа, DOM и целях команд. Пустая карта имён опускается.
+    - При снимке больше 65536 байт SFU повторно сериализует его без имён, не меняя сохранённого состояния. Если он всё ещё велик, идут части по 32 записи с теми же self и is_host, локальными массивами и count; more=true только до последней. Браузер атомарно собирает до 512 уникальных участников без обрезания; дельты не делятся.
+    - При interrupted команды отключаются, незавершённый снимок отбрасывается, последняя картинка остаётся. Только полный валидный snapshot в syncing восстанавливает ready. Неверный авторизованный поток вызывает один свежий sync; повторный сбой восстановления завершает вызов. Старые команды не переигрываются, фоновой сверки нет.
+    - Ручной вход нового поколения сбрасывает руку и временные true к defaults; явный запрет сохраняется до уничтожения Origin-комнаты. SDK-вход той же generation сохраняет решения и руку; уход немедленно убирает руку из видимого списка.
+    - Права не истекают при окончании API JWT. Недоступность NATS запрещает новый допуск, но не команды активной пары. Потеря или замена Bridge очищает его присутствие на Origin и отключает всех и только местных управляемых людей старой пары на Edge, включая pre-ACTIVE; автоматического восстановления людей нет.
+    - Bridge удерживает обе реальные комнаты даже без местных людей. Повторный вход после новой пары требует свежего API join и другого SID; старый JWT не подходит. Origin-local, другие Edge, Recorder и probes из-за потери этой пары не отключаются.
+    - API повторяет lifecycle ended до точного ASCII ok после фактического локального отзыва либо при отсутствии комнаты. Origin рассылает RoomEnded; terminal необратим, отменяет допуски и публикацию всех ролей, но сам не закрывает слушателей. Поздние события не восстанавливают права.
+    - Допустимы только microphone, camera и screen; screen audio, произвольные данные и обновление metadata остаются запрещены. Выдача права не включает устройство автоматически.
 x-audio:
   implementation: native-livekit
   slots: ['slot:0', 'slot:1', 'slot:2', 'slot:3', 'slot:4']
@@ -421,4 +426,10 @@ x-kv:
     write_policy: create-or-compare-and-set-kv-revision
 x-inbox:
   prefix: _INBOX.{role}
-  description: Separate role inboxes remain unchanged. SFU uses _INBOX.permissions.<node_id> for admission and SFU reconciliation replies; API uses _INBOX.api for lifecycle acknowledgments. ACL binds admission requests, inter-node source and recipient, and API-only lifecycle to exact configured nodes. allow_responses gives one reply within 5s without general inbox publish permission.
+  description: >-
+    У каждой роли свой inbox. SFU использует _INBOX.permissions.<node_id> только
+    для ответа API на допуск; API использует _INBOX.api для lifecycle и occupancy.
+    ACL разрешает SFU только собственный admission subject и подписки на собственные
+    lifecycle, occupancy и inbox. Межсерверных roomctl.*.from.* больше нет.
+    allow_responses разрешает один адресный ответ за 5 с, без общего publish в inbox;
+    обработчик SFU принимает lifecycle и occupancy только с reply _INBOX.api.

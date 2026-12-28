@@ -34,7 +34,7 @@ func TestViewerProbeConfirmsCurrentSessionWithoutUpdatingKV(t *testing.T) {
 		return s, nil
 	}
 	n, err := r.Select(context.Background(), "meeting")
-	if err != nil || n.ID != "edge-a" || calls != 1 || store.revision != revision {
+	if err != nil || n.ID != "edge-a" || n.BridgeSession != v.Edges[0].Command+":"+v.Edges[0].Instance || calls != 1 || store.revision != revision {
 		t.Fatalf("confirmed viewer assignment failed: %+v %v", n, err)
 	}
 }
@@ -68,7 +68,7 @@ func TestViewerProbeRejectsOutageAndMismatchedResponses(t *testing.T) {
 				return s, nil
 			}
 			n, err := r.Select(context.Background(), "meeting")
-			if err != nil || n.ID != "origin-a" {
+			if err != nil || n.ID != "origin-a" || n.BridgeSession != "" {
 				t.Fatal("probe failure assigned a stale Edge instead of eligible Origin")
 			}
 		})
@@ -81,6 +81,16 @@ func TestViewerProbeRechecksCASAndNodeAvailability(t *testing.T) {
 		act  func(*Router, *memoryStore, route)
 		want string
 	}{
+		{name: "same command new process", want: "origin-a", act: func(_ *Router, store *memoryStore, v route) {
+			v.Edges[0].Instance = otherInstance
+			store.data = marshal(t, v)
+			store.revision++
+		}},
+		{name: "same process new command", want: "origin-a", act: func(_ *Router, store *memoryStore, v route) {
+			v.Edges[0].Command = otherInstance
+			store.data = marshal(t, v)
+			store.revision++
+		}},
 		{name: "generation changes", want: "origin-a", act: func(r *Router, store *memoryStore, v route) {
 			v.Edges[0].Generation++
 			v.Edges[0].Command = instanceID

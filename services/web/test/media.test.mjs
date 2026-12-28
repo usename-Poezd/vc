@@ -13,7 +13,7 @@ async function setup({ failProcessor = false, deferProcessor = false, deferCaptu
   const packets = [];
   const server = { identity: 'vks:control', trackPublications: new Map() };
   const rooms = [];
-  const captured = [], notifications = [], published = [];
+  const captured = [], notifications = [], published = [], exits = [], controlErrors = [];
   let finishCapture, finishPublish;
   const capture = async () => {
     const raw = Object.assign(new EventTarget(), {
@@ -58,10 +58,10 @@ async function setup({ failProcessor = false, deferProcessor = false, deferCaptu
         publishData: async (payload, options) => {
           const request = JSON.parse(new TextDecoder().decode(payload));
           packets.push({ request, options });
-          if (respondControl) this.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({
-            version: 1, epoch: 'origin-room', revision: 1, request_id: request.request_id,
+          if (respondControl && request.action === 'sync') this.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({
+            event: 'snapshot',
             participation: { is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: 1, roster: ['me'] },
-          })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', undefined, 'vks:control');
+          })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v2', undefined, 'vks:control');
         },
         publishTrack: async (track, options) => {
           if (options.source === Track.Source.Microphone) assert.ok(track.processor, 'voice gate must be ready before encoding begins');
@@ -100,10 +100,11 @@ async function setup({ failProcessor = false, deferProcessor = false, deferCaptu
     './audio': { PersonalAudio }, './vad': { VoiceGate }, './room-control': controlModule,
   });
   const root = new Element();
-  const call = new Call(root, () => {}, () => {}, () => {}, message => notifications.push(message));
+  const call = new Call(root, () => {}, () => exits.push(true), () => {}, message => notifications.push(message),
+    error => controlErrors.push(error.code));
   await call.connect('wss://edge', 'main');
   await flush();
-  return { ...dom, packets, server, call, room: rooms[0], rooms, root, captured, published, notifications,
+  return { ...dom, packets, server, call, room: rooms[0], rooms, root, captured, published, notifications, exits, controlErrors,
     finishCapture: () => finishCapture(), finishPublish: () => finishPublish(),
     permissions(sources) {
       rooms[0].localParticipant.permissions = { canPublish: sources.length > 0, canPublishSources: sources.map(proto) };
@@ -343,19 +344,20 @@ test('reconnected rereads permissions without a second room or recapture', async
 
 test('Call authenticates reliable reserved server snapshots and resyncs on SDK reconnect', async () => {
   const app = await setup({ respondControl: false });
-  assert.deepEqual(app.packets[0].options, { reliable: true, topic: 'vks.control.request.v1' });
+  assert.deepEqual(app.packets[0].options, { reliable: true, topic: 'vks.control.request.v2' });
   assert.equal(app.packets[0].request.action, 'sync');
   const payload = new TextEncoder().encode(JSON.stringify({
-    version: 1, epoch: 'origin', revision: 1, request_id: app.packets[0].request.request_id,
+    event: 'snapshot',
     participation: { is_host: false, self: { user_id: 'me', hand_raised: true }, raised_hands: [{ user_id: 'me' }], count: 42, roster: ['me', ...Array.from({ length: 41 }, (_, i) => `user_${i}`)] },
   }));
-  const deliver = (participant, kind = DataPacket_Kind.RELIABLE, topic = 'vks.control.state.v1', identity = 'vks:control') =>
+  const deliver = (participant, kind = DataPacket_Kind.RELIABLE, topic = 'vks.control.state.v2', identity = 'vks:control') =>
     app.room.emit(RoomEvent.DataReceived, payload, participant, kind, topic, undefined, identity);
   deliver({ identity: 'vks:control' });
   deliver(app.server);
   deliver(undefined, DataPacket_Kind.LOSSY);
   deliver(undefined, DataPacket_Kind.RELIABLE, 'other');
-  deliver(undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', 'attacker');
+  deliver(undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v2', 'attacker');
+  deliver(undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1');
   assert.equal(app.call.control.ready, false);
   deliver(undefined);
   await flush();
@@ -366,65 +368,100 @@ test('Call authenticates reliable reserved server snapshots and resyncs on SDK r
   app.room.emit(RoomEvent.Reconnected);
   await flush();
   assert.equal(app.packets.at(-1).request.action, 'sync');
-  assert.notEqual(app.packets.at(-1).request.request_id, app.packets[0].request.request_id);
+  assert.equal(app.packets.length, 2);
+  assert.deepEqual(app.packets.at(-1).request, { action: 'sync' });
   await app.call.disconnect();
   assert.equal(app.timers.size, 0);
   deliver(undefined);
   assert.equal(app.call.control.participation, undefined);
 });
 
+test('invalid authenticated recovery stream disposes Call and ignores delayed SDK/control callbacks', async () => {
+  const app = await setup({ respondControl: false });
+  const deliver = value => app.room.emit(RoomEvent.DataReceived,
+    new TextEncoder().encode(JSON.stringify(value)), undefined, DataPacket_Kind.RELIABLE,
+    'vks.control.state.v2', undefined, 'vks:control');
+  deliver({ event: 'snapshot', participation: { is_host: false, self: { user_id: 'me', hand_raised: false },
+    roster: ['me'], count: 1, raised_hands: [] } });
+  deliver({ event: 'unknown' }); await flush();
+  assert.equal(app.room.disposed, 0);
+  deliver({ event: 'unknown' }); await flush();
+  assert.equal(app.room.disposed, 1);
+  assert.deepEqual(app.exits, [true]);
+  const sent = app.packets.length;
+  app.room.emit(RoomEvent.Reconnected);
+  deliver({ event: 'room_ended' }); await flush();
+  assert.equal(app.packets.length, sent);
+  assert.deepEqual(app.controlErrors, []);
+  assert.equal(app.call.control.participation, undefined);
+});
+
+test('SDK disconnect immediately disables commands while preserving the last picture until exit', async () => {
+  const app = await setup();
+  app.room.emit(RoomEvent.Disconnected);
+  assert.equal(app.call.control.ready, false);
+  assert.equal(app.call.control.participation.count, 1);
+  assert.deepEqual(app.exits, [true]);
+  await assert.rejects(app.call.command({ action: 'set_hand', raised: true }), { code: 'authority_unavailable' });
+  await app.call.disconnect();
+});
+
 test('accepted roster updates immediately, survives interruption and ignores late SDK media after leave', async () => {
   const app = await setup({ respondControl: false });
   const send = (roster, extra = {}) => app.room.emit(RoomEvent.DataReceived,
     new TextEncoder().encode(JSON.stringify({
-      version: 1, epoch: 'origin', revision: 1,
+      event: 'snapshot',
       participation: { is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: roster.length, roster },
       ...extra,
-    })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', undefined, 'vks:control');
+    })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v2', undefined, 'vks:control');
   const tiles = () => app.root.children.filter(element => element.className === 'tile');
   const captions = () => tiles().map(tile => tile.children[2].textContent);
   assert.deepEqual(captions(), []);
-  send(['me', 'absent'], { request_id: app.packets[0].request.request_id });
+  send(['me', 'absent']);
   await flush();
-  assert.deepEqual(captions(), ['me · Вы', 'absent']);
-  const [local, remote] = tiles();
-  send(['me', 'absent'], { revision: 2 });
-  assert.equal(tiles()[0], local);
-  assert.equal(tiles()[1], remote);
+  assert.deepEqual(captions(), ['absent', 'me · Вы']);
+  const [remote, local] = tiles();
+  app.room.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({
+    event: 'hand_changed', user_id: 'absent', raised: true,
+  })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v2', undefined, 'vks:control');
+  assert.equal(tiles()[0], remote);
+  assert.equal(tiles()[1], local);
   app.room.remoteParticipants.set('absent', { identity: 'absent', name: 'Анна', trackPublications: new Map() });
   app.room.emit(RoomEvent.ParticipantConnected);
-  assert.deepEqual(captions(), ['me · Вы', 'Анна']);
+  assert.deepEqual(captions(), ['Анна', 'me · Вы']);
   app.room.emit(RoomEvent.SignalReconnecting);
-  assert.deepEqual(captions(), ['me · Вы', 'Анна']);
+  assert.deepEqual(captions(), ['Анна', 'me · Вы']);
   app.room.emit(RoomEvent.TrackSubscribed);
-  assert.deepEqual(captions(), ['me · Вы', 'Анна']);
+  assert.deepEqual(captions(), ['Анна', 'me · Вы']);
   await app.call.disconnect();
   app.room.emit(RoomEvent.TrackSubscribed);
-  send(['me', 'late'], { revision: 99 });
+  send(['me', 'late']);
   assert.deepEqual(captions(), []);
   assert.equal(app.timers.size, 0);
 });
 
-test('name-only control pushes reuse trackless tiles and survive SDK refresh without capture', async () => {
+test('name-only local resync reuses trackless tiles and survives SDK refresh without capture', async () => {
   const app = await setup({ respondControl: false });
   const a = 'guest_ABCDEF', b = 'guest_UVWXYZ';
-  const send = (revision, names, request_id) => app.room.emit(RoomEvent.DataReceived,
+  const send = names => app.room.emit(RoomEvent.DataReceived,
     new TextEncoder().encode(JSON.stringify({
-      version: 1, epoch: 'origin', revision, request_id,
+      event: 'snapshot',
       participation: { is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [],
         count: 3, roster: ['me', a, b], display_names: names },
-    })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', undefined, 'vks:control');
+    })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v2', undefined, 'vks:control');
   const tiles = () => app.root.children.filter(element => element.className === 'tile');
-  send(1, { [a]: 'Анна', [b]: 'Анна' }, app.packets[0].request.request_id); await flush();
+  send({ [a]: 'Анна', [b]: 'Анна' }); await flush();
   const original = tiles();
-  assert.deepEqual(original.map(tile => tile.children[2].textContent), ['me · Вы', 'Анна · гость ABCDEF', 'Анна · гость UVWXYZ']);
-  send(2, { [a]: 'Мария', [b]: 'Анна' }); await flush();
+  assert.deepEqual(original.map(tile => tile.children[2].textContent), ['Анна · гость ABCDEF', 'Анна · гость UVWXYZ', 'me · Вы']);
+  app.call.control.sync(); await flush();
+  send({ [a]: 'Мария', [b]: 'Анна' }); await flush();
   assert.deepEqual(tiles(), original);
-  assert.equal(tiles()[1].children[2].textContent, 'Мария · гость ABCDEF');
+  assert.equal(tiles()[0].children[2].textContent, 'Мария · гость ABCDEF');
   app.room.emit(RoomEvent.TrackSubscribed);
-  assert.equal(tiles()[1].children[2].textContent, 'Мария · гость ABCDEF');
-  send(3, undefined); await flush();
-  assert.equal(tiles()[1].children[2].textContent, a);
+  assert.equal(tiles()[0].children[2].textContent, 'Мария · гость ABCDEF');
+  app.call.control.sync(); await flush();
+  send(undefined); await flush();
+  assert.equal(tiles()[0].children[2].textContent, a);
   assert.deepEqual(tiles(), original);
   assert.equal(app.captured.length, 0);
   await app.call.disconnect();

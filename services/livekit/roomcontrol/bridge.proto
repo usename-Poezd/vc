@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package vks.roomcontrol;
+option go_package = "github.com/livekit/livekit-server/pkg/roomcontrol";
+
+message WireRights {
+  bool microphone = 1;
+  bool camera = 2;
+  bool screen = 3;
+}
+message Ref {
+  string user_id = 1;
+  string participant_sid = 2;
+}
+message Member {
+  Ref who = 1;
+  string display_name = 2;
+  bool is_host = 3;
+  bool hand_raised = 4;
+  WireRights permissions = 5;
+}
+message RoomSnapshot {
+  string meeting_id = 1;
+  string origin_id = 2;
+  string edge_id = 3;
+  string command_id = 4;
+  string bridge_instance_id = 5;
+  repeated Member participants = 6;
+  bool more = 7;
+}
+message Reserve {
+  Ref who = 1;
+  string join_id = 2;
+  uint64 generation = 3;
+  bool is_host = 4;
+  WireRights defaults = 5;
+  string display_name = 6;
+}
+message Reservation {
+  Ref who = 1;
+  string error = 2;
+}
+message SetHand {
+  Ref actor = 1;
+  bool raised = 2;
+}
+message SetPermission {
+  Ref actor = 1;
+  Ref target = 2;
+  string source = 3;
+  bool allowed = 4;
+}
+message PermissionsChanged {
+  Ref target = 1;
+  WireRights permissions = 2;
+}
+message Rejection {
+  Ref actor = 1;
+  string error = 2;
+}
+message Ready {}
+message RoomEnded {}
+
+// One reliable, ordered stream in each direction per Bridge pair.
+message EdgeMessage {
+  oneof payload {
+    Ready ready = 1;
+    Reserve reserve = 2;
+    Ref joined = 3;
+    Ref left = 4;
+    SetHand set_hand = 5;
+    SetPermission set_permission = 6;
+  }
+}
+message OriginMessage {
+  oneof payload {
+    RoomSnapshot snapshot = 1;
+    Reservation reservation = 2;
+    Member joined = 3;
+    Ref left = 4;
+    SetHand hand_changed = 5;
+    PermissionsChanged permissions_changed = 6;
+    Rejection rejected = 7;
+    RoomEnded ended = 8;
+    Ref retired = 9;
+  }
+}

@@ -1,37 +1,47 @@
-# Native Chromium SFU smoke
+# Проверка SFU в настоящем Chromium
 
-The runner tests the **custom SFU binary**, real reliable browser DataChannels,
-real WebRTC and decoded Opus. Only API admission is supplied by a small NATS Core
-fixture; control commands, room authority, permissions, hands and snapshots are
-not mocked. Do not point it at a shared/user deployment: the fixture subscribes
-`roomctl.api.admit.*` on its private, unauthenticated NATS server.
+Проверяются собственные SFU, настоящий Bridge, надёжные DataChannel браузера,
+WebRTC и декодированный Opus. Только API-допуск заменён небольшой фикстурой
+NATS Core. Команды, состояние комнаты, права, поднятые руки и интерфейс берутся
+из настоящих SFU и web. Нельзя запускать на общем или пользовательском стенде:
+фикстура подписывается на `roomctl.api.admit.*` своего NATS.
 
-## Private runtime
+## Отдельное окружение
 
-Use Node.js 22+, installed `agent-browser`, Chromium, and `services/web`
-dependencies (`livekit-client` exactly 2.26.3). Build the custom binary separately:
+Нужны Node.js 22+, Chromium, установленный `agent-browser`, зависимости
+`services/web` из lockfile (`npm ci` в этом каталоге). Используется
+`livekit-client` строго 2.26.3 и сборка настоящих `RoomControl` и `enterRoom`
+через esbuild в памяти, без изменения web/dist.
+
+Перед работой с браузером прочитайте установленную инструкцию:
 
 ```sh
-services/livekit/livekit-go.sh build -o /tmp/livekit-room-smoke ./cmd/server
+agent-browser skills get core
 ```
 
-Start a dedicated NATS server, not the application's running NATS:
+Соберите обе программы отдельно, в один приватный каталог. Значение `D`
+передайте во все терминалы:
+
+```sh
+D=$(mktemp -d)
+printf '%s\n' "$D"
+services/livekit/livekit-go.sh build -o "$D/sfu" ./cmd/server
+(cd services/bridge && sh sdk-go.sh build -o "$D/bridge" ./cmd/bridge)
+```
+
+Запустите отдельный NATS на свободном loopback-порту:
 
 ```sh
 nats-server -a 127.0.0.1 -p 14222
-# Or a dedicated container on that unused loopback port:
-# docker run --rm --name room-smoke-nats -p 127.0.0.1:14222:4222 nats:2.11-alpine
 ```
 
-Start two separate SFU processes in separate terminals. Nonempty `NATS_PASSWORD`
-is required by the custom binary even with an unauthenticated test NATS. Each SFU
-uses its own signaling and RTC TCP ports and a private ICE UDP range separate
-from the local Compose stack. Short room timeouts are required
-for the bounded real room-deletion check; they apply only to these private servers.
+Две SFU запускаются в разных терминалах, с отдельными сигналингом, RTC TCP и
+диапазонами ICE UDP. Даже для этого NATS без аутентификации требуется непустой
+`NATS_PASSWORD`. Короткие таймауты нужны для проверки реального удаления комнаты.
 
 ```sh
 NODE_ID=origin-1 NATS_URL=nats://127.0.0.1:14222 NATS_PASSWORD=smoke \
-  /tmp/livekit-room-smoke --dev --config-body 'port: 17880
+  "$D/sfu" --dev --config-body 'port: 17880
 bind_addresses: [127.0.0.1]
 rtc: {node_ip: 127.0.0.1, enable_loopback_candidate: true, tcp_port: 17881, port_range_start: 20000, port_range_end: 20255}
 audio: {update_interval: 100}
@@ -40,87 +50,120 @@ room: {empty_timeout: 1, departure_timeout: 1, enabled_codecs: [{mime: audio/opu
 
 ```sh
 NODE_ID=edge-1 NATS_URL=nats://127.0.0.1:14222 NATS_PASSWORD=smoke \
-  /tmp/livekit-room-smoke --dev --config-body 'port: 18880
+  "$D/sfu" --dev --config-body 'port: 18880
 bind_addresses: [127.0.0.1]
 rtc: {node_ip: 127.0.0.1, enable_loopback_candidate: true, tcp_port: 18881, port_range_start: 21000, port_range_end: 21255}
 audio: {update_interval: 100}
 room: {empty_timeout: 1, departure_timeout: 1, enabled_codecs: [{mime: audio/opus}, {mime: video/vp9}]}'
 ```
 
-No API server, database, Redis or media bridge is needed. The two SFUs share
-**control authority**, not media transport; decoded Top-5 audio runs on Origin.
-Stop only these dedicated processes/container afterwards.
-
-## Narrow commands
-
-From the repository root:
+В четвёртом терминале нужен настоящий процесс Bridge, подключённый к тому же
+NATS и Edge:
 
 ```sh
-SMOKE_MODE=audio node services/livekit/smoke/run.mjs   # Origin only, real decoded Opus
-SMOKE_MODE=control node services/livekit/smoke/run.mjs # Origin + Edge room authority
-node services/livekit/smoke/run.mjs                  # Both, default mode
+NODE_ID=edge-1 LIVEKIT_URL=ws://127.0.0.1:18880 \
+  NATS_URL=nats://127.0.0.1:14222 NATS_PASSWORD=smoke "$D/bridge"
 ```
 
-Overrides: `LIVEKIT_URL` (default `ws://127.0.0.1:17880`),
-`LIVEKIT_EDGE_URL` (`ws://127.0.0.1:18880`), `NATS_URL`
-(`nats://127.0.0.1:14222`), `LIVEKIT_NODE_ID` (`origin-1`),
-`LIVEKIT_EDGE_NODE_ID` (`edge-1`), `LIVEKIT_API_KEY` (`devkey`),
-`LIVEKIT_API_SECRET` (`secret`), `CHROMIUM` (absolute executable path),
-`AGENT_BROWSER_BIN` (CLI executable path, not a command with arguments).
+API, БД и Redis не нужны. Runner сам публикует start/stop только своей случайной
+комнаты и ждёт matching ready/stopped. Оба служебных JWT подписаны с origin и
+command, каждый новый start имеет новый UUID и generation. Человеческий токен
+Edge выдаётся только после ready с подписанной текущей парой command/instance.
+Повтор при запуске отправляет ту же команду, не создавая новые пары.
 
-## Assertions
+## Запуск
 
-### Native Top-5 audio
+Из корня репозитория:
 
-* Actual browser WebAudio 440/880 Hz sources are encoded as microphone Opus.
-  A → B → A switching is checked against decoded receiver RMS/frequency, not
-  merely a source map. Audio never plays through the speakers.
-* Exactly five personal `slot:0`…`slot:4` publications, SDP/MSID, negotiated SSRC,
-  Opus/48000 and five actual receivers exist before source RTP. Empty slots do
-  not need to emit `TrackSubscribed`.
-* Switching preserves slot index, Track SID, SSRC, receiver, audio element,
-  offer count and subscriptions; exactly one slot is audible.
-* Reliable `audio.slots` maps have the expected sender, five string sources,
-  no self/duplicates, decoded-source agreement and periodic refresh.
-* Foreign personal track SIDs are requested through raw SDK signaling and must
-  never enter the attacker's SDP/receiver set. Explicit original-microphone
-  subscriptions are denied server-side; self-exclusion is checked.
-* Explicit unsubscribe stops RTP/decoded sound and resubscribe restores the same
-  SSRC. Signaling resume preserves SID/receivers. SDK full reconnect restores
-  exactly five slots without grant refresh.
-* There is no `/grant` endpoint, expiring media lease or renewal timer.
+```sh
+SMOKE_MODE=audio node services/livekit/smoke/run.mjs   # Только Origin, декодированный Opus
+SMOKE_MODE=control SMOKE_SCREENSHOT="$D/room-control.png" \
+  node services/livekit/smoke/run.mjs                 # Origin + Edge + Bridge + интерфейс
+SMOKE_SCREENSHOT="$D/room-control.png" \
+  node services/livekit/smoke/run.mjs                 # Всё, режим по умолчанию
+```
 
-### Room control
+В audio-режиме Edge и Bridge не требуются. В control/all снимок делается после
+нажатия настоящей кнопки руки listener на Edge. Откройте PNG и проверьте реальный
+интерфейс. `SMOKE_SCREENSHOT` должен быть абсолютным путём к файлу в существующем
+каталоге. Без него файл остаётся в системном временном каталоге; путь выводится
+в отчёте. Сам runner не удаляет снимок.
 
-* Real reliable `vks.control.request.v1` commands resolve correlated
-  `vks.control.state.v1` snapshots, with monotonic revisions per authority epoch.
-* Origin/Edge share epoch, participant count and raised hands. Explicit repeated
-  hand assignment does not duplicate hands; guests do not receive host lists or
-  permission authority.
-* Origin permission commands actually enable an Edge microphone publication;
-  revocation removes that actual publication. All three permission sources are
-  checked after settled application, not only command acknowledgement.
-* Signaling resume preserves SID, hand and permissions. SDK full reconnect
-  preserves authority state and retires the replaced SID. A fresh manual admission
-  creates a new SID, clears the hand, resets true overrides to defaults and
-  preserves explicit false overrides. An old target SID is rejected. An old
-  admission JWT cannot replace the current live participant.
-* With only an Edge participant remaining, actual Origin `ListRooms` and control
-  snapshots remain live across a 12-second upstream idle sweep window.
-* After everyone leaves, the runner polls the real Origin room-list API until
-  deletion (25-second bound), then rejoins and requires a different epoch,
-  default permissions, no old hands and no old presence. Short private room
-  timeouts are essential; there is no lease-expiry wait.
+Переменные окружения:
 
-## Isolation and output
+* `SMOKE_MODE`: `all`, `audio`, `control`.
+* `LIVEKIT_URL`: `ws://127.0.0.1:17880`; `LIVEKIT_EDGE_URL`: `ws://127.0.0.1:18880`.
+* `NATS_URL`: `nats://127.0.0.1:14222`, только отдельный Core без аутентификации.
+* `LIVEKIT_NODE_ID`: `origin-1`; `LIVEKIT_EDGE_NODE_ID`: `edge-1`.
+* `LIVEKIT_API_KEY`: `devkey`; `LIVEKIT_API_SECRET`: `secret`.
+* `LIVEKIT_EDGE_API_KEY`, `LIVEKIT_EDGE_API_SECRET`: отдельные ключи Edge,
+  если отличаются; по умолчанию используются ключи Origin.
+* `SMOKE_SCREENSHOT`: абсолютный путь к PNG.
+* `CHROMIUM`: абсолютный путь к исполняемому Chromium.
+* `AGENT_BROWSER_BIN`: путь к CLI, не команда с аргументами.
 
-JSON stage records include decoded audio statistics, SID/SSRC, concise SDP or
-control epoch. Success ends with `PASS native SFU <mode> browser smoke` (exit 0);
-errors include the failing stage and recent real snapshots (exit 1). The global
-watchdog is 240 seconds; normal stages use narrow bounded waits.
+## Что проверяется
 
-Each run uses one random room, a capability-scoped loopback HTTP server, its own
-headless browser session and temporary profile. Inherited browser provider,
-CDP/profile/state/proxy settings are ignored. No user tab, global runtime,
-existing server configuration, OS network setting or application data is changed.
-SIGINT/SIGTERM and completion close only owned connections/browser/profile.
+### Пять аудиослотов
+
+* WebAudio-источники 440/880 Гц кодируются настоящим микрофонным Opus. A → B → A
+  проверяется по декодированным RMS/частоте, а не только по карте источников.
+  Звук не выводится в динамики.
+* До RTP существуют ровно пять персональных `slot:0`…`slot:4`, SDP/MSID,
+  согласованные SSRC, Opus/48000 и настоящие receivers. Пустые слоты не обязаны
+  выдавать `TrackSubscribed`.
+* Смена говорящего сохраняет слот, Track SID, SSRC, receiver, audio element,
+  число offer и подписки. Звучит ровно один слот.
+* Надёжные карты `audio.slots` проверяются по sender, пяти строкам, отсутствию
+  себя/дублей, соответствию декодированному источнику и периодическому обновлению.
+* Чужие персональные SID запрашиваются через сырой SDK signaling и не должны
+  попасть в SDP/receivers атакующего. Подписка на исходный микрофон запрещена.
+* Unsubscribe останавливает RTP/звук; resubscribe возвращает тот же SSRC.
+  Signal resume сохраняет SID/receivers; полный SDK reconnect возвращает ровно
+  пять слотов и готовое управление без обновления grants.
+* Нет HTTP-выдачи прав, медиализа или таймера продления.
+
+### Управление комнатой и настоящий интерфейс
+
+* Используются только `vks.control.request.v2` / `vks.control.state.v2` и настоящий
+  web `RoomControl`. Завершение отправки команды не считается её исполнением:
+  ожидаются состояние, DOM и SDK grants, без ACK, версий, повторов или sync в цикле.
+* Три участника без треков видны на обоих SFU. Гость не получает чужие SID/права.
+  Отказ гостю адресный, некорректные запросы отвергаются.
+* `set_hand(true), true, false` с Edge даёт ровно два упорядоченных перехода у
+  отправителя и слушателей Origin без дополнительного sync.
+* Решение Origin действительно позволяет опубликовать микрофон Edge; запрет
+  удаляет настоящую публикацию. Проверяются все три источника и SDK grants.
+* Signal resume сохраняет SID, руку и права. Полный SDK reconnect сохраняет
+  решения и отсекает заменённый SID. Новый ручной вход меняет SID, снимает руку,
+  сбрасывает временные разрешения и сохраняет явные запреты. Старые SID/JWT не
+  могут заменить текущего участника.
+* После проверки трёх участников открывается iframe с настоящим `#room` из web,
+  стилями, эмблемой и собранным `enterRoom`, без lobby/app.js. CLI нажимает `#hand`:
+  кнопка становится «Опустить руку», а host видит listener. На этом этапе
+  сохраняется полноразмерный снимок.
+* Stop при живых listener и remote отключает обоих Edge-людей, но не host/guest
+  Origin. Интерфейс предлагает повторный вход; руки и присутствие Edge исчезают.
+  После нового start прежние credentials проверяются **до** выдачи свежих:
+  старый API join ещё действителен, но JWT прежней пары отвергается. Свежий вход
+  получает другой SID, без прежней руки, с правильными правами и списком.
+* Единственный Edge-участник удерживает настоящую Origin комнату через
+  12-секундное окно idle sweep; проверяется реальный `ListRooms` и живая проекция.
+* После всех leave мост явно останавливается: он сам удерживает комнату.
+  Runner ждёт реального удаления (не более 25 секунд), входит на Origin заново
+  и проверяет исходные права, пустую историю рук и отсутствие прежних участников.
+
+## Изоляция и результат
+
+JSON-записи содержат этапы, SID/SSRC и декодированную статистику, но не JWT или
+служебные credentials. Успех заканчивается
+`PASS native SFU <mode> browser smoke` и кодом 0. Ошибка содержит этап и последние
+настоящие состояния, код выхода 1. Общий предел — 240 секунд; отдельные ожидания
+ограничены.
+
+Каждый запуск получает случайную комнату, capability-URL на loopback HTTP,
+отдельную headless browser session и временный профиль. Унаследованные настройки
+CDP/provider/profile/state/proxy игнорируются. Чужие вкладки, работающие сервисы,
+конфигурация сети и данные приложения не меняются. По окончании и SIGINT/SIGTERM
+закрываются только свои браузер/соединения/профиль и собственная пара Bridge.
+После проверки остановите только запущенные для неё процессы и удалите свой `D`.

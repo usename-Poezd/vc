@@ -152,6 +152,7 @@ func (r *Router) Select(ctx context.Context, meetingID string) (Node, error) {
 				e.Instance == selected.Instance && e.Upstream == selected.Upstream {
 				current, err := r.selectRoute(latest, false, now)
 				if err == nil && current.ID == selected.Node {
+					current.BridgeSession = selected.Command + ":" + selected.Instance
 					return current, nil
 				}
 				break

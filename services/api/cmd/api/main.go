@@ -94,8 +94,8 @@ func serve(ctx context.Context, key tokens.AccessKey) error {
 	defer recorder.Close()
 
 	bridge, err := routing.NewBridgeController(ctx, db, nc, router, bridgeURLs,
-		func(node, meeting, edge string, now time.Time) (string, error) {
-			return keys[node].BridgeToken(meeting, edge, now)
+		func(node, meeting, edge, origin, command string, now time.Time) (string, error) {
+			return keys[node].BridgeToken(meeting, edge, origin, command, now)
 		})
 	if err != nil {
 		return fmt.Errorf("initialize bridge orchestration: %w", err)

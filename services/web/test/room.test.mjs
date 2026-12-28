@@ -4,10 +4,11 @@ import { browser, flush, load } from './helpers.mjs';
 
 const meeting = { meeting_id: 'meeting', title: 'Встреча', states: { meeting_state: 'live' } };
 const edge = { node_id: 'edge-1', ws_url: 'wss://edge', token: 'session', audio_mode: 'native' };
-const ownState = () => ({ is_host: false, count: 8, self: { user_id: 'student', hand_raised: false }, raised_hands: [] });
-const hostState = () => ({ is_host: true, count: 8, self: { user_id: 'teacher', hand_raised: false },
+const ownState = () => ({ is_host: false, count: 2, roster: ['student', 'teacher'],
+  self: { user_id: 'student', hand_raised: false }, raised_hands: [] });
+const hostState = () => ({ is_host: true, count: 2, roster: ['student', 'teacher'], self: { user_id: 'teacher', hand_raised: true },
   raised_hands: [{ user_id: 'teacher' }, { user_id: 'student' }], participants: [
-    { user_id: 'student', participant_sid: 'PA_student', permissions: { microphone: false, camera: true, screen: false }, pending: false },
+    { user_id: 'student', participant_sid: 'PA_student', permissions: { microphone: false, camera: true, screen: false } },
   ] });
 
 async function setup({ state = ownState(), command } = {}) {
@@ -49,6 +50,8 @@ async function setup({ state = ownState(), command } = {}) {
 
 for (const state of [ownState(), hostState()]) {
   test(`everyone can raise and withdraw their own hand (host=${state.is_host}) without device capture`, async () => {
+    state.self.hand_raised = false;
+    state.raised_hands = state.raised_hands.filter(hand => hand.user_id !== state.self.user_id);
     const app = await setup({ state });
     assert.equal(app.get('#hand').hidden, false);
     app.get('#hand').onclick(); await flush();
@@ -74,10 +77,11 @@ test('hands are visible to everyone and only hosts receive per-source participan
   assert.deepEqual(app.events[1], { action: 'set_permission', user_id: 'student', participant_sid: 'PA_student', source: 'microphone', allowed: true });
   assert.equal(row.children[1].textContent, 'Запретить микрофон');
   assert.equal(row.children[2].textContent, 'Запретить камеру');
-  assert.match(app.get('#status').textContent, /Участников: 8/);
+  assert.match(app.get('#status').textContent, /Участников: 2/);
   assert.equal(app.calls[0].toggles, 0);
   await app.close();
-  const guest = await setup({ state: { ...ownState(), raised_hands: state.raised_hands } });
+  const guest = await setup({ state: { ...ownState(), self: { user_id: 'student', hand_raised: true },
+    raised_hands: state.raised_hands } });
   assert.equal(guest.get('#participants').hidden, true);
   assert.equal(guest.get('#participant-list').children.length, 0);
   assert.equal(guest.get('#hands').children.length, 2);
@@ -109,10 +113,11 @@ test('account and anonymous twins have neutral names while commands retain IDs a
   const account = 'acct_ABCDEF', owner = 'anon_UVWXYZ', guest = 'guest_GHIJKL';
   const state = hostState();
   state.self.user_id = account;
+  state.roster = [account, owner, guest].sort(); state.count = 3;
   state.display_names = { [account]: 'Анна', [owner]: 'Анна', [guest]: 'Анна' };
   state.raised_hands = [account, owner, guest].map(user_id => ({ user_id }));
   state.participants = [owner, guest].map(user_id => ({
-    user_id, participant_sid: `PA_${user_id}`, permissions: { microphone: false, camera: false, screen: false }, pending: false,
+    user_id, participant_sid: `PA_${user_id.replaceAll('_', '')}`, permissions: { microphone: false, camera: false, screen: false },
   }));
   const app = await setup({ state });
   assert.deepEqual(app.get('#hands').children.map(element => element.textContent),
@@ -122,22 +127,22 @@ test('account and anonymous twins have neutral names while commands retain IDs a
   assert.equal(rows[1].children[1].attributes.get('aria-label'), 'Анна · гость GHIJKL: Разрешить микрофон');
   const rejoined = structuredClone(state);
   rejoined.display_names[owner] = 'Мария';
-  rejoined.participants[0].participant_sid = 'PA_owner_rejoined';
+  rejoined.participants[0].participant_sid = 'PA_ownerrejoined';
   app.calls[0].snapshot(rejoined);
   assert.deepEqual(app.get('#participant-list').children, rows);
   assert.equal(rows[0].children[0].textContent, 'Мария · UVWXYZ');
   rows[0].children[1].onclick(); await flush();
   rows[1].children[1].onclick(); await flush();
   assert.deepEqual(app.events.slice(1), [
-    { action: 'set_permission', user_id: owner, participant_sid: 'PA_owner_rejoined', source: 'microphone', allowed: true },
-    { action: 'set_permission', user_id: guest, participant_sid: `PA_${guest}`, source: 'microphone', allowed: true },
+    { action: 'set_permission', user_id: owner, participant_sid: 'PA_ownerrejoined', source: 'microphone', allowed: true },
+    { action: 'set_permission', user_id: guest, participant_sid: `PA_${guest.replaceAll('_', '')}`, source: 'microphone', allowed: true },
   ]);
   await app.close();
 
   for (const user_id of [account, owner]) {
     const viewer = await setup({ state: {
-      ...ownState(), self: { user_id, hand_raised: false }, display_names: state.display_names,
-      raised_hands: state.raised_hands, participants: state.participants,
+      ...ownState(), roster: state.roster, count: 3, self: { user_id, hand_raised: false }, display_names: state.display_names,
+      raised_hands: state.raised_hands.filter(hand => hand.user_id !== user_id),
     } });
     assert.equal(viewer.get('#participants').hidden, true, 'identity prefix never grants host controls');
     assert.equal(viewer.get('#participant-list').children.length, 0);
@@ -147,23 +152,49 @@ test('account and anonymous twins have neutral names while commands retain IDs a
   }
 });
 
-test('commands wait for authoritative snapshots and pending state is reconciled by server pushes', async () => {
-  let finish;
-  const app = await setup({ state: hostState(), command: () => new Promise(resolve => { finish = resolve; }) });
+test('repeated clicks keep assigning visible rights without ACK gating or optimistic changes', async () => {
+  const finishes = [];
+  const app = await setup({ state: hostState(), command: () => new Promise(resolve => { finishes.push(resolve); }) });
   const row = app.get('#participant-list').children[0];
   row.children[1].onclick(); await flush();
-  assert.ok(row.children.slice(1).every(button => button.disabled));
-  row.children[2].onclick(); await flush();
-  assert.equal(app.events.length, 2, 'no duplicate command while acknowledgement is pending');
+  assert.ok(row.children.slice(1).every(button => !button.disabled));
+  row.children[1].onclick(); await flush();
+  assert.deepEqual(app.events.slice(1), [1, 2].map(() => ({ action: 'set_permission', user_id: 'student',
+    participant_sid: 'PA_student', source: 'microphone', allowed: true })));
   assert.equal(row.children[1].textContent, 'Разрешить микрофон', 'no optimistic rights');
-  const state = hostState(); state.participants[0].permissions.microphone = true; state.participants[0].pending = true;
-  app.calls[0].snapshot(state); finish(); await flush();
-  assert.match(row.children[0].textContent, /Ожидаем подтверждения/);
+  finishes.forEach(finish => finish()); await flush();
+  assert.equal(row.children[1].textContent, 'Разрешить микрофон', 'publish completion is not an authoritative decision');
+  const state = hostState(); state.participants[0].permissions.microphone = true;
+  app.calls[0].snapshot(state);
   assert.equal(row.children[1].textContent, 'Запретить микрофон');
-  const applied = structuredClone(state); applied.participants[0].pending = false;
-  app.calls[0].snapshot(applied);
-  assert.doesNotMatch(row.children[0].textContent, /Ожидаем/);
-  assert.equal(app.timers.size, 0, 'there is no participation or audio HTTP polling');
+  assert.equal(row.children[0].textContent, 'student');
+  assert.equal(app.timers.size, 0);
+  await app.close();
+});
+
+test('hand repeats assign the last visible value until a delta and asynchronous refusal is not retried', async () => {
+  const app = await setup({ command: async () => {} });
+  app.get('#hand').onclick(); app.get('#hand').onclick(); await flush();
+  assert.deepEqual(app.events.slice(1), [{ action: 'set_hand', raised: true }, { action: 'set_hand', raised: true }]);
+  assert.equal(app.get('#hand').textContent, 'Поднять руку');
+  app.calls[0].controlError({ code: 'forbidden' });
+  assert.match(app.get('#participation-status').textContent, /Действие запрещено/);
+  assert.equal(app.events.length, 3);
+  const next = ownState(); next.self.hand_raised = true; next.raised_hands = [{ user_id: 'student' }];
+  app.calls[0].snapshot(next);
+  assert.equal(app.get('#hand').textContent, 'Опустить руку');
+  assert.equal(app.get('#participation-status').hidden, true);
+  await app.close();
+});
+
+test('terminal disables controls but keeps the media connection until explicit leave', async () => {
+  const app = await setup();
+  app.calls[0].control.ready = false;
+  app.calls[0].controlError({ code: 'meeting_ended' });
+  assert.equal(app.get('#hand').disabled, true);
+  assert.match(app.get('#participation-status').textContent, /Встреча завершена/);
+  assert.equal(app.calls[0].disconnects, 0);
+  assert.equal(app.get('#leave').disabled, false);
   await app.close();
 });
 
@@ -194,7 +225,7 @@ test('leaving aborts pending commands and removes every old control handler', as
   row.children[1].onclick(); await flush();
   await app.close();
   assert.equal(signal.aborted, true);
-  fail({ code: 'timeout' }); await flush();
+  fail({ code: 'authority_unavailable' }); await flush();
   assert.equal(app.get('#room').hidden, true);
   assert.equal(app.get('#hand').onclick, null);
   assert.ok(row.children.slice(1).every(button => button.onclick === null));

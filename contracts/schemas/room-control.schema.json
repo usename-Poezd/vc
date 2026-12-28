@@ -1,11 +1,10 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "title": "SFU-authoritative room control v1",
+  "title": "Управление комнатой Origin: браузер v2, допуск и lifecycle v1",
   "x-owner": "sfu",
   "oneOf": [{"$ref":"#/$defs/admission_request"},{"$ref":"#/$defs/admission"},{"$ref":"#/$defs/occupancy_request"},{"$ref":"#/$defs/lifecycle"},{"$ref":"#/$defs/request"},{"$ref":"#/$defs/state"}],
   "$defs": {
-    "sid": {"type":"string","pattern":"^PA_[A-Za-z0-9]+$","maxLength":128},
-    "request_id": {"type":"string","minLength":1,"maxLength":128},
+    "sid": {"type":"string","pattern":"^PA_[A-Za-z0-9]{1,125}$","maxLength":128},
     "occupancy_request": {
       "type":"object","additionalProperties":false,
       "required":["version","meeting_id"],
@@ -25,32 +24,64 @@
     },
     "lifecycle": {"type":"object","additionalProperties":false,"required":["version","meeting_id","state"],"properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"},"state":{"const":"ended"}},"description":"API-only durable end delivery over Core NATS. Reply exact ASCII ok after terminal ended is applied or room is absent. End explicitly revokes all managed human publication, including hosts, and blocks new controls/admissions; existing transports/listening remain until actual room closes. Repeated delivery is idempotent."},
     "request": {
-      "type":"object","additionalProperties":false,"required":["version","request_id","action"],
-      "description":"Reserved reliable DataChannel vks.control.request.v1, intercepted by SFU and never forwarded. Authenticated managed session only, explicit assignments with bounded per-session deduplication. No arbitrary data permission. Host control remains valid for the admitted session regardless of API JWT expiry.",
-      "properties":{"version":{"const":1},"request_id":{"$ref":"#/$defs/request_id"},"action":{"enum":["sync","set_hand","set_permission"]},"raised":{"type":"boolean"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"participant_sid":{"$ref":"#/$defs/sid"},"source":{"enum":["microphone","camera","screen"]},"allowed":{"type":"boolean"}},
+      "type":"object","additionalProperties":false,"required":["action"],
+      "description":"Только reliable vks.control.request.v2, UTF-8 JSON до 4096 байт без дублирующихся ключей. SFU поглощает topic после транспортной дедупликации, не пересылает пакет. Личность задаётся живым управляемым транспортом, а не JSON. Команды — явные идемпотентные присваивания без ACK, ID запроса и номера состояния; publishData подтверждает только отправку. Права не зависят от срока API JWT.",
+      "properties":{"action":{"enum":["sync","set_hand","set_permission"]},"raised":{"type":"boolean"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"participant_sid":{"$ref":"#/$defs/sid"},"source":{"enum":["microphone","camera","screen"]},"allowed":{"type":"boolean"}},
       "allOf":[
         {"if":{"properties":{"action":{"const":"set_hand"}}},"then":{"required":["raised"]},"else":{"not":{"required":["raised"]}}},
         {"if":{"properties":{"action":{"const":"set_permission"}}},"then":{"required":["user_id","participant_sid","source","allowed"]},"else":{"not":{"anyOf":[{"required":["user_id"]},{"required":["participant_sid"]},{"required":["source"]},{"required":["allowed"]}]}}}
       ]
     },
-    "participant": {"type":"object","additionalProperties":false,"required":["user_id","participant_sid","permissions","pending"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"},"participant_sid":{"$ref":"#/$defs/sid"},"permissions":{"$ref":"common.schema.json#/$defs/media_permissions"},"pending":{"type":"boolean"}}},
+    "participant": {"type":"object","additionalProperties":false,"required":["user_id","participant_sid","permissions"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"},"participant_sid":{"$ref":"#/$defs/sid"},"permissions":{"$ref":"common.schema.json#/$defs/media_permissions"}}},
     "participation": {
       "type":"object","additionalProperties":false,"required":["is_host","self","raised_hands","count","roster"],
       "properties":{
         "is_host":{"type":"boolean"},
         "self":{"type":"object","additionalProperties":false,"required":["user_id","hand_raised"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"},"hand_raised":{"type":"boolean"}}},
-        "raised_hands":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["user_id"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"}}}},
-        "roster":{"type":"array","uniqueItems":true,"items":{"$ref":"common.schema.json#/$defs/id"},"description":"All active user IDs in snapshot order, including self when active. count equals roster length; an empty roster is []."},
-        "display_names":{"type":"object","propertyNames":{"$ref":"common.schema.json#/$defs/id"},"additionalProperties":{"$ref":"common.schema.json#/$defs/display_name"},"description":"Optional display-only metadata for active IDs; keys must be a subset of roster (checked by browser/runtime, not expressible by standard JSON Schema). Unnamed IDs use their normal ID fallback; equal names never merge identities. Omitted when no names or when names alone exceed the 65536-byte browser frame limit."},
-        "count":{"type":"integer","minimum":0},"participants":{"type":"array","items":{"$ref":"#/$defs/participant"}}
+        "raised_hands":{"type":"array","uniqueItems":true,"maxItems":512,"items":{"type":"object","additionalProperties":false,"required":["user_id"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"}}}},
+        "roster":{"type":"array","uniqueItems":true,"maxItems":512,"items":{"$ref":"common.schema.json#/$defs/id"},"description":"Активные ID по возрастанию, включая себя, если он входит в эту часть снимка. count равен длине roster этой части; пустой roster — []."},
+        "display_names":{"type":"object","minProperties":1,"maxProperties":512,"propertyNames":{"$ref":"common.schema.json#/$defs/id"},"additionalProperties":{"$ref":"common.schema.json#/$defs/display_name"},"description":"Необязательные отображаемые имена только ID из roster. При отсутствии имён поле опускается. Одинаковые имена не объединяют ID. При превышении 65536 байт снимок сначала сериализуется без имён, затем при необходимости делится по 32 записи без изменения сохранённого состояния."},
+        "count":{"type":"integer","minimum":0,"maximum":512},"participants":{"type":"array","uniqueItems":true,"maxItems":512,"items":{"$ref":"#/$defs/participant"}}
       },
-      "allOf":[{"if":{"properties":{"is_host":{"const":true}}},"then":{"required":["participants"]},"else":{"not":{"required":["participants"]}}}]
+      "allOf":[{"if":{"properties":{"is_host":{"const":true}}},"then":{"required":["participants"]},"else":{"not":{"required":["participants"]}}}],
+      "description":"Снимок либо его часть. self и is_host одинаковы во всех частях; roster, raised_hands, display_names, participants и count относятся к части. Только host получает participants без себя. Сортировка по ID, уникальность ID/SID, соответствие списков, рук, имён и count, отсутствие себя в participants и непротиворечивость self проверяются потребителем до атомарного применения. Сборка не превышает 512 уникальных людей."
+    },
+    "snapshot": {
+      "type":"object","additionalProperties":false,"required":["event","participation"],
+      "properties":{"event":{"const":"snapshot"},"participation":{"$ref":"#/$defs/participation"},"more":{"const":true}},
+      "description":"Местный полный снимок после sync; до ACTIVE, Writable и authoritative joined откладывается. more=true только у непоследних частей по 32 записи; последняя опускает more. Между частями нет дельт. Полный валидный снимок в syncing атомарно восстанавливает ready."
+    },
+    "participant_joined": {
+      "type":"object","additionalProperties":false,"required":["event","user_id","hand_raised"],
+      "properties":{"event":{"const":"participant_joined"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"hand_raised":{"type":"boolean"},"display_name":{"$ref":"common.schema.json#/$defs/display_name"},"participant":{"$ref":"#/$defs/participant"}},
+      "description":"Добавляет активный ID, имя и руку. participant допустим только для чужого joined у host; его user_id должен совпадать с внешним user_id. Роль, принадлежность SID и соответствие полей проверяет потребитель."
+    },
+    "participant_left": {
+      "type":"object","additionalProperties":false,"required":["event","user_id"],
+      "properties":{"event":{"const":"participant_left"},"user_id":{"$ref":"common.schema.json#/$defs/id"}}
+    },
+    "hand_changed": {
+      "type":"object","additionalProperties":false,"required":["event","user_id","raised"],
+      "properties":{"event":{"const":"hand_changed"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"raised":{"type":"boolean"}}
+    },
+    "permissions_changed": {
+      "type":"object","additionalProperties":false,"required":["event","participant"],
+      "properties":{"event":{"const":"permissions_changed"},"participant":{"$ref":"#/$defs/participant"}},
+      "description":"Только host, для точного текущего SID. Клиент-цель получает фактические grants через SDK; событие не включает устройство автоматически."
+    },
+    "error": {
+      "type":"object","additionalProperties":false,"required":["event","error"],
+      "properties":{"event":{"const":"error"},"error":{"enum":["forbidden","invalid_request","stale_session","authority_unavailable"]}},
+      "description":"Только инициатору, без снимка, корреляционного ID или повторной команды."
+    },
+    "room_ended": {
+      "type":"object","additionalProperties":false,"required":["event"],
+      "properties":{"event":{"const":"room_ended"}},
+      "description":"Необратимый terminal, в том числе во время sync; отображается как meeting_ended. Отзывает публикацию всех ролей, но сам не закрывает слушателей."
     },
     "state": {
-      "type":"object","additionalProperties":false,"required":["version","epoch","revision"],
-      "properties":{"version":{"const":1},"epoch":{"type":"string","minLength":1,"maxLength":128},"revision":{"type":"integer","minimum":0},"request_id":{"$ref":"#/$defs/request_id"},"error":{"enum":["forbidden","stale_session","stale_revision","meeting_ended","authority_unavailable","invalid_request"]},"participation":{"$ref":"#/$defs/participation"}},
-      "anyOf":[{"required":["participation"]},{"required":["error"]}],
-      "description":"Reliable vks.control.state.v1 from vks:control. Revisions are monotonic within epoch; a new epoch requires full sync. Correlated snapshots acknowledge explicit commands; unsolicited pushes omit request_id. Errors include current participation when available. Host participants excludes self. Rights/hands/presence live only in the actual Origin room, not SQL or leases."
+      "oneOf":[{"$ref":"#/$defs/snapshot"},{"$ref":"#/$defs/participant_joined"},{"$ref":"#/$defs/participant_left"},{"$ref":"#/$defs/hand_changed"},{"$ref":"#/$defs/permissions_changed"},{"$ref":"#/$defs/error"},{"$ref":"#/$defs/room_ended"}],
+      "description":"Только reliable vks.control.state.v2 от vks:control, UTF-8 JSON до 65536 байт без дублирующихся ключей. Строгие непересекающиеся формы event без version, epoch, revision, request_id и pending. Дельты не делятся. Гость не получает чужие SID или права; этот ролевой контекст проверяется вне JSON Schema."
     }
   }
 }

@@ -31,7 +31,6 @@ export async function enterRoom(
 ) {
   let closed = false;
   let connected = false;
-  let controlBusy = false;
   let state: Participation | undefined;
   let participationMessage = '';
   const lifetime = new AbortController();
@@ -76,7 +75,7 @@ export async function enterRoom(
       button.title = call.allowed(source) ? `${active ? 'Выключить' : 'Включить'} ${names[source]}` : 'Запрещено организатором';
     }
 
-    const disabled = !connected || call.reconnecting || controlBusy || !call.control.ready || !state;
+    const disabled = !connected || call.reconnecting || !call.control.ready || !state;
     hand.hidden = false;
     hand.disabled = disabled;
     hand.textContent = state?.self.hand_raised ? 'Опустить руку' : 'Поднять руку';
@@ -133,7 +132,7 @@ export async function enterRoom(
       }
       row.sid = person.participant_sid;
       const label = participantLabel(person.user_id, state?.display_names);
-      row.label.textContent = `${label}${person.pending ? ' · Ожидаем подтверждения' : ''}`;
+      row.label.textContent = label;
       for (const [source, button] of row.buttons) {
         button.textContent = `${person.permissions[source] ? 'Запретить' : 'Разрешить'} ${names[source]}`;
         button.setAttribute('aria-label', `${label}: ${button.textContent}`);
@@ -152,11 +151,9 @@ export async function enterRoom(
     const messages: Record<string, string> = {
       forbidden: 'Действие запрещено организатором.',
       stale_session: 'Сессия участника изменилась. Выберите участника снова.',
-      stale_revision: 'Состояние комнаты изменилось. Повторите действие.',
       meeting_ended: 'Встреча завершена. Текущее медиасоединение можно покинуть кнопкой ниже.',
       authority_unavailable: 'Управление комнатой временно недоступно. Проверьте соединение.',
       invalid_request: 'Не удалось выполнить действие.',
-      timeout: 'Сервер не подтвердил действие. Повторите запрос.',
     };
     participationMessage = messages[error.code] ?? 'Не удалось выполнить действие.';
     report(participationMessage);
@@ -164,8 +161,7 @@ export async function enterRoom(
   }
 
   async function control(operation: () => Promise<void>) {
-    if (closed || controlBusy || !call.control.ready) return;
-    controlBusy = true;
+    if (closed || !call.control.ready) return;
     participationMessage = '';
     report();
     update();
@@ -174,7 +170,6 @@ export async function enterRoom(
     } catch (error) {
       controlError(error as ControlError);
     } finally {
-      controlBusy = false;
       update();
     }
   }

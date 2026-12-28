@@ -14,7 +14,11 @@ const freshness = 10 * time.Second
 const assignmentMbps = 2.0
 
 // Node содержит публичную точку сигнализации, но не учётные данные узла.
-type Node struct{ ID, URL string }
+type Node struct {
+	ID, URL string
+	// Только для Edge после проверки живой пары перед выдачей JWT.
+	BridgeSession string
+}
 
 type snapshot struct {
 	ID      string `json:"node_id"`

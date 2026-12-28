@@ -22,7 +22,7 @@ type bridgeAttempt struct {
 
 // BridgeSigner выпускает двунаправленный медиатокен для одной стороны каскада.
 // Обе стороны видимы в комнате; edgeID задаёт служебную identity.
-type BridgeSigner func(nodeID, meetingID, edgeID string, now time.Time) (string, error)
+type BridgeSigner func(nodeID, meetingID, edgeID, originID, commandID string, now time.Time) (string, error)
 
 type bridgeConnection struct {
 	URL   string `json:"ws_url"`
@@ -232,7 +232,7 @@ func (c *BridgeController) command(v route, e edge, live bool, now time.Time) (b
 	if !live {
 		return cmd, nil
 	}
-	if e.State == "stopped" || e.State == "failed" {
+	if e.Upstream != v.Origin || e.State == "stopped" || e.State == "failed" {
 		return bridgeCommand{}, errUnavailable
 	}
 
@@ -252,11 +252,11 @@ func (c *BridgeController) command(v route, e edge, live bool, now time.Time) (b
 	if edgeURL == "" {
 		edgeURL = edgeNode.URL
 	}
-	upToken, err := c.sign(e.Upstream, v.Meeting, e.Node, now)
+	upToken, err := c.sign(e.Upstream, v.Meeting, e.Node, v.Origin, e.Command, now)
 	if err != nil {
 		return bridgeCommand{}, err
 	}
-	edgeToken, err := c.sign(e.Node, v.Meeting, e.Node, now)
+	edgeToken, err := c.sign(e.Node, v.Meeting, e.Node, v.Origin, e.Command, now)
 	if err != nil {
 		return bridgeCommand{}, err
 	}

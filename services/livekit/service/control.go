@@ -5,6 +5,7 @@ import (
 
 	"github.com/pkg/errors"
 
+	"github.com/livekit/livekit-server/pkg/roomcontrol"
 	"github.com/livekit/livekit-server/pkg/routing"
 	"github.com/livekit/livekit-server/pkg/rtc"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
@@ -12,21 +13,12 @@ import (
 	"github.com/livekit/protocol/livekit"
 )
 
-func (r *RoomManager) installControlRoomFactory() {
-	rtc.SetControlRoomFactory(func(ctx context.Context, name string) (func(), error) {
-		room, err := r.getOrCreateRoom(ctx, &livekit.CreateRoomRequest{Name: name})
-		if err != nil {
-			return nil, err
-		}
-		return room.Release, nil
-	})
-}
-
 // Keep duplicate joins serialized from participant lookup through Room.Join.
-// Until Join succeeds, both an early return and transport close cancel admission.
+// A resume never acquires cancellation ownership of the live registration.
 type controlAdmission struct {
-	unlock func()
-	cancel func()
+	unlock   func()
+	session  *roomcontrol.LocalSession
+	rollback bool
 }
 
 func (a *controlAdmission) begin(ctx context.Context, room *rtc.Room, pi *routing.ParticipantInit, sid livekit.ParticipantID) (types.LocalParticipant, error) {
@@ -38,31 +30,37 @@ func (a *controlAdmission) begin(ctx context.Context, room *rtc.Room, pi *routin
 	participant := room.GetParticipant(pi.Identity)
 	join := pi.Grants.Attributes["vks_join_id"]
 	if pi.Reconnect && participant != nil {
-		// A failed resume must not retire an already live transport registration.
 		if pi.ID != participant.ID() || participant.ClaimGrants().Attributes["vks_join_id"] != join {
 			return nil, errors.New("stale_session")
 		}
 		sid = participant.ID()
 	} else {
-		meeting, user := string(room.Name()), string(pi.Identity)
-		a.cancel = func() { rtc.CancelControlAdmission(meeting, user, string(sid)) }
+		a.rollback = true
 	}
-	return participant, rtc.AdmitControl(ctx, string(room.Name()), string(pi.Identity), join, string(sid))
+	var err error
+	a.session, err = room.AdmitControl(ctx, string(pi.Identity), join, string(sid), pi.Grants.Attributes["vks_bridge_session"])
+	return participant, err
 }
 
 func (a *controlAdmission) finish() {
-	if a.cancel != nil {
-		a.cancel()
+	if a.rollback && a.session != nil {
+		a.session.Close()
 	}
 	if a.unlock != nil {
 		a.unlock()
 	}
 }
 
-func (a *controlAdmission) onClose(participant types.LocalParticipant) {
-	if cancel := a.cancel; cancel != nil {
-		participant.AddOnClose("vks:admission", func(types.LocalParticipant) { cancel() })
+func (a *controlAdmission) onClose(room *rtc.Room, participant types.LocalParticipant) bool {
+	return room.BindControlParticipant(participant, a.session)
+}
+
+func (a *controlAdmission) transfer(participant types.LocalParticipant) bool {
+	if participant.IsClosed() || a.session != nil && !a.session.Live() {
+		return false
 	}
+	a.rollback = false
+	return true
 }
 
 func refreshTokenGrants(grants *auth.ClaimGrants) *auth.ClaimGrants {

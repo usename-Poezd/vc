@@ -16,7 +16,10 @@ func testBridgeController(t *testing.T, r *Router) (*BridgeController, *[]bridge
 	t.Helper()
 	var sent []bridgeCommand
 	c := &BridgeController{router: r, urls: map[string]string{}, stopping: map[string]bool{},
-		sign: func(node, meeting, edge string, now time.Time) (string, error) {
+		sign: func(node, meeting, edge, origin, command string, now time.Time) (string, error) {
+			if origin == "" || command == "" {
+				t.Fatal("unbound bridge token")
+			}
 			return fmt.Sprintf("jwt:%s:%s:%s:%d", node, meeting, edge, now.Unix()), nil
 		},
 		publish: func(_ context.Context, subject string, data []byte) error {

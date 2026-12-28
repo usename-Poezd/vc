@@ -31,9 +31,9 @@ const unpublishGrace = 2 * time.Second
 
 // Run держит два соединения до отмены или первого сбоя. Автоматическое
 // переподключение намеренно не используется: контроллер должен отозвать ready.
-// ready вызывается ровно один раз после подключения обоих транспортов и первого
-// пересланного payload каждой существующей немьютированной публикации.
-func Run(ctx context.Context, upstreamURL, upstreamToken, edgeURL, edgeToken string, ready func()) error {
+// ready вызывается ровно один раз после готовности канала управления, обоих
+// транспортов и первого payload каждой немьютированной публикации.
+func Run(ctx context.Context, upstreamURL, upstreamToken, edgeURL, edgeToken, instance string, ready func(<-chan struct{})) error {
 	if ctx.Err() != nil {
 		return nil
 	}
@@ -74,15 +74,36 @@ func Run(ctx context.Context, upstreamURL, upstreamToken, edgeURL, edgeToken str
 			s.fail(errors.New("media: cannot connect to upstream SFU"))
 			return
 		}
+		s.identity = s.edge.LocalParticipant.Identity()
+		if !bridgeIdentity(s.identity) || s.upstream.LocalParticipant.Identity() != s.identity {
+			s.fail(errors.New("media: SFU bridge identities do not match"))
+			return
+		}
+		for _, room := range []*lksdk.Room{s.edge, s.upstream} {
+			if ctx.Err() != nil {
+				return
+			}
+			if err := room.LocalParticipant.EnsurePublisherConnected(); err != nil {
+				s.fail(errors.New("media: cannot connect publisher transport"))
+				return
+			}
+		}
 		close(joined)
 		<-ctx.Done()
 	}()
+	var control *roomControl
 	defer func() {
 		cancel()
+		if control != nil {
+			control.close()
+		}
 		for _, r := range s.tracks {
 			r.stop()
 		}
 		<-joinDone
+		if control != nil {
+			control.workers.Wait()
+		}
 		s.workers.Wait()
 	}()
 	select {
@@ -93,10 +114,6 @@ func Run(ctx context.Context, upstreamURL, upstreamToken, edgeURL, edgeToken str
 	if ctx.Err() != nil {
 		return s.failure()
 	}
-	s.identity = s.edge.LocalParticipant.Identity()
-	if !bridgeIdentity(s.identity) || s.upstream.LocalParticipant.Identity() != s.identity {
-		return errors.New("media: SFU bridge identities do not match")
-	}
 	for i := range s.directions {
 		d := &s.directions[i]
 		d.subscriber = d.source.LocalParticipant.GetSubscriberPeerConnection()
@@ -104,6 +121,11 @@ func Run(ctx context.Context, upstreamURL, upstreamToken, edgeURL, edgeToken str
 		if d.subscriber == nil || d.publisher == nil {
 			return errors.New("media: SFU media transport is unavailable")
 		}
+	}
+	var err error
+	control, err = s.openRoomControl(instance)
+	if err != nil {
+		return err
 	}
 	// SDK использует OnICEConnectionStateChange; этот hook его не заменяет.
 	watch := func(state webrtc.PeerConnectionState) {
@@ -135,9 +157,11 @@ func Run(ctx context.Context, upstreamURL, upstreamToken, edgeURL, edgeToken str
 		if s.upstream.ConnectionState() != lksdk.ConnectionStateConnected || s.edge.ConnectionState() != lksdk.ConnectionStateConnected {
 			return errDisconnected
 		}
-		if !announced && forwarding && transportsReady(s.directions[0].subscriber.ConnectionState(), s.directions[1].subscriber.ConnectionState()) && ctx.Err() == nil {
+		if !announced && forwarding && control.ready.Load() &&
+			transportsReady(s.directions[0].subscriber.ConnectionState(), s.directions[1].subscriber.ConnectionState()) &&
+			transportsReady(s.directions[0].publisher.ConnectionState(), s.directions[1].publisher.ConnectionState()) && ctx.Err() == nil {
 			announced = true
-			ready()
+			ready(ctx.Done())
 		}
 		select {
 		case <-ctx.Done():
@@ -346,8 +370,7 @@ func (s *session) reconcile() (bool, error) {
 				forwarding = forwarding && ready
 			}
 		}
-		// Пустая комната не запускает publisher PC: он согласуется SDK только
-		// при первой публикации. Subscriber PC обоих SFU остаются обязательными.
+		// Готовность publisher без RTP проверяется вместе с каналом управления.
 		if publishing {
 			forwarding = forwarding && d.publisher.ConnectionState() == webrtc.PeerConnectionStateConnected
 		}

@@ -20,7 +20,7 @@ func TestRunCancelledBeforeJoin(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	called := false
-	if err := Run(ctx, "invalid", "secret-upstream", "invalid", "secret-edge", func() { called = true }); err != nil {
+	if err := Run(ctx, "invalid", "secret-upstream", "invalid", "secret-edge", "56eab408-5b9d-4c75-9bab-0a6caf1c9406", func(<-chan struct{}) { called = true }); err != nil {
 		t.Fatal(err)
 	}
 	if called {
@@ -113,7 +113,7 @@ func TestStarSourceSelectionRejectsLoopsAndServiceSources(t *testing.T) {
 	}
 }
 
-func TestEmptyRoomsDoNotWaitForAnUnusedPublisher(t *testing.T) {
+func TestEmptyRoomsDoNotWaitForMediaPayload(t *testing.T) {
 	origin, edge := lksdk.NewRoom(nil), lksdk.NewRoom(nil)
 	s := &session{
 		identity: "bridge:edge-1",
@@ -276,17 +276,28 @@ func connectedRemoteTracks(t *testing.T) [2]*webrtc.TrackRemote {
 }
 
 func TestReconnectRevokesSessionInsteadOfResuming(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	s := &session{ctx: ctx, cancel: cancel, changed: make(chan struct{}, 1), failures: make(chan error, 1)}
-	callbacks := s.callbacks()
-	callbacks.OnReconnecting()
-	if ctx.Err() == nil || !errors.Is(s.failure(), errDisconnected) {
-		t.Fatal("reconnecting did not terminate media session")
-	}
-	callbacks.OnDisconnected()
-	if err := s.failure(); err != nil {
-		t.Fatalf("duplicate disconnect replaced first failure: %v", err)
+	for _, reason := range []string{"reconnecting", "disconnected", "moved"} {
+		t.Run(reason, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			s := &session{ctx: ctx, cancel: cancel, changed: make(chan struct{}, 1), failures: make(chan error, 1)}
+			callbacks := s.callbacks()
+			switch reason {
+			case "reconnecting":
+				callbacks.OnReconnecting()
+			case "disconnected":
+				callbacks.OnDisconnected()
+			case "moved":
+				callbacks.OnRoomMoved("other-room", "other-token")
+			}
+			if ctx.Err() == nil || !errors.Is(s.failure(), errDisconnected) {
+				t.Fatal("SDK connection loss did not terminate media session")
+			}
+			callbacks.OnDisconnected()
+			if err := s.failure(); err != nil {
+				t.Fatalf("duplicate disconnect replaced first failure: %v", err)
+			}
+		})
 	}
 }
 

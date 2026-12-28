@@ -13,7 +13,19 @@
  	}
 --- localparticipant.go
 +++ localparticipant.go
-@@ -147,6 +147,10 @@
+@@ -56,6 +56,11 @@
+ 	}
+ }
+ 
++// EnsurePublisherConnected negotiates the publisher even without media tracks.
++func (p *LocalParticipant) EnsurePublisherConnected() error {
++	return p.engine.ensurePublisherConnected(true)
++}
++
+ // PublishTrack publishes a local track to the room.
+ // The track will be available to other participants in the room.
+ func (p *LocalParticipant) PublishTrack(track webrtc.TrackLocal, opts *TrackPublicationOptions, pubOpts ...LocalTrackPublishOption) (*LocalTrackPublication, error) {
+@@ -147,6 +152,10 @@
  		}
  	}
  

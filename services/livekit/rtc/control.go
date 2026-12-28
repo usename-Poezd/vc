@@ -4,91 +4,196 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
+	"sort"
 	"time"
 
-	top5 "github.com/livekit/livekit-server/pkg/top5"
+	"github.com/livekit/livekit-server/pkg/roomcontrol"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/protocol/livekit"
 	"google.golang.org/protobuf/proto"
 )
 
-// SetControlRoomFactory is installed by RoomManager, after its dependencies are
-// ready. The release function retains the actual Origin room during admission.
-func SetControlRoomFactory(ensure func(context.Context, string) (func(), error)) {
-	if slotBus != nil {
-		slotBus.SetRoomFactory(ensure)
+var controlBus *roomcontrol.Bus
+
+func StartRoomControl() (func(), error) {
+	bus, err := roomcontrol.Connect(os.Getenv("NODE_ID"), os.Getenv("NATS_URL"), os.Getenv("NATS_PASSWORD"), os.Getenv("NATS_CA_FILE"))
+	if err != nil {
+		return nil, err
+	}
+	controlBus = bus
+	return bus.Close, nil
+}
+
+func newControlRoom(room *Room) *roomcontrol.Room {
+	if controlBus == nil || !validID(string(room.Name())) {
+		return nil
+	}
+	return controlBus.BindRoom(string(room.Name()))
+}
+
+func (r *Room) closeControl() {
+	if r.control != nil {
+		controlBus.UnbindRoom(r.control)
 	}
 }
 
-// LockControlAdmission retains this room's duplicate fence through Room.Join,
-// independently of the RTC room lock; admission performs network operations.
+// LockControlAdmission retains the duplicate fence through Room.Join without
+// holding the RTC room lock during admission's network operations.
 func (r *Room) LockControlAdmission() func() {
 	r.controlJoinMu.Lock()
 	return r.controlJoinMu.Unlock
 }
-func CancelControlAdmission(meeting, user, sid string) {
-	if slotBus != nil {
-		slotBus.CancelAdmission(meeting, user, sid)
-	}
-}
-func AdmitControl(ctx context.Context, meeting, user, join, sid string) error {
-	if slotBus == nil {
-		return errors.New("room authority unavailable")
+
+func (r *Room) AdmitControl(ctx context.Context, user, join, sid, bridgeSession string) (*roomcontrol.LocalSession, error) {
+	if r.control == nil || r.IsClosed() {
+		return nil, errors.New("authority_unavailable")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
 	defer cancel()
-	return slotBus.Admit(ctx, meeting, user, join, sid)
-}
-func (r *Room) hasRemoteControlParticipants() bool {
-	return r.slots != nil && slotBus.HasRemote(string(r.Name()))
+	session, err := r.control.Admit(ctx, user, join, sid, bridgeSession)
+	if err != nil {
+		return nil, err
+	}
+	if r.IsClosed() {
+		session.Close()
+		return nil, errors.New("authority_unavailable")
+	}
+	return session, nil
 }
 
-// Reserved control packets are consumed before CanPublishData. No client
-// supplied identity or SID is used for authorization; this transport owns both.
-func (p *ParticipantImpl) interceptControl(kind livekit.DataPacket_Kind, dp *livekit.DataPacket) bool {
-	packet := dp.GetUser()
-	if packet == nil || packet.GetTopic() != "vks.control.request.v1" {
+// BindControlParticipant binds the exact pre-Join transport, not its audio slots.
+func (r *Room) BindControlParticipant(participant types.LocalParticipant, session *roomcontrol.LocalSession) bool {
+	p, ok := participant.(*ParticipantImpl)
+	if !ok {
+		return session == nil
+	}
+	if isBridgeIdentity(string(p.Identity())) {
+		return session == nil && r.bindBridgeControl(p)
+	}
+	if session == nil {
+		return p.ClaimGrants().Attributes["vks_join_id"] == ""
+	}
+	p.controlMu.Lock()
+	p.control = session
+	p.controlMu.Unlock()
+	p.AddOnClose("vks:admission", func(types.LocalParticipant) { session.Close() })
+	if p.IsClosed() || r.IsClosed() || !session.Attach(func(allowed roomcontrol.MediaPermissions) bool {
+		return p.applyControlPermission(session, allowed)
+	}, p.sendControl, func() {
+		_ = p.Close(true, types.ParticipantCloseReasonServiceRequestRemoveParticipant, false)
+	}) {
+		session.Close()
 		return false
 	}
-	if kind != livekit.DataPacket_RELIABLE || slotService(p) || p.ClaimGrants().Attributes["vks_join_id"] == "" {
-		return true
+	return !p.IsClosed() && session.Live()
+}
+
+func (p *ParticipantImpl) controlSession() *roomcontrol.LocalSession {
+	p.controlMu.Lock()
+	defer p.controlMu.Unlock()
+	return p.control
+}
+
+func (p *ParticipantImpl) activateControl() {
+	if session := p.controlSession(); session != nil {
+		session.Activate()
 	}
-	s := p.slots.Load()
-	if s == nil {
-		return true
+}
+
+// Reserved packets are consumed after the ordinary reliable-sequence fence.
+// Only the exact managed transport, never packet identity fields, is the actor.
+func (p *ParticipantImpl) interceptControl(kind livekit.DataPacket_Kind, dp *livekit.DataPacket) bool {
+	packet := dp.GetUser()
+	if packet == nil || packet.GetTopic() != "vks.control.request.v2" {
+		return false
 	}
-	s.mu.Lock()
-	control := s.permissions
-	s.mu.Unlock()
-	if control != nil && len(packet.Payload) <= 4096 {
-		control.SubmitControl(packet.Payload)
+	if kind == livekit.DataPacket_RELIABLE && !serviceParticipant(p) && p.ClaimGrants().Attributes["vks_join_id"] != "" {
+		if session := p.controlSession(); session != nil {
+			session.SubmitControl(packet.Payload)
+		}
 	}
 	return true
 }
-func (s *slotSession) sendControl(snapshot top5.ControlSnapshot) {
-	if s.owner.IsClosed() {
-		return
+
+func (p *ParticipantImpl) sendControl(event roomcontrol.ControlEvent) error {
+	if p.IsClosed() {
+		return errors.New("stale_session")
 	}
-	data, err := marshalControl(snapshot)
-	if err != nil {
-		return
-	}
-	topic := "vks.control.state.v1"
-	dp := &livekit.DataPacket{Kind: livekit.DataPacket_RELIABLE, ParticipantIdentity: "vks:control", Value: &livekit.DataPacket_User{User: &livekit.UserPacket{ParticipantIdentity: "vks:control", Topic: &topic, Payload: data}}}
-	raw, err := proto.Marshal(dp)
-	if err == nil {
-		_ = s.owner.SendDataMessage(dp.Kind, raw, "", 0)
-	}
+	return sendControlEvent(event, p.sendControlData)
 }
 
-func marshalControl(snapshot top5.ControlSnapshot) ([]byte, error) {
-	data, err := json.Marshal(snapshot)
-	if err != nil || len(data) <= 65536 || snapshot.Participation == nil || len(snapshot.Participation.DisplayNames) == 0 {
+func sendControlEvent(event roomcontrol.ControlEvent, send func([]byte) error) error {
+	data, err := marshalControl(event)
+	if err != nil {
+		return err
+	}
+	if len(data) <= 65536 {
+		return send(data)
+	}
+	if event.Event != "snapshot" || event.Participation == nil {
+		return errors.New("control event too large")
+	}
+	participation := event.Participation
+	// Keep self and role identical in each part, even when self is not in this
+	// part's roster. Names have already been omitted before taking this path.
+	for start := 0; start < len(participation.Roster); start += 32 {
+		end := min(start+32, len(participation.Roster))
+		part := *participation
+		part.Roster = participation.Roster[start:end]
+		part.Count = len(part.Roster)
+		part.DisplayNames = nil
+		first, last := part.Roster[0], part.Roster[len(part.Roster)-1]
+		// All authoritative lists use the same Go string ordering. Their
+		// contiguous subranges can be serialized without copying the records.
+		lo := sort.Search(len(participation.Hands), func(i int) bool { return participation.Hands[i].User >= first })
+		hi := sort.Search(len(participation.Hands), func(i int) bool { return participation.Hands[i].User > last })
+		part.Hands = participation.Hands[lo:hi]
+		if part.Hands == nil {
+			part.Hands = []roomcontrol.Hand{}
+		}
+		if participation.Participants != nil {
+			all := *participation.Participants
+			lo := sort.Search(len(all), func(i int) bool { return all[i].User >= first })
+			hi := sort.Search(len(all), func(i int) bool { return all[i].User > last })
+			participants := all[lo:hi]
+			part.Participants = &participants
+		}
+		frame := event
+		frame.Participation = &part
+		frame.More = end < len(participation.Roster)
+		data, err = marshalControl(frame)
+		if err != nil {
+			return err
+		}
+		if len(data) > 65536 {
+			return errors.New("control snapshot part too large")
+		}
+		if err := send(data); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (p *ParticipantImpl) sendControlData(data []byte) error {
+	topic := "vks.control.state.v2"
+	dp := &livekit.DataPacket{Kind: livekit.DataPacket_RELIABLE, ParticipantIdentity: "vks:control", Value: &livekit.DataPacket_User{User: &livekit.UserPacket{ParticipantIdentity: "vks:control", Topic: &topic, Payload: data}}}
+	raw, err := proto.Marshal(dp)
+	if err != nil {
+		return err
+	}
+	return p.SendDataMessage(dp.Kind, raw, "", 0)
+}
+
+func marshalControl(event roomcontrol.ControlEvent) ([]byte, error) {
+	data, err := event.JSON()
+	if err != nil || len(data) <= 65536 || event.Participation == nil || len(event.Participation.DisplayNames) == 0 {
 		return data, err
 	}
-	// Names are optional labels. Keep the authoritative snapshot (including
-	// LocalSession.last) intact, and preserve the complete roster and controls.
-	participation := *snapshot.Participation
+	// Never mutate the authoritative snapshot while removing optional labels.
+	participation := *event.Participation
 	participation.DisplayNames = nil
-	snapshot.Participation = &participation
-	return json.Marshal(snapshot)
+	event.Participation = &participation
+	return json.Marshal(event)
 }

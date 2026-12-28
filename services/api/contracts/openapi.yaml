@@ -13,8 +13,11 @@ info:
     не расширяется новыми cookie; прежняя vks_session относится только к progress.
     Гостевой пропуск ограничен одной встречей и не даёт прав организатора.
     Единый вход не принимает роль; API подтверждает допуск, а Origin SFU управляет
-    правами, руками и участием через надёжный DataChannel vks.control.request.v1 /
-    vks.control.state.v1. HTTP-операций для этого состояния и аудиоразрешений нет.
+    правами, руками и участием через надёжный DataChannel vks.control.request.v2 /
+    vks.control.state.v2. Версия только в topic, без ACK, request_id, epoch,
+    revision или pending в JSON; после sync идут дельты. Между SFU — отдельный
+    надёжный упорядоченный Protobuf DataChannel работающего Bridge, не NATS.
+    HTTP-операций для этого состояния и аудиоразрешений нет.
     Время UTC, таймкоды в миллисекундах от начала встречи. Независимые состояния
     не сворачиваются в один статус. Результаты media, ASR и AI доступны независимо.
     Только API владеет PostgreSQL и миграциями: импортирует JSON-результаты из RustFS
@@ -709,6 +712,10 @@ paths:
         Для всех, включая владельца, начальные grants: canPublish=false,
         canSubscribe=true, canPublishData=false, canUpdateOwnMetadata=false.
         Подписанный attributes.vks_join_id обозначает текущий вход, но не даёт прав.
+        Только на Edge attributes.vks_bridge_session дополнительно связывает JWT
+        с command_id:bridge_instance_id текущей готовой пары. На Origin атрибут
+        отсутствует. Замена или потеря Bridge отключает людей старой пары на Edge;
+        нужен свежий API join, старый JWT не допускает автоматическое возвращение.
         SFU проверяет текущий допуск через roomctl.api.admit.<node_id>, после чего
         Origin определяет доступность источников без повторного join.
         Каждый успешный join сохраняет последнюю ноду, новый идентификатор входа,

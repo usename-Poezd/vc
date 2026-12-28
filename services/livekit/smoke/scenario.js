@@ -111,7 +111,8 @@
     });
     owner = room;
     await room.connect(credentials.wsURL, credentials.token, { autoSubscribe: false });
-    await room.smoke.control.command('sync');
+    room.smoke.control.sync();
+    await until(`готовность управления ${identity}`, () => room.smoke.control.ready && room.smoke.control.participation);
     subscribeSlots(room);
     return room;
   }
@@ -347,7 +348,8 @@
     owner = listener;
     await listener.simulateScenario('full-reconnect');
     await until('full reconnect event', () => listener.smoke.reconnected > reconnectEvents, 25000);
-    await listener.smoke.control.command('sync');
+    await until('готовность управления после полного reconnect', () =>
+      listener.smoke.control.ready && listener.smoke.control.participation);
     await readySlots(listener);
     await until('fresh map after full reconnect', () => listener.smoke.maps.length > mapsBeforeFullReconnect);
     const rebuilt = await audible(listener, 'alice', 440);

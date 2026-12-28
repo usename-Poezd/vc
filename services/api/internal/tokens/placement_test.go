@@ -14,7 +14,7 @@ type placementRoutes struct {
 }
 
 func (r *placementRoutes) Select(_ context.Context, _ string) (routing.Node, error) {
-	return routing.Node{ID: "edge", URL: "ws://edge"}, nil
+	return routing.Node{ID: "edge", URL: "ws://edge", BridgeSession: "cmd:instance"}, nil
 }
 
 func TestJoinUsesEdgeWithAdmissionBoundToken(t *testing.T) {
@@ -41,7 +41,7 @@ func TestJoinUsesEdgeWithAdmissionBoundToken(t *testing.T) {
 		t.Fatal("ordinary participant received unsafe grants")
 	}
 	attributes := claims["attributes"].(map[string]any)
-	if len(attributes) != 1 || attributes["vks_join_id"] != "join_123" {
+	if attributes["vks_bridge_session"] != "cmd:instance" || attributes["vks_join_id"] != "join_123" {
 		t.Fatal("JWT lost its session binding")
 	}
 }

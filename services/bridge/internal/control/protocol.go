@@ -138,9 +138,13 @@ func (c *command) permits(conn *connection, now time.Time) bool {
 	if err != nil || nbf != nil && nbf.After(now) {
 		return false
 	}
+	attributes, _ := claims["attributes"].(map[string]any)
+	if attributes["vks_origin_id"] != c.Parent || attributes["vks_bridge_command"] != c.ID {
+		return false
+	}
 	video, ok := claims["video"].(map[string]any)
 	hidden, hasHidden := video["hidden"]
 	return ok && video["room"] == c.Meeting && video["roomJoin"] == true &&
 		video["canPublish"] == true && video["canSubscribe"] == true && video["canPublishData"] == false &&
-		(!hasHidden || hidden == false)
+		video["canUpdateOwnMetadata"] == false && (!hasHidden || hidden == false)
 }

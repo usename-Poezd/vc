@@ -1,5 +1,5 @@
 #!/bin/sh
-# Два отсутствующих в Go SDK v2.16.0 hook-а (SDP DD и слои SVC).
+# Дополнения Go SDK v2.16.0: SDP DD, слои SVC и publisher без медиатреков.
 # Не изменять общий кэш модулей: Recorder использует исходный SDK.
 set -eu
 cd "$(dirname "$0")"

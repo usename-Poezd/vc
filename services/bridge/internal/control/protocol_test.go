@@ -16,7 +16,9 @@ func startCommand(t *testing.T, now time.Time) command {
 	c := command{identity: identity{1, "lecture", "edge-1", 1, "4c18c2d0-03d2-48c6-961c-a3508a460401"}, Operation: "start", Issued: now, Expires: now.Add(time.Minute), Parent: "origin-1"}
 	conn := func(url string) *connection {
 		grants := jwt.MapClaims{"roomJoin": true, "room": c.Meeting, "canPublish": true, "canSubscribe": true, "canPublishData": false, "hidden": false}
-		claims := jwt.MapClaims{"sub": "bridge:edge-1", "video": grants, "nbf": now.Unix(), "exp": c.Expires.Unix()}
+		grants["canUpdateOwnMetadata"] = false
+		claims := jwt.MapClaims{"sub": "bridge:edge-1", "video": grants, "nbf": now.Unix(), "exp": c.Expires.Unix(),
+			"attributes": jwt.MapClaims{"vks_origin_id": c.Parent, "vks_bridge_command": c.ID}}
 		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte("test key"))
 		if err != nil {
 			t.Fatal(err)
@@ -43,6 +45,8 @@ func TestBothConnectionsRequireVisibleBidirectionalMediaGrants(t *testing.T) {
 				{"hidden", func(_ jwt.MapClaims, grants map[string]any) { grants["hidden"] = true }, false},
 				{"hidden null", func(_ jwt.MapClaims, grants map[string]any) { grants["hidden"] = nil }, false},
 				{"data publisher", func(_ jwt.MapClaims, grants map[string]any) { grants["canPublishData"] = true }, false},
+				{"mutable binding", func(_ jwt.MapClaims, grants map[string]any) { grants["canUpdateOwnMetadata"] = true }, false},
+				{"missing binding", func(claims jwt.MapClaims, _ map[string]any) { delete(claims, "attributes") }, false},
 				{"wrong bridge", func(claims jwt.MapClaims, _ map[string]any) { claims["sub"] = "bridge:edge-2" }, false},
 				{"user identity", func(claims jwt.MapClaims, _ map[string]any) { claims["sub"] = "speaker" }, false},
 			} {
@@ -88,6 +92,8 @@ func TestCommandScopeAndLifetime(t *testing.T) {
 		{"other Edge", func(c *command) { c.Node = "edge-2" }, false},
 		{"wrong target", func(c *command) { c.Edge.URL = "ws://other:7980" }, false},
 		{"loop", func(c *command) { c.Parent = c.Node }, false},
+		{"other origin", func(c *command) { c.Parent = "origin-2" }, false},
+		{"other command", func(c *command) { c.ID = "4c18c2d0-03d2-48c6-961c-a3508a460402" }, false},
 		{"wrong room", func(c *command) { c.Upstream.Room = "another" }, false},
 		{"wrong token room", func(c *command) { c.Meeting = "other"; c.Upstream.Room = "other"; c.Edge.Room = "other" }, false},
 		{"future", func(c *command) { c.Issued = now.Add(time.Second) }, false},

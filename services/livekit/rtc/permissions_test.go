@@ -7,9 +7,9 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/livekit/livekit-server/pkg/roomcontrol"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
-	top5 "github.com/livekit/livekit-server/pkg/top5"
 	"github.com/livekit/protocol/livekit"
 	"github.com/stretchr/testify/require"
 )
@@ -25,26 +25,28 @@ func permissionParticipant(t *testing.T) *ParticipantImpl {
 }
 
 func TestControlDisplayNameSize(t *testing.T) {
-	makeSnapshot := func() top5.ControlSnapshot {
-		participants := []top5.ControlParticipant{
-			{User: "guest_000", SID: "PA_guest", Permissions: top5.MediaPermissions{Microphone: true}, Pending: true},
+	makeSnapshot := func() roomcontrol.ControlEvent {
+		participants := []roomcontrol.ControlParticipant{
+			{User: "guest_000", SID: "PA_guest", Permissions: roomcontrol.MediaPermissions{Microphone: true}},
 		}
-		p := &top5.Participation{
-			Host: true, Hands: []top5.Hand{{User: "guest_000"}},
+		p := &roomcontrol.Participation{
+			Host: true, Hands: []roomcontrol.Hand{{User: "guest_000"}},
 			Roster: []string{"guest_000"}, DisplayNames: map[string]string{"guest_000": "Анна"},
 			Participants: &participants, Count: 1,
 		}
 		p.Self.User = "host"
-		return top5.ControlSnapshot{Version: 1, Epoch: "epoch", Revision: 7, ID: "request", Participation: p}
+		p.Roster = append(p.Roster, "host")
+		p.Count = len(p.Roster)
+		return roomcontrol.ControlEvent{Event: "snapshot", Participation: p}
 	}
-	check := func(t *testing.T, snapshot top5.ControlSnapshot, dropNames bool) {
+	check := func(t *testing.T, snapshot roomcontrol.ControlEvent, dropNames bool) {
 		t.Helper()
 		before, err := json.Marshal(snapshot)
 		require.NoError(t, err)
 		data, err := marshalControl(snapshot)
 		require.NoError(t, err)
 		require.LessOrEqual(t, len(data), 65536)
-		var got top5.ControlSnapshot
+		var got roomcontrol.ControlEvent
 		require.NoError(t, json.Unmarshal(data, &got))
 		expected := snapshot
 		participation := *snapshot.Participation
@@ -55,7 +57,7 @@ func TestControlDisplayNameSize(t *testing.T) {
 		} else {
 			require.Equal(t, before, data)
 		}
-		require.Equal(t, expected, got, "roster, rights, SIDs and correlation must survive serialization")
+		require.Equal(t, expected, got, "roster, rights and SIDs must survive serialization")
 		after, err := json.Marshal(snapshot)
 		require.NoError(t, err)
 		require.Equal(t, before, after, "serialization must not mutate the cached snapshot")
@@ -67,6 +69,11 @@ func TestControlDisplayNameSize(t *testing.T) {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
 			snapshot := makeSnapshot()
 			p := snapshot.Participation
+			p.Host = false
+			p.Participants = nil
+			p.Self.User = "guest_000"
+			p.Self.Hand = true
+			p.Roster = []string{"guest_000"}
 			// Valid IDs and names; the complete roster fits without labels.
 			for i := 1; i < 400; i++ {
 				id := fmt.Sprintf("guest_%070d", i)
@@ -100,7 +107,7 @@ func TestPermissionPublicationSourcesAndNoTokenRefresh(t *testing.T) {
 	var refresh atomic.Int32
 	p.OnClaimsChanged(func(types.LocalParticipant) { refresh.Add(1) })
 	for mask := range 8 {
-		allowed := top5.MediaPermissions{Microphone: mask&1 != 0, Camera: mask&2 != 0, Screen: mask&4 != 0}
+		allowed := roomcontrol.MediaPermissions{Microphone: mask&1 != 0, Camera: mask&2 != 0, Screen: mask&4 != 0}
 		permission := publicationPermission(p, allowed)
 		p.SetPermission(permission)
 		grants := p.ClaimGrants().Video
@@ -120,13 +127,13 @@ func TestPermissionPublicationSourcesAndNoTokenRefresh(t *testing.T) {
 	grants := p.ClaimGrants().Clone()
 	delete(grants.Attributes, "vks_join_id")
 	p.grants.Store(grants)
-	p.SetPermission(publicationPermission(p, top5.MediaPermissions{}))
+	p.SetPermission(publicationPermission(p, roomcontrol.MediaPermissions{}))
 	require.EqualValues(t, 1, refresh.Load())
 }
 
 func TestPermissionRevokeOnlyDisallowedTrackAndRejectPublish(t *testing.T) {
 	p := permissionParticipant(t)
-	p.SetPermission(publicationPermission(p, top5.MediaPermissions{Microphone: true, Camera: true}))
+	p.SetPermission(publicationPermission(p, roomcontrol.MediaPermissions{Microphone: true, Camera: true}))
 	mic, camera := &typesfakes.FakeMediaTrack{}, &typesfakes.FakeMediaTrack{}
 	mic.IDReturns("TR_mic")
 	mic.SourceReturns(livekit.TrackSource_MICROPHONE)
@@ -134,7 +141,7 @@ func TestPermissionRevokeOnlyDisallowedTrackAndRejectPublish(t *testing.T) {
 	camera.SourceReturns(livekit.TrackSource_CAMERA)
 	p.UpTrackManager.AddPublishedTrack(mic)
 	p.UpTrackManager.AddPublishedTrack(camera)
-	p.SetPermission(publicationPermission(p, top5.MediaPermissions{Camera: true}))
+	p.SetPermission(publicationPermission(p, roomcontrol.MediaPermissions{Camera: true}))
 	require.Equal(t, 1, mic.CloseCallCount())
 	require.Zero(t, camera.CloseCallCount())
 	require.Equal(t, []types.MediaTrack{camera}, p.GetPublishedTracks())
@@ -148,9 +155,8 @@ func TestPermissionRevokeOnlyDisallowedTrackAndRejectPublish(t *testing.T) {
 func TestPermissionUnmanagedProbeDoesNotRegister(t *testing.T) {
 	p := newParticipantForTest("probe")
 	t.Cleanup(func() { _ = p.Close(true, types.ParticipantCloseReasonClientRequestLeave, false); <-p.CloseDone() })
-	s := &slotSession{owner: p, meeting: "meeting"}
-	p.slots.Store(s)
-	s.startPermissions()
-	s.startPermissions()
-	require.Nil(t, s.permissions)
+	r := &Room{}
+	require.True(t, r.BindControlParticipant(p, nil))
+	require.True(t, r.BindControlParticipant(p, nil))
+	require.Nil(t, p.controlSession())
 }

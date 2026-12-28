@@ -5,7 +5,8 @@
   const rooms = [];
   const media = [];
   let context;
-  let stage = 'room-control-initializing';
+  let iframe;
+  let stage = 'подготовка-управления';
   const assert = (value, message) => { if (!value) throw new Error(message); };
   const delay = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   async function post(path, body = {}) {
@@ -22,34 +23,62 @@
   async function until(description, predicate, timeout = 10000) {
     const deadline = performance.now() + timeout;
     while (performance.now() < deadline) {
+      for (const room of rooms) assert(!room.smoke.control.failures.length, room.smoke.control.failures.join('\n'));
       const value = await predicate();
       if (value) return value;
-      await delay(120);
+      await delay(100);
     }
-    throw new Error(`Timed out: ${description}`);
+    throw new Error(`Превышено время ожидания: ${description}`);
   }
-  async function join(identity, edge = false, credentials) {
-    credentials ||= await post('token', { identity, edge });
+  const state = (room) => room.smoke.control.participation;
+  const entry = (host, target) => state(host)?.participants?.find((person) => person.user_id === target.smoke.identity);
+  const raised = (room, user) => !!state(room)?.raised_hands.some((hand) => hand.user_id === user);
+  async function ready(room) {
+    await until(`готовность ${room.smoke.identity}`, () => room.smoke.control.ready && state(room));
+    return state(room);
+  }
+  async function join(identity, edge = false) {
+    const credentials = await post('token', { identity, edge });
     const room = new Room({ singlePeerConnection: true });
-    room.smoke = { identity, credentials, control: window.smokeControl(room), reconnects: 0 };
+    room.smoke = { identity, credentials, control: window.smokeControl(room), reconnects: 0, disconnected: false };
     room.on(RoomEvent.Reconnected, () => { room.smoke.reconnects++; });
+    room.on(RoomEvent.Disconnected, () => { room.smoke.disconnected = true; });
     rooms.push(room);
     await room.connect(credentials.wsURL, credentials.token, { autoSubscribe: false });
-    await room.smoke.control.command('sync');
+    room.smoke.control.sync();
+    await ready(room);
     return room;
   }
-  const sync = (room) => room.smoke.control.command('sync');
-  const entry = (state, room) => state.participation.participants.find((participant) => participant.user_id === room.smoke.identity);
-  async function permission(host, target, source, allowed, expectedError) {
-    return host.smoke.control.command('set_permission', { user_id: target.smoke.identity,
-      participant_sid: target.localParticipant.sid, source, allowed }, expectedError);
+  async function expectDenied(credentials) {
+    // Check admission itself: a successful Join followed by a missing snapshot
+    // must not be mistaken for rejection of a stale credential.
+    const attempt = new Room({ singlePeerConnection: true });
+    try {
+      await attempt.connect(credentials.wsURL, credentials.token, { autoSubscribe: false });
+    } catch {
+      return;
+    } finally {
+      await attempt.disconnect();
+    }
+    throw new Error('SFU разрешила вход по устаревшему JWT');
   }
+  async function expectError(room, code, send) {
+    const before = room.smoke.control.errors.length;
+    await send();
+    await until(`адресный отказ ${code}`, () => room.smoke.control.errors.length > before);
+    assert(room.smoke.control.errors[before] === code, `Ожидался ${code}, получен ${room.smoke.control.errors[before]}`);
+  }
+  const permission = (host, target, source, allowed) => host.smoke.control.command('set_permission', {
+    user_id: target.smoke.identity, participant_sid: target.localParticipant.sid, source, allowed,
+  });
   async function settled(host, target, expected) {
-    return until('settled host projection and SDK publication permissions', async () => {
-      const state = await sync(host);
-      const participant = entry(state, target);
-      if (!participant || participant.pending || !Object.entries(expected).every(([source, allowed]) => participant.permissions[source] === allowed)) return false;
-      return state;
+    const sources = { microphone: Track.Source.Microphone, camera: Track.Source.Camera, screen: Track.Source.ScreenShare };
+    await until('решение Origin и реальные SDK grants', () => {
+      const person = entry(host, target);
+      const grants = target.localParticipant.permissions;
+      if (!person || person.participant_sid !== target.localParticipant.sid || !grants) return false;
+      return Object.entries(expected).every(([source, allowed]) => person.permissions[source] === allowed &&
+        (!!grants.canPublish && !!grants.canPublishSources?.includes(Track.sourceToProto(sources[source]))) === allowed);
     });
   }
   async function microphone(room) {
@@ -57,129 +86,153 @@
     await context.resume();
     const oscillator = context.createOscillator();
     const destination = context.createMediaStreamDestination();
-    oscillator.connect(destination);
-    oscillator.start();
+    oscillator.connect(destination); oscillator.start();
     const track = new LocalAudioTrack(destination.stream.getAudioTracks()[0], undefined, true);
     media.push({ oscillator, track });
     return room.localParticipant.publishTrack(track, { source: Track.Source.Microphone });
   }
   let outcome;
   try {
+    await event('запуск-настоящего-Bridge');
+    const firstPair = await post('bridge-start');
     let host = await join('host');
     let guest = await join('guest');
-    const remote = await join('remote', true);
-    const initial = await sync(host);
-    const epoch = initial.epoch;
-    assert(initial.participation.is_host && initial.participation.count === 3, 'Origin count must include Edge participant exactly once');
-    assert(initial.participation.participants.length === 2, 'Host participant list must exclude self');
-    const guestView = await sync(guest);
-    assert(!guestView.participation.is_host && !guestView.participation.participants, 'Guest received privileged host participant list');
-    const remoteView = await sync(remote);
-    assert(remoteView.epoch === epoch, 'Edge has independent authority epoch');
-    for (const view of [initial, guestView, remoteView]) {
-      assert(view.participation.roster.join(',') === 'guest,host,remote', 'Trackless users missing from public roster');
+    let remote = await join('remote', true);
+    await until('три участника без треков', () => [host, guest, remote].every((room) => state(room)?.roster.join(',') === 'guest,host,remote'));
+    assert(state(host).is_host && state(host).participants.length === 2, 'Список организатора должен исключать его самого');
+    for (const room of [guest, remote]) assert(!state(room).is_host && !state(room).participants, 'Гость получил чужие SID/права');
+    await expectError(guest, 'forbidden', () => permission(guest, remote, 'microphone', true));
+    assert(!host.smoke.control.errors.length && !remote.smoke.control.errors.length, 'Адресный отказ разослан другим участникам');
+    await expectError(remote, 'invalid_request', () => remote.smoke.control.raw({ action: 'set_hand', raised: 'true' }));
+    await expectError(host, 'invalid_request', () => host.smoke.control.raw({ action: 'set_permission', user_id: 'remote', participant_sid: remote.localParticipant.sid, source: 'other', allowed: true }));
+
+    const transitions = new Map([host, guest, remote].map((room) => [room, room.smoke.control.states.length]));
+    await remote.smoke.control.command('set_hand', { raised: true });
+    await until('рука Edge доставлена всем без sync', () => [host, guest, remote].every((room) => raised(room, 'remote')));
+    await remote.smoke.control.command('set_hand', { raised: true });
+    await remote.smoke.control.command('set_hand', { raised: false });
+    await until('опускание руки Edge доставлено всем', () => [host, guest, remote].every((room) => !raised(room, 'remote')));
+    for (const room of [host, guest, remote]) {
+      const changes = room.smoke.control.states.slice(transitions.get(room)).map((item) => item.participation.raised_hands.some((hand) => hand.user_id === 'remote'));
+      assert(JSON.stringify(changes) === '[true,false]', 'Повторное присваивание породило лишнее событие или нарушен порядок');
     }
-    assert(!remoteView.participation.participants, 'Edge guest received host controls');
-    await permission(guest, remote, 'microphone', true, 'forbidden');
-    await remote.smoke.control.command('set_hand', { raised: 'true' }, 'invalid_request');
-    await host.smoke.control.command('set_permission', { user_id: 'remote', participant_sid: remote.localParticipant.sid, source: 'other', allowed: true }, 'invalid_request');
     await remote.smoke.control.command('set_hand', { raised: true });
-    await until('unsolicited Edge hand push reaches Origin host', () => host.smoke.control.states.some((state) =>
-      !state.request_id && state.participation?.raised_hands.some((hand) => hand.user_id === 'remote')));
-    await remote.smoke.control.command('set_hand', { raised: true });
-    assert((await sync(host)).participation.raised_hands.filter((hand) => hand.user_id === 'remote').length === 1, 'Explicit hand assignment duplicated hand');
+    await until('рука для проверки восстановления', () => raised(host, 'remote'));
     await permission(host, remote, 'microphone', true);
-    await settled(host, remote, { microphone: true });
-    await until('Edge SDK receives microphone permission', () => remote.localParticipant.permissions?.canPublish);
-    const remotePublication = await microphone(remote);
-    assert(remotePublication.trackSid, 'Edge microphone did not publish after Origin command');
+    await settled(host, remote, { microphone: true, camera: false, screen: false });
+    const publication = await microphone(remote);
+    assert(publication.trackSid, 'Edge не опубликовал микрофон после решения Origin');
     await permission(host, remote, 'microphone', false);
-    await settled(host, remote, { microphone: false });
-    await until('Origin revocation removes real Edge microphone', () => !remote.localParticipant.trackPublications.has(remotePublication.trackSid));
-    await event('origin-edge-shared-authority-hands-and-real-publication', { epoch });
+    await settled(host, remote, { microphone: false, camera: false, screen: false });
+    await until('реальный Edge микрофон снят', () => !remote.localParticipant.trackPublications.has(publication.trackSid));
+    await event('единая-власть-Origin-руки-и-реальная-публикация');
 
     await permission(host, guest, 'microphone', false);
     await permission(host, guest, 'camera', true);
     await permission(host, guest, 'screen', true);
     await settled(host, guest, { microphone: false, camera: true, screen: true });
     await guest.smoke.control.command('set_hand', { raised: true });
+    await until('рука гостя', () => raised(host, 'guest'));
     let sid = guest.localParticipant.sid;
-    const reconnects = guest.smoke.reconnects;
+    let reconnects = guest.smoke.reconnects;
     await guest.simulateScenario('signal-reconnect');
-    await until('same-session resume completes', () => guest.smoke.reconnects > reconnects, 20000);
-    const resumed = await sync(guest);
-    assert(guest.localParticipant.sid === sid && resumed.epoch === epoch && resumed.participation.self.hand_raised, 'Signal resume lost session or hand');
+    await until('возврат сигнального соединения', () => guest.smoke.reconnects > reconnects, 20000);
+    await ready(guest);
+    assert(guest.localParticipant.sid === sid && state(guest).self.hand_raised, 'Resume потерял SID или руку');
     await settled(host, guest, { microphone: false, camera: true, screen: true });
-    await event('signal-resume-preserves-hand-and-permissions');
-
-    const fullReconnects = guest.smoke.reconnects;
+    await event('resume-сохраняет-SID-руку-и-права');
+    reconnects = guest.smoke.reconnects;
     await guest.simulateScenario('full-reconnect');
-    await until('full transport reconnect completes', () => guest.smoke.reconnects > fullReconnects, 25000);
-    const rebuilt = await sync(guest);
-    assert(rebuilt.epoch === epoch && rebuilt.participation.self.hand_raised, 'SDK full reconnect lost authority state');
+    await until('полное SDK переподключение', () => guest.smoke.reconnects > reconnects, 25000);
+    await ready(guest);
+    assert(state(guest).self.hand_raised, 'SDK переподключение потеряло руку');
     await settled(host, guest, { microphone: false, camera: true, screen: true });
-    if (guest.localParticipant.sid !== sid) {
-      await host.smoke.control.command('set_permission', { user_id: 'guest', participant_sid: sid, source: 'microphone', allowed: true }, 'stale_session');
-    }
+    if (guest.localParticipant.sid !== sid) await expectError(host, 'stale_session', () => host.smoke.control.command('set_permission', {
+      user_id: 'guest', participant_sid: sid, source: 'microphone', allowed: true,
+    }));
     sid = guest.localParticipant.sid;
-    await event('full-reconnect-preserves-state-and-retires-old-SID');
-
-    const staleCredentials = guest.smoke.credentials;
+    const staleGuest = guest.smoke.credentials;
     await guest.disconnect();
     guest = await join('guest');
-    assert(guest.localParticipant.sid !== sid, 'Manual admission did not create a new SID');
-    assert(!(await sync(guest)).participation.self.hand_raised, 'New manual SID retained raised hand');
+    assert(guest.localParticipant.sid !== sid && !state(guest).self.hand_raised, 'Ручной вход сохранил старый SID или руку');
     await settled(host, guest, { microphone: false, camera: false, screen: false });
-    await host.smoke.control.command('set_permission', { user_id: 'guest', participant_sid: sid, source: 'microphone', allowed: true }, 'stale_session');
-    let staleConnected = false;
-    try { await join('guest', false, staleCredentials); staleConnected = true; } catch { /* The real admission fixture denies the superseded join. */ }
-    assert(!staleConnected, 'Superseded join replaced current session');
-    assert((await sync(guest)).participation.self.user_id === 'guest', 'Stale join disrupted current session');
-    await event('manual-new-SID-resets-true-preserves-false-and-fences-stale-session');
+    await expectError(host, 'stale_session', () => host.smoke.control.command('set_permission', {
+      user_id: 'guest', participant_sid: sid, source: 'microphone', allowed: true,
+    }));
+    await expectDenied(staleGuest);
+    assert(guest.state === 'connected', 'Старый JWT заменил текущего гостя');
+    await settled(host, guest, { microphone: false, camera: false, screen: false });
+    await event('ручной-вход-сбрасывает-разрешения-и-отсекает-старый-SID');
 
-    await guest.disconnect();
-    await host.disconnect();
-    await until('Edge receives departures without requesting sync', () =>
-      remote.smoke.control.states.at(-1)?.participation?.roster.join(',') === 'remote');
-    // Cross the normal upstream idle-room sweep with short private SFU timeouts.
-    // Keep checking actual snapshots and ListRooms, not merely sleeping.
-    const keepAliveUntil = performance.now() + 12000;
-    while (performance.now() < keepAliveUntil) {
-      const state = await sync(remote);
-      assert(state.epoch === epoch && state.participation.self.hand_raised, 'Origin lost authority while Edge participant remained');
-      assert((await post('room-exists')).exists, 'Remote participants failed to keep actual Origin room alive');
+    // Real production room fragment and enterRoom; no copied UI or fake state.
+    iframe = document.createElement('iframe');
+    iframe.id = 'listener-ui'; iframe.title = 'Настоящий интерфейс участника Edge';
+    iframe.width = '1200'; iframe.height = '760'; iframe.src = 'ui';
+    document.body.append(iframe);
+    await until('интерфейс listener готов', () => {
+      assert(!iframe.contentWindow?.smokeUI?.error, 'Ошибка настоящего интерфейса');
+      return iframe.contentWindow?.smokeUI?.connected && iframe.contentDocument.querySelector('#hand:enabled');
+    });
+    await until('четвёртый участник в Origin', () => state(host)?.roster.join(',') === 'guest,host,listener,remote');
+    iframe.contentDocument.querySelector('#hand').click();
+    await until('кнопка руки и состояние организатора', () => iframe.contentDocument.querySelector('#hand').textContent === 'Опустить руку' && raised(host, 'listener'));
+    await event('настоящий-интерфейс-Edge-рука-поднята');
+    await post('screenshot');
+
+    // Keep the old API admission valid: this isolates the signed Bridge pair fence.
+    const staleRemote = remote.smoke.credentials;
+    const oldRemoteSID = remote.localParticipant.sid;
+    await post('bridge-stop');
+    await until('оба человека Edge отключены при остановке пары', () => remote.smoke.disconnected && iframe.contentWindow.smokeUI.exit !== undefined);
+    assert(iframe.contentWindow.smokeUI.exit === 'Соединение прервано. Войдите во встречу повторно.', 'Интерфейс не предложил новый вход');
+    await until('все пользователи и руки Edge исчезли', () => state(host)?.roster.join(',') === 'guest,host' && !raised(host, 'listener') && !raised(host, 'remote'));
+    assert(host.state === 'connected' && guest.state === 'connected', 'Потеря Edge отключила Origin-local');
+    iframe.remove(); iframe = undefined;
+    const secondPair = await post('bridge-start');
+    assert(secondPair.session !== firstPair.session, 'Новая команда не сменила пару');
+    await expectDenied(staleRemote);
+    remote = await join('remote', true);
+    assert(remote.localParticipant.sid !== oldRemoteSID && !state(remote).self.hand_raised, 'Новый API-вход сохранил прежний SID/руку');
+    await until('свежий Edge в списке', () => state(host)?.roster.join(',') === 'guest,host,remote');
+    await settled(host, remote, { microphone: false, camera: false, screen: false });
+    await event('потеря-пары-отключает-только-Edge-старый-JWT-отклонён');
+
+    await guest.disconnect(); await host.disconnect();
+    await until('только Edge остаётся в проекции', () => state(remote)?.roster.join(',') === 'remote');
+    const deadline = performance.now() + 12000;
+    while (performance.now() < deadline) {
+      assert(remote.smoke.control.ready && state(remote).roster.join(',') === 'remote', 'Потеря проекции единственного Edge участника');
+      assert((await post('room-exists')).exists, 'Реальная Origin комната исчезла при живом Edge');
       await delay(500);
     }
     host = await join('host');
-    assert((await sync(host)).epoch === epoch, 'Origin local rejoin created competing authority');
-    await until('Edge receives trackless Origin rejoin', () =>
-      remote.smoke.control.states.at(-1)?.participation?.roster.join(',') === 'host,remote');
-    await event('remote-only-participant-keeps-origin-room-alive');
-    await host.disconnect();
-    await remote.disconnect();
-    await until('actual Origin room deletion after all participants leave', async () => !(await post('room-exists')).exists, 25000);
-    host = await join('host');
-    guest = await join('guest');
-    const reset = await sync(host);
-    assert(reset.epoch !== epoch, 'Deleted room reused old authority epoch');
-    assert(reset.participation.count === 2 && reset.participation.raised_hands.length === 0, 'New room retained old presence or raised hands');
+    await until('локальный повторный вход Origin', () => state(remote)?.roster.join(',') === 'host,remote');
+    await event('только-Edge-удерживает-реальную-комнату-Origin');
+    await host.disconnect(); await remote.disconnect();
+    await post('bridge-stop');
+    await until('фактическое удаление Origin после leave и stop', async () => !(await post('room-exists')).exists, 25000);
+    host = await join('host'); guest = await join('guest');
+    await until('новая комната без истории', () => state(host)?.roster.join(',') === 'guest,host');
+    assert(!state(host).raised_hands.length, 'Удалённая комната сохранила руки');
     await settled(host, guest, { microphone: true, camera: false, screen: false });
-    await event('all-leave-deletes-room-and-resets-authority', { previousEpoch: epoch, epoch: reset.epoch });
-    for (const room of rooms) assert(room.smoke.control.errors.length === 0, room.smoke.control.errors.join('\\n'));
+    await event('удаление-комнаты-сбрасывает-историю-и-запреты');
+    for (const room of rooms) assert(room.smoke.control.errors.every((code) => ['forbidden', 'invalid_request', 'stale_session'].includes(code)), 'Неожиданная ошибка управления');
     outcome = { ok: true };
   } catch (error) {
     outcome = { ok: false, stage, error: error.stack || String(error), diagnostics: rooms.map((room) => ({
-      identity: room.smoke.identity, sid: room.localParticipant.sid, states: room.smoke.control.states.slice(-3), errors: room.smoke.control.errors,
+      identity: room.smoke.identity, sid: room.localParticipant.sid, states: room.smoke.control.states.slice(-3),
+      errors: room.smoke.control.errors, failures: room.smoke.control.failures,
     })) };
   } finally {
+    if (iframe) { iframe.contentDocument?.querySelector('#leave')?.click(); iframe.remove(); }
     for (const room of rooms) { try { await room.disconnect(); } catch { /* Release other test transports too. */ } }
     for (const { oscillator, track } of media) { oscillator.stop(); track.stop(); }
     if (context) await context.close();
+    try { await post('bridge-stop'); } catch (error) { outcome = { ok: false, stage: 'остановка-Bridge', error: error.message, previous: outcome }; }
   }
   if (outcome.ok && window.smokeMode === 'all') {
-    const script = document.createElement('script');
-    script.src = 'audio.js';
-    script.onerror = () => { void post('done', { ok: false, stage: 'loading-native-audio', error: 'Could not load audio.js' }); };
+    const script = document.createElement('script'); script.src = 'audio.js';
+    script.onerror = () => { void post('done', { ok: false, stage: 'загрузка-аудио', error: 'Не удалось загрузить audio.js' }); };
     document.body.append(script);
   } else await post('done', outcome);
 })();

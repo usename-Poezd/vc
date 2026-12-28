@@ -142,7 +142,7 @@ func TestBridgeTokensAllowVisibleBidirectionalRelayOnBothNodes(t *testing.T) {
 	now := time.Unix(1700000000, 999999999)
 	for _, node := range []string{"origin-key", "edge-key"} {
 		key := LiveKitKey{node, []byte(node + " livekit secret")}
-		raw, err := key.BridgeToken("meeting", "edge-1", now)
+		raw, err := key.BridgeToken("meeting", "edge-1", "origin-1", "cmd", now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -154,7 +154,9 @@ func TestBridgeTokensAllowVisibleBidirectionalRelayOnBothNodes(t *testing.T) {
 		}
 		claims := token.Claims.(jwt.MapClaims)
 		video := claims["video"].(map[string]any)
-		if video["room"] != "meeting" || video["roomJoin"] != true ||
+		attributes := claims["attributes"].(map[string]any)
+		if attributes["vks_origin_id"] != "origin-1" || attributes["vks_bridge_command"] != "cmd" ||
+			video["canUpdateOwnMetadata"] != false || video["room"] != "meeting" || video["roomJoin"] != true ||
 			video["canPublish"] != true || video["canSubscribe"] != true ||
 			video["hidden"] != false || video["canPublishData"] != false ||
 			int64(claims["nbf"].(float64)) != now.Unix() ||
@@ -181,6 +183,9 @@ func TestViewerGrants(t *testing.T) {
 	viewOnly := video["canPublish"] == false && video["canPublishData"] == false
 	allowedRoom := video["roomJoin"] == true && video["room"] == "room" && video["canSubscribe"] == true
 
+	if _, ok := c["attributes"].(map[string]any)["vks_bridge_session"]; ok {
+		t.Fatal("Origin JWT must not depend on a relay")
+	}
 	if !viewOnly || !allowedRoom || int64(c["exp"].(float64)) != conn.ExpiresAt.Unix() {
 		t.Fatal("viewer permissions or expiration mismatch")
 	}
