@@ -8,9 +8,11 @@ import (
 // Principal — проверенная учётная запись API, а не идентификатор LiveKit.
 // MeetingID ограничивает приглашение одной встречей; роль организатора не даёт прав на чужие встречи.
 type Principal struct {
-	UserID    string
-	Organizer bool
-	MeetingID string
+	UserID      string
+	Organizer   bool
+	MeetingID   string
+	DisplayName string
+	SessionKind string
 }
 
 // Connection содержит краткоживущие параметры подключения пользователя к LiveKit.
@@ -60,7 +62,9 @@ type meeting struct {
 	ManifestKey *string `json:"manifest_key"`
 	MediaKey    *string `json:"media_key"`
 
-	owner *string
+	owner     *string
+	ownerKind string
+	expired   bool
 }
 
 type pageCursor struct {
@@ -68,13 +72,19 @@ type pageCursor struct {
 	MeetingID string    `json:"meeting_id"`
 }
 
+func (p Principal) canCreate() bool {
+	return p.MeetingID == "" && ((p.SessionKind == "" && p.Organizer) ||
+		(p.SessionKind == "account" && !p.Organizer))
+}
+
 func (m meeting) host(p Principal) bool {
-	return m.owner != nil && p.Organizer && *m.owner == p.UserID
+	return m.owner != nil && *m.owner != "" && *m.owner == p.UserID && m.ownerKind == p.SessionKind &&
+		(p.canCreate() || (p.SessionKind == "anonymous" && !p.Organizer && p.MeetingID == m.ID))
 }
 
 // Старые встречи без владельца недоступны даже по приглашению.
 func (m meeting) readable(p Principal) bool {
-	return m.owner != nil && (m.host(p) || p.MeetingID == m.ID)
+	return m.host(p) || (m.owner != nil && *m.owner != "" && p.SessionKind == "" && p.MeetingID == m.ID)
 }
 
 // Повтор уже выполненного перехода не должен заново запускать внешние операции.

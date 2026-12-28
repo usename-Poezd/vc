@@ -1,4 +1,5 @@
 import type { Source } from './media';
+import { validDisplayName } from './identity';
 
 export const requestTopic = 'vks.control.request.v1';
 export const stateTopic = 'vks.control.state.v1';
@@ -9,6 +10,7 @@ export interface Participation {
   raised_hands: { user_id: string }[];
   count: number;
   roster: string[];
+  display_names?: Record<string, string>;
   participants?: {
     user_id: string; participant_sid: string;
     permissions: Record<Source, boolean>; pending: boolean;
@@ -36,14 +38,17 @@ function parse(payload: Uint8Array): Snapshot | undefined {
       || (value.error !== undefined && !errors.includes(value.error as typeof errors[number]))) return;
     const p = value.participation;
     if (p === undefined) return value.error ? value as unknown as Snapshot : undefined;
-    if (!record(p) || !keys(p, ['is_host', 'self', 'raised_hands', 'count', 'roster', 'participants'])
+    if (!record(p) || !keys(p, ['is_host', 'self', 'raised_hands', 'count', 'roster', 'participants', 'display_names'])
       || typeof p.is_host !== 'boolean' || !Number.isSafeInteger(p.count) || (p.count as number) < 0
       || !record(p.self) || !keys(p.self, ['user_id', 'hand_raised']) || !text(p.self.user_id) || typeof p.self.hand_raised !== 'boolean'
       || !Array.isArray(p.raised_hands) || p.raised_hands.length > 512
       || !p.raised_hands.every(h => record(h) && keys(h, ['user_id']) && text(h.user_id))) return;
     if (!Array.isArray(p.roster) || p.roster.length > 512 || p.count !== p.roster.length
-      || !p.roster.every(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id))
-      || new Set(p.roster).size !== p.roster.length) return;
+      || !p.roster.every(id => typeof id === 'string' && /^[A-Za-z0-9_-]{1,128}$/.test(id))) return;
+    const roster = new Set(p.roster);
+    if (roster.size !== p.roster.length) return;
+    if (p.display_names !== undefined && (!record(p.display_names)
+      || !Object.keys(p.display_names).every(id => roster.has(id) && validDisplayName((p.display_names as Record<string, unknown>)[id])))) return;
     if (new Set(p.raised_hands.map(h => h.user_id)).size !== p.raised_hands.length) return;
     if (p.participants !== undefined) {
       if (!p.is_host || !Array.isArray(p.participants) || p.participants.length > 512

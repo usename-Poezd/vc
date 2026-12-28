@@ -68,7 +68,7 @@ func (s *slotSession) sendControl(snapshot top5.ControlSnapshot) {
 	if s.owner.IsClosed() {
 		return
 	}
-	data, err := json.Marshal(snapshot)
+	data, err := marshalControl(snapshot)
 	if err != nil {
 		return
 	}
@@ -78,4 +78,17 @@ func (s *slotSession) sendControl(snapshot top5.ControlSnapshot) {
 	if err == nil {
 		_ = s.owner.SendDataMessage(dp.Kind, raw, "", 0)
 	}
+}
+
+func marshalControl(snapshot top5.ControlSnapshot) ([]byte, error) {
+	data, err := json.Marshal(snapshot)
+	if err != nil || len(data) <= 65536 || snapshot.Participation == nil || len(snapshot.Participation.DisplayNames) == 0 {
+		return data, err
+	}
+	// Names are optional labels. Keep the authoritative snapshot (including
+	// LocalSession.last) intact, and preserve the complete roster and controls.
+	participation := *snapshot.Participation
+	participation.DisplayNames = nil
+	snapshot.Participation = &participation
+	return json.Marshal(snapshot)
 }

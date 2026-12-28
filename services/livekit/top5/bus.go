@@ -5,10 +5,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/nats-io/nats.go"
 	"github.com/nats-io/nuid"
@@ -133,6 +135,9 @@ func Connect(node, endpoint, password, ca string) (*Bus, error) {
 		})
 	}
 	if err == nil {
+		_, err = b.nc.Subscribe("roomctl."+node+".occupancy", b.handleOccupancy)
+	}
+	if err == nil {
 		err = b.nc.FlushTimeout(2 * time.Second)
 	}
 	if err == nil {
@@ -146,6 +151,95 @@ func Connect(node, endpoint, password, ca string) (*Bus, error) {
 	go b.run()
 	return b, nil
 }
+func occupancyMeeting(data []byte) string {
+	if len(data) > 512 || !utf8.Valid(data) {
+		return ""
+	}
+	d := json.NewDecoder(bytes.NewReader(data))
+	if token, err := d.Token(); err != nil || token != json.Delim('{') {
+		return ""
+	}
+	var meeting string
+	var version int
+	var seenMeeting, seenVersion bool
+	for d.More() {
+		key, err := d.Token()
+		if err != nil {
+			return ""
+		}
+		switch key {
+		case "version":
+			if seenVersion || d.Decode(&version) != nil || version != 1 {
+				return ""
+			}
+			seenVersion = true
+		case "meeting_id":
+			if seenMeeting || d.Decode(&meeting) != nil || !ValidID(meeting) {
+				return ""
+			}
+			seenMeeting = true
+		default:
+			return ""
+		}
+	}
+	if token, err := d.Token(); err != nil || token != json.Delim('}') || !seenMeeting || !seenVersion {
+		return ""
+	}
+	if _, err := d.Token(); err != io.EOF {
+		return ""
+	}
+	return meeting
+}
+
+func (b *Bus) handleOccupancy(m *nats.Msg) {
+	if !strings.HasPrefix(m.Reply, "_INBOX.api.") {
+		return
+	}
+	meeting := occupancyMeeting(m.Data)
+	if meeting == "" {
+		return
+	}
+	b.mu.Lock()
+	closed := b.closed
+	b.mu.Unlock()
+	if closed {
+		return
+	}
+	reply := "empty"
+	if b.locallyOccupied(meeting) {
+		reply = "occupied"
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.closed {
+		_ = m.Respond([]byte(reply))
+	}
+}
+
+// Local registrations, including admission before ACTIVE, are independent of
+// the Origin's projected roster and remote heartbeat expiry.
+func (b *Bus) locallyOccupied(meeting string) bool {
+	b.mu.Lock()
+	if len(b.sessions[meeting]) == 0 {
+		b.mu.Unlock()
+		return false
+	}
+	locals := make([]*LocalSession, 0, len(b.sessions[meeting]))
+	for _, s := range b.sessions[meeting] {
+		locals = append(locals, s)
+	}
+	b.mu.Unlock()
+	for _, s := range locals {
+		s.mu.Lock()
+		occupied := !s.closed
+		s.mu.Unlock()
+		if occupied {
+			return true
+		}
+	}
+	return false
+}
+
 func (b *Bus) SetRoomFactory(ensure func(context.Context, string) (func(), error)) {
 	b.mu.Lock()
 	b.ensure = ensure
@@ -192,12 +286,10 @@ func (b *Bus) endRoom(meeting string) {
 	for _, s := range locals {
 		s.mu.Lock()
 		s.ended = true
-		if !s.State.Admission.Host {
-			s.State.Permissions = MediaPermissions{}
-			if s.apply != nil {
-				s.State.Confirmed = s.apply(s.State.Permissions)
-				s.State.Applied = s.State.Permissions
-			}
+		s.State.Permissions = MediaPermissions{}
+		if s.apply != nil {
+			s.State.Confirmed = s.apply(s.State.Permissions)
+			s.State.Applied = s.State.Permissions
 		}
 		v := s.last
 		v.Error = "meeting_ended"
@@ -684,7 +776,7 @@ func (b *Bus) project(meeting string, v controlEnvelope) {
 		s.epoch, s.revision = v.Epoch, v.Revision
 		s.ended = s.ended || v.Ended
 		s.State.Permissions = current.Permissions
-		if s.ended && !s.State.Admission.Host {
+		if s.ended {
 			s.State.Permissions = MediaPermissions{}
 		}
 		if s.apply != nil && (!s.State.Confirmed || s.State.Applied != s.State.Permissions) {

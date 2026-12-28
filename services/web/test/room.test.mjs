@@ -40,7 +40,7 @@ async function setup({ state = ownState(), command } = {}) {
     }
     snapshot(next) { this.control.participation = next; this.change(); }
   }
-  const { enterRoom } = await load('room', { './media': { Call } });
+  const { enterRoom } = await load('room', { './media': { Call }, './identity': await load('identity') });
   await enterRoom(meeting, edge, message => exits.push(message), message => messages.push(message));
   await flush();
   return { ...dom, calls, events, messages, exits, state,
@@ -82,6 +82,69 @@ test('hands are visible to everyone and only hosts receive per-source participan
   assert.equal(guest.get('#participant-list').children.length, 0);
   assert.equal(guest.get('#hands').children.length, 2);
   await guest.close();
+});
+
+test('renamed hands and twin labels retain ID and current SID as command targets', async () => {
+  const state = hostState();
+  state.display_names = { student: 'Анна', teacher: 'Анна' };
+  const app = await setup({ state });
+  const handRows = [...app.get('#hands').children];
+  const row = app.get('#participant-list').children[0];
+  assert.deepEqual(handRows.map(element => element.textContent), ['Анна · гость eacher', 'Анна · гость tudent']);
+  assert.equal(row.children[1].attributes.get('aria-label'), 'Анна · гость tudent: Разрешить микрофон');
+  const renamed = structuredClone(state);
+  renamed.display_names.student = 'Мария';
+  renamed.participants[0].participant_sid = 'PA_rejoined';
+  app.calls[0].snapshot(renamed);
+  assert.deepEqual(app.get('#hands').children, handRows);
+  assert.equal(handRows[1].textContent, 'Мария · гость tudent');
+  assert.equal(app.get('#participant-list').children[0], row);
+  assert.equal(row.children[0].textContent, 'Мария · гость tudent');
+  row.children[1].onclick(); await flush();
+  assert.deepEqual(app.events[1], { action: 'set_permission', user_id: 'student', participant_sid: 'PA_rejoined', source: 'microphone', allowed: true });
+  await app.close();
+});
+
+test('account and anonymous twins have neutral names while commands retain IDs and current SIDs', async () => {
+  const account = 'acct_ABCDEF', owner = 'anon_UVWXYZ', guest = 'guest_GHIJKL';
+  const state = hostState();
+  state.self.user_id = account;
+  state.display_names = { [account]: 'Анна', [owner]: 'Анна', [guest]: 'Анна' };
+  state.raised_hands = [account, owner, guest].map(user_id => ({ user_id }));
+  state.participants = [owner, guest].map(user_id => ({
+    user_id, participant_sid: `PA_${user_id}`, permissions: { microphone: false, camera: false, screen: false }, pending: false,
+  }));
+  const app = await setup({ state });
+  assert.deepEqual(app.get('#hands').children.map(element => element.textContent),
+    ['Анна · ABCDEF', 'Анна · UVWXYZ', 'Анна · гость GHIJKL']);
+  const rows = [...app.get('#participant-list').children];
+  assert.equal(rows[0].children[1].attributes.get('aria-label'), 'Анна · UVWXYZ: Разрешить микрофон');
+  assert.equal(rows[1].children[1].attributes.get('aria-label'), 'Анна · гость GHIJKL: Разрешить микрофон');
+  const rejoined = structuredClone(state);
+  rejoined.display_names[owner] = 'Мария';
+  rejoined.participants[0].participant_sid = 'PA_owner_rejoined';
+  app.calls[0].snapshot(rejoined);
+  assert.deepEqual(app.get('#participant-list').children, rows);
+  assert.equal(rows[0].children[0].textContent, 'Мария · UVWXYZ');
+  rows[0].children[1].onclick(); await flush();
+  rows[1].children[1].onclick(); await flush();
+  assert.deepEqual(app.events.slice(1), [
+    { action: 'set_permission', user_id: owner, participant_sid: 'PA_owner_rejoined', source: 'microphone', allowed: true },
+    { action: 'set_permission', user_id: guest, participant_sid: `PA_${guest}`, source: 'microphone', allowed: true },
+  ]);
+  await app.close();
+
+  for (const user_id of [account, owner]) {
+    const viewer = await setup({ state: {
+      ...ownState(), self: { user_id, hand_raised: false }, display_names: state.display_names,
+      raised_hands: state.raised_hands, participants: state.participants,
+    } });
+    assert.equal(viewer.get('#participants').hidden, true, 'identity prefix never grants host controls');
+    assert.equal(viewer.get('#participant-list').children.length, 0);
+    viewer.get('#hand').onclick(); await flush();
+    assert.deepEqual(viewer.events[1], { action: 'set_hand', raised: true });
+    await viewer.close();
+  }
 });
 
 test('commands wait for authoritative snapshots and pending state is reconciled by server pushes', async () => {

@@ -5,8 +5,13 @@ info:
   version: 2.0.0
   description: >-
     Встречи используют единый вход и отдельные права микрофона, камеры и показа экрана.
-    Все операции требуют API Bearer JWT доверенного
-    издателя и проверки доступа к встрече; LiveKit JWT не заменяет API JWT.
+    REST встреч принимает API Bearer JWT либо cookie аккаунта/анонимного владельца
+    вместе с несекретным X-VKS-Session; полномочия определяются проверенным типом и владельцем.
+    Публичны регистрация, login, bootstrap, подготовка и гостевой пропуск.
+    Handshake GET /lobby публичен, авторизация — первым WebSocket-сообщением.
+    LiveKit JWT не заменяет API JWT. Доступ к recording/transcript/report/progress
+    не расширяется новыми cookie; прежняя vks_session относится только к progress.
+    Гостевой пропуск ограничен одной встречей и не даёт прав организатора.
     Единый вход не принимает роль; API подтверждает допуск, а Origin SFU управляет
     правами, руками и участием через надёжный DataChannel vks.control.request.v1 /
     vks.control.state.v1. HTTP-операций для этого состояния и аудиоразрешений нет.
@@ -15,16 +20,472 @@ info:
     Только API владеет PostgreSQL и миграциями: импортирует JSON-результаты из RustFS
     по durable событиям до Ack. Core progress может отсутствовать целиком и не влияет
     на сохранение успешных результатов.
+    Все POST /auth/* и /anonymous-meetings: application/json, без query, до 8192 байт,
+    ровно один UTF-8 объект с точными уникальными ключами, без null/лишних полей.
+    Ровно один same-origin Origin обязателен на них и на мутациях встреч с cookie.
+    Host сохраняется вместе с портом; X-Forwarded-* не доверяются, CORS не добавляется.
+    HTTPS обязателен, кроме HTTP на localhost/loopback. Общий дедлайн 10 секунд,
+    включая аутентификацию; все ответы новых маршрутов Cache-Control: no-store.
+    Cookie имеют HttpOnly, SameSite=Strict, без Domain; Max-Age и Expires по сроку:
+    в HTTPS __Host-vks_account и __Host-vks_owner, Secure, Path=/;
+    на локальном HTTP vks_account_local и vks_owner_local, без Secure, Path=/v1/.
+    Секреты cookie никогда не попадают в JSON, URL, JWT, SFU и логи;
+    session_id — только несекретный селектор, не самостоятельный пропуск.
+    Повторные cookie/селекторы и одновременные X-VKS-Session и Authorization запрещены.
+    Аккаунт может создавать и управлять только своими встречами; CLI с тем же sub
+    не владеет аккаунтной встречей. Анонимный владелец видит и управляет только своей.
+    JWT-приглашение даёт чтение и join только указанной встречи с владельцем,
+    без создания и управления. Строки без владельца не становятся доступными по ID.
+    Только анонимной встрече даётся 24 часа от created_at на запуск и 3 часа от
+    started_at в эфире; на границе срока новые guest/start/join/admission запрещены.
+    scheduled по сроку становится cancelled, live — ended, независимо от присутствия.
+    Для всех встреч 180 секунд непрерывно подтверждённой пустоты после допуска
+    завершают эфир; возвращение человека сбрасывает отсчёт. Пробы каждые 5 секунд,
+    неизвестный узел, сбой или разрыв успешных проб более 10 секунд сбрасывают отсчёт.
+    Пока действует минутное окно выданного join, завершение по пустоте откладывается.
 jsonSchemaDialect: https://json-schema.org/draft/2020-12/schema
 servers:
   - url: /v1
 security:
   - bearerAuth: []
 paths:
+  /auth/register:
+    post:
+      operationId: registerAccount
+      summary: Зарегистрировать аккаунт и войти
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      description: >-
+        Ровно email, password и display_name. Email обрезается по краям, проверяется
+        как ASCII addr-spec до 254 байт и сравнивается целиком в нижнем регистре;
+        + и точки сохраняются. Подтверждения адреса нет, email не входит в профиль.
+        Имя нормализуется как гостевое; пароль 12–128 кодовых точек без обрезки.
+        Глобально 20 попыток в минуту на установку, максимум две одновременные
+        операции Argon2 на процесс. 429 с Retry-After 60 или 1 при занятых слотах.
+        Сессия на 7×24 часа без продления. Cookie выдаётся только после commit.
+        При смене аккаунта отзывается только прежняя аккаунтная сессия браузера,
+        не другие устройства и не анонимный владелец.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: schemas/rest.schema.json#/$defs/register_request
+      responses:
+        '201':
+          $ref: '#/components/responses/AccountSession'
+        '400':
+          $ref: '#/components/responses/BrowserBadRequest'
+        '403':
+          $ref: '#/components/responses/BrowserForbidden'
+        '409':
+          description: email_unavailable, retryable=false; «Этот адрес недоступен для регистрации.»
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/BrowserUnavailable'
+  /auth/login:
+    post:
+      operationId: loginAccount
+      summary: Войти по почте и паролю
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      description: >-
+        Ровно email и password с теми же правилами, что при регистрации.
+        Создаёт новую абсолютную сессию на 7×24 часа и выдаёт cookie после commit;
+        заменяет только прежнюю аккаунтную сессию этого браузера.
+        Неизвестный адрес и неверный пароль дают один и тот же 401.
+        Глобально 120 попыток в минуту, затем 10 на SHA-256 нормализованного адреса;
+        максимум две одновременные операции Argon2 на процесс.
+        429 с Retry-After 60, при занятых слотах 1.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: schemas/rest.schema.json#/$defs/login_request
+      responses:
+        '200':
+          $ref: '#/components/responses/AccountSession'
+        '400':
+          $ref: '#/components/responses/BrowserBadRequest'
+        '401':
+          description: invalid_credentials, retryable=false; «Неверная почта или пароль.»
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '403':
+          $ref: '#/components/responses/BrowserForbidden'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/BrowserUnavailable'
+  /auth/session:
+    post:
+      operationId: getBrowserSession
+      summary: Восстановить оба профиля и возможности создания
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      description: >-
+        Ровно {}. Восстанавливает аккаунт и анонимного владельца независимо,
+        только по соответствующим cookie, без селектора и без продления.
+        Нет, истекла, некорректна или отозвана cookie — соответствующее поле null.
+        Заготовка и терминальная анонимная встреча не предлагаются как активный владелец.
+        Без cookie БД не запрашивается; сбой БД возвращает 503, не имитирует выход.
+        Флаг allow_anonymous_meetings влияет только на новое создание, а не на
+        восстановление и управление ранее созданной встречей.
+      requestBody:
+        $ref: '#/components/requestBodies/Empty'
+      responses:
+        '200':
+          description: Возможности установки и два независимых профиля
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/session_info
+        '400':
+          $ref: '#/components/responses/BrowserBadRequest'
+        '403':
+          $ref: '#/components/responses/BrowserForbidden'
+        '503':
+          $ref: '#/components/responses/BrowserUnavailable'
+  /auth/logout:
+    post:
+      operationId: logoutAccount
+      summary: Отозвать только аккаунтную сессию браузера
+      security:
+        - accountSession: []
+          sessionSelector: []
+        - accountSessionLocal: []
+          sessionSelector: []
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      description: >-
+        Ровно {}. Cookie аккаунта вместе с X-VKS-Session выбирает только эту сессию;
+        чужой аккаунтный селектор или анонимная сессия не дают права отзыва.
+        После commit отзывает REST и WebSocket этого селектора, включая другой API.
+        Другие устройства и owner-cookie не затрагиваются.
+        Повтор без аккаунтной cookie — 204, не ошибка и не отзыв соседнего профиля.
+        Сбрасывает аккаунтную cookie с теми же именем, Path, Secure, HttpOnly,
+        SameSite=Strict, Max-Age=-1 и истёкшим Expires. При сбое БД не сообщает успех.
+      requestBody:
+        $ref: '#/components/requestBodies/Empty'
+      responses:
+        '204':
+          description: Сессия отозвана или уже отсутствовала; без тела
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              description: Сброс __Host-vks_account (HTTPS, Path=/) или vks_account_local (локальный HTTP, Path=/v1/); owner-cookie не меняется
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/BrowserBadRequest'
+        '401':
+          $ref: '#/components/responses/BrowserUnauthenticated'
+        '403':
+          $ref: '#/components/responses/BrowserForbidden'
+        '503':
+          $ref: '#/components/responses/BrowserUnavailable'
+  /auth/prepare-anonymous:
+    post:
+      operationId: prepareAnonymousMeeting
+      summary: Подготовить браузерную заготовку без полномочий
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      description: >-
+        Ровно {}, без X-VKS-Session. Authorization запрещён с 403.
+        При allow_anonymous_meetings=false — 403 anonymous_disabled до SQL
+        и выдачи каких-либо прав, даже с прежней заготовкой.
+        Глобально 60 попыток в минуту. Действующая заготовка возвращается повторно;
+        незавершённая встреча этого браузера — 409 anonymous_exists без замены cookie.
+        Иначе прежняя терминальная/просроченная сессия отзывается, создаётся
+        заготовка на 10 минут, после commit выдаётся owner-cookie на 28 часов.
+        Заготовка не имеет доступа к встречам. Блокировка cookie исключает
+        последующее создание, чтобы не оставлять неуправляемую встречу.
+      requestBody:
+        $ref: '#/components/requestBodies/Empty'
+      responses:
+        '200':
+          description: Несекретный селектор заготовки, не профиль и не JWT
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              $ref: '#/components/headers/OwnerCookie'
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/anonymous_prepare
+        '400':
+          $ref: '#/components/responses/BrowserBadRequest'
+        '403':
+          $ref: '#/components/responses/AnonymousForbidden'
+        '409':
+          $ref: '#/components/responses/AnonymousExists'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/BrowserUnavailable'
+  /anonymous-meetings:
+    post:
+      operationId: createAnonymousMeeting
+      summary: Создать одну анонимную встречу по заготовке
+      security:
+        - anonymousSession: []
+          sessionSelector: []
+        - anonymousSessionLocal: []
+          sessionSelector: []
+      parameters:
+        - $ref: '#/components/parameters/Origin'
+      description: >-
+        Ровно display_name, title и необязательный полный default_permissions.
+        Требуются owner-cookie и X-VKS-Session одной действующей заготовки.
+        Authorization запрещён с 403. При выключенном флаге — anonymous_disabled
+        до SQL даже для ранее подготовленной заготовки.
+        Неверная пара, потерянная cookie или истёкшая заготовка — 401 без создания;
+        уже использованная заготовка — 409 anonymous_exists.
+        Глобально 20 попыток в минуту и максимум 20 незавершённых анонимных встреч
+        на установку, включая scheduled и live, с атомарной проверкой квоты.
+        Параллельное использование одной заготовки создаёт ровно одну встречу.
+        Создание встречи и привязка владельца атомарны, ответ только после commit;
+        никакого JWT, резервирования SFU или автоматического join.
+        Сессия истекает в created_at + 27 часов 30 минут. При потере ответа
+        /auth/session восстанавливает прежние ID, не создавая новую встречу.
+        На запуск — 24 часа от создания, live — 3 часа от started_at.
+        После отмены/завершения можно подготовить новую встречу с новым владельцем,
+        только если создание включено; выключение флага не отзывает существующую.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: schemas/rest.schema.json#/$defs/anonymous_create
+      responses:
+        '201':
+          description: Анонимный BrowserSession созданной scheduled-встречи; не ресурс встречи
+          headers:
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Location:
+              description: /v1/meetings/{meeting_id}
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/anonymous_session
+        '400':
+          $ref: '#/components/responses/BrowserBadRequest'
+        '401':
+          $ref: '#/components/responses/BrowserUnauthenticated'
+        '403':
+          $ref: '#/components/responses/AnonymousForbidden'
+        '409':
+          $ref: '#/components/responses/AnonymousExists'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/BrowserUnavailable'
+  /lobby:
+    get:
+      operationId: watchLobby
+      summary: Следить за изменениями доступных встреч
+      security: []
+      description: >-
+        Только GET /v1/lobby без query. Ровно один Origin обязателен: HTTPS
+        либо HTTP на localhost/loopback; authority включая порт совпадает с Host.
+        Userinfo, путь, query и fragment в Origin запрещены; X-Forwarded-* не доверяются.
+        Внешний HTTPS-прокси сохраняет Host, Origin и Upgrade.
+        После 101 клиент обязан в первые 5 секунд отправить единственный текстовый
+        кадр по x-client-message-schema, максимум 8192 байта: {type:"auth",token}
+        с API JWT либо {type:"session",session_id} вместе с соответствующей cookie handshake.
+        Эти формы не смешиваются. JWT всегда проверяется независимо от cookie,
+        поэтому cookie владельца не повышает роль JWT-гостя.
+        До проверки сервер не отправляет данных и не регистрирует подписку.
+        Authorization не выбирает роль; JWT в URL, subprotocol, cookies, логах и
+        причинах закрытия запрещён. Роль и область берутся только из проверенного
+        JWT либо связанной с cookie строки сессии, не из одного наличия cookie.
+        Первый серверный кадр sync ставится в очередь атомарно с регистрацией;
+        затем sync требует перечитать REST, state сообщает фактическое состояние после commit.
+        CLI-организатор и аккаунт получают события только своих встреч соответствующего
+        типа владельца; анонимный владелец и JWT-приглашение — только своей области.
+        Это уведомления лобби, не progress, не команды и не автоматический join.
+        Неверный/истёкший JWT, отказ cookie, истечение сессии или её отзыв,
+        в том числе через другой экземпляр API, закрывают сокет кодом 4401;
+        неверный протокол, отсутствие первого auth/session вовремя или лишний клиентский кадр — 1008;
+        превышение размера — 1009; недоступность LISTEN/SQL или переполнение очереди — 1013.
+        После восстановления новое соединение получает sync.
+        Очередь 32 кадра, ping каждые 20 секунд, pong за 60 секунд,
+        дедлайн записи 5 секунд. REST остаётся независимым от канала лобби.
+      parameters:
+        - name: Origin
+          in: header
+          required: true
+          description: Единственный same-origin Origin без пути; HTTPS либо HTTP на loopback/localhost
+          schema:
+            type: string
+      x-client-message-schema:
+        $ref: schemas/rest.schema.json#/$defs/lobby_auth
+      x-message-schema:
+        $ref: schemas/rest.schema.json#/$defs/lobby_event
+      responses:
+        '101':
+          description: WebSocket установлен; обязательная авторизация первым сообщением, затем серверные JSON-кадры
+          headers:
+            Upgrade:
+              schema:
+                const: websocket
+            Connection:
+              schema:
+                type: string
+            Sec-WebSocket-Accept:
+              schema:
+                type: string
+          x-client-message-schema:
+            $ref: schemas/rest.schema.json#/$defs/lobby_auth
+          x-message-schema:
+            $ref: schemas/rest.schema.json#/$defs/lobby_event
+        '400':
+          description: Неверный handshake или query; query отклоняется как invalid_request до upgrade
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '403':
+          description: Отсутствующий, повторный, неверный или чужой Origin; forbidden до upgrade
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '503':
+          description: Канал LISTEN/SQL недоступен; dependency_unavailable до upgrade
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        default:
+          $ref: '#/components/responses/Error'
+  /meetings/{meeting_id}/guest:
+    parameters:
+      - $ref: '#/components/parameters/MeetingId'
+    post:
+      operationId: createGuestSession
+      summary: Выдать гостевой API-пропуск на одну встречу
+      security: []
+      description: >-
+        Публичное исключение: знание ID достаточно для scheduled/live встречи с владельцем.
+        Переданная Authorization не влияет на гостевую роль и не даёт полномочий.
+        Ровно display_name, без повторных ключей, null, роли, user_id, meeting_id и прав.
+        API сначала обрезает Unicode White_Space по краям, затем проверяет 1–64 Unicode
+        code points и запрет controls, разделителей строк/абзацев и Bidi_Control.
+        Схема тела описывает нормализованное значение; пробелы по краям на HTTP принимаются
+        и удаляются, NFC/NFKC не требуется. Имя не подтверждает личность.
+        Каждый успешный выпуск создаёт новый случайный sub; одинаковые имена допустимы.
+        Токен действует один час, HS256, iss=vks, aud=vks-api, только для meeting_id,
+        без organizer. Внутри сеанса sub сохраняется при повторном join.
+        Выпуск не резервирует SFU и не создаёт участника до успешного live join.
+        Гостевой JWT хранится только в памяти вкладки, не в URL или browser storage.
+        manifest_key и media_key в list/get гостя всегда null, даже если запись готова.
+        Время обработки ограничено 10 секундами; все ответы Cache-Control: no-store.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: schemas/rest.schema.json#/$defs/guest_request
+      responses:
+        '200':
+          description: Гостевой API JWT для одной встречи
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/guest_session
+        '400':
+          description: Неверный ID или тело; invalid_request
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '404':
+          description: Встреча отсутствует или не имеет владельца; not_found
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '409':
+          description: ended, cancelled или истёкший анонимный срок; invalid_state
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        '503':
+          description: Отказ БД или подписанта без внутренних деталей; dependency_unavailable
+          headers:
+            Cache-Control:
+              schema:
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: schemas/rest.schema.json#/$defs/error_response
+        default:
+          $ref: '#/components/responses/Error'
   /meetings:
     get:
       operationId: listMeetings
       summary: Получить доступные пользователю встречи
+      security:
+        - bearerAuth: []
+        - accountSession: []
+          sessionSelector: []
+        - accountSessionLocal: []
+          sessionSelector: []
+        - anonymousSession: []
+          sessionSelector: []
+        - anonymousSessionLocal: []
+          sessionSelector: []
+      description: >-
+        Только свои встречи по типу владельца и sub; анонимному владельцу — только
+        его meeting_id, JWT-приглашению — только meeting_id из JWT с владельцем.
+        Совпадение sub разных типов владельца не даёт доступа.
+        Keyset cursor и limit не расширяют область; manifest_key/media_key
+        недоступны гостю и возвращаются null. Cookie без селектора не авторизует.
       parameters:
         - $ref: '#/components/parameters/Limit'
         - $ref: '#/components/parameters/Cursor'
@@ -40,6 +501,14 @@ paths:
     post:
       operationId: createMeeting
       summary: Создать встречу в начальных состояниях
+      security:
+        - bearerAuth: []
+        - accountSession: []
+          sessionSelector: []
+        - accountSessionLocal: []
+          sessionSelector: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
       description: >-
         meeting_id назначает API. meeting_state=scheduled; остальные три состояния=pending.
         title и default_permissions неизменны. Обязателен только title; без
@@ -47,7 +516,11 @@ paths:
         указан, обязательны ровно три boolean: microphone, camera, screen, без null.
         Разрешение позволяет участнику самому включить источник, но не включает устройство.
         Полный default_permissions возвращается во всех представлениях встречи.
-        Старые поля mode и scenario не принимаются. Создание требует права организатора.
+        Старые поля mode и scenario не принимаются. Создание разрешено только
+        CLI-организатору без meeting_id либо аккаунту, не анонимному владельцу и не гостю.
+        Для аккаунта — 10 попыток в минуту на user_id, 429 с Retry-After 60;
+        у аккаунтных и CLI-встреч нет анонимных сроков 24 часа / 3 часа.
+        Cookie-запрос требует Origin, CLI Bearer — нет.
       requestBody:
         required: true
         content:
@@ -65,6 +538,16 @@ paths:
             application/json:
               schema:
                 $ref: schemas/rest.schema.json#/$defs/meeting
+        '400':
+          $ref: '#/components/responses/Error'
+        '401':
+          $ref: '#/components/responses/Error'
+        '403':
+          $ref: '#/components/responses/Error'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/BrowserUnavailable'
         default:
           $ref: '#/components/responses/Error'
   /meetings/{meeting_id}:
@@ -73,6 +556,21 @@ paths:
     get:
       operationId: getMeeting
       summary: Получить актуальные постоянные состояния встречи
+      security:
+        - bearerAuth: []
+        - accountSession: []
+          sessionSelector: []
+        - accountSessionLocal: []
+          sessionSelector: []
+        - anonymousSession: []
+          sessionSelector: []
+        - anonymousSessionLocal: []
+          sessionSelector: []
+      description: >-
+        Та же область чтения, что у list: владелец соответствующего типа либо
+        JWT-приглашение на эту встречу с владельцем. Чужая/отсутствующая встреча — 404.
+        Cookie терминального владельца может дочитать состояние до истечения/замены
+        сессии, даже если bootstrap больше не предлагает её как активную.
       responses:
         '200':
           $ref: '#/components/responses/Meeting'
@@ -84,8 +582,25 @@ paths:
     post:
       operationId: startMeeting
       summary: Начать запланированную встречу
+      security:
+        - bearerAuth: []
+        - accountSession: []
+          sessionSelector: []
+        - accountSessionLocal: []
+          sessionSelector: []
+        - anonymousSession: []
+          sessionSelector: []
+        - anonymousSessionLocal: []
+          sessionSelector: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
       description: >-
-        Только организатор; scheduled → live. Повтор для live возвращает текущую встречу.
+        Только владелец с совпавшими типом и sub: CLI-организатор, аккаунт
+        или анонимный владелец именно этой встречи; JWT-гость не управляет.
+        scheduled → live. Повтор для live возвращает текущую встречу.
+        На границе анонимных 24 часов от created_at — 409 invalid_state до Placement;
+        запуск не продлевает сессию, три часа эфира считаются только от started_at.
+        При cookie обязателен Origin, при прежнем CLI Bearer — нет.
         API выбирает Origin с проверкой свежести Node Agent и ёмкости; если подходящей
         ноды нет, 503 и состояние остаётся scheduled. Запуск записи подтверждается отдельно
         рекордером, а не фактом HTTP-ответа.
@@ -104,14 +619,29 @@ paths:
     post:
       operationId: endMeeting
       summary: Завершить активную встречу
+      security:
+        - bearerAuth: []
+        - accountSession: []
+          sessionSelector: []
+        - accountSessionLocal: []
+          sessionSelector: []
+        - anonymousSession: []
+          sessionSelector: []
+        - anonymousSessionLocal: []
+          sessionSelector: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
       description: >-
-        Только организатор; live → ended, повтор ended идемпотентен.
+        Только владелец с совпавшими типом и sub (CLI, аккаунт либо анонимный
+        владелец этой встречи); live → ended, повтор ended идемпотентен.
+        При cookie обязателен Origin, для прежнего CLI Bearer — нет.
         Остановка рекордера запускает finalizing; ответ не означает готовность записи,
         транскрипта или отчёта. Времена начала и окончания устанавливает сервер.
         Новые join и admission запрещены сразу после commit. API надёжно повторяет
         roomctl.<node_id>.lifecycle для всех узлов участия и Origin до ответа ok.
-        SFU закрывает новые управляющие операции и публикацию, но не разрывает
-        существующие подключения и прослушивание.
+        SFU закрывает новые управляющие операции и публикацию всех, включая
+        ведущего, но не разрывает существующие подключения и прослушивание.
+        Автоматическое завершение имеет ту же семантику.
       responses:
         '200':
           $ref: '#/components/responses/Meeting'
@@ -125,7 +655,23 @@ paths:
     post:
       operationId: cancelMeeting
       summary: Отменить ещё не начатую встречу
-      description: Только организатор; scheduled → cancelled, повтор cancelled идемпотентен.
+      security:
+        - bearerAuth: []
+        - accountSession: []
+          sessionSelector: []
+        - accountSessionLocal: []
+          sessionSelector: []
+        - anonymousSession: []
+          sessionSelector: []
+        - anonymousSessionLocal: []
+          sessionSelector: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
+      description: >-
+        Только владелец с совпавшими типом и sub (CLI, аккаунт либо анонимный
+        владелец этой встречи); scheduled → cancelled, повтор cancelled идемпотентен.
+        Отмена освобождает анонимное место, не превращая старую сессию в нового владельца.
+        При cookie обязателен Origin, при прежнем CLI Bearer — нет.
       responses:
         '200':
           $ref: '#/components/responses/Meeting'
@@ -139,8 +685,24 @@ paths:
     post:
       operationId: joinMeeting
       summary: Выдать короткоживущий JWT и адрес выбранного SFU
+      security:
+        - bearerAuth: []
+        - accountSession: []
+          sessionSelector: []
+        - accountSessionLocal: []
+          sessionSelector: []
+        - anonymousSession: []
+          sessionSelector: []
+        - anonymousSessionLocal: []
+          sessionSelector: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
       description: >-
-        Только live, с обычной проверкой доступа. Тело строго {}; null, role, user_id
+        Только непросроченная live, с той же областью доступа, что у get.
+        Владелец получает is_host только при совпадении типа и sub; cookie
+        не повышает JWT-гостя. При cookie обязателен Origin, при CLI Bearer — нет.
+        Анонимный срок 3 часа проверяется до Placement; при истечении — 409 invalid_state.
+        Тело строго {}; null, role, user_id
         и переданные клиентом права отклоняются с 400 invalid_request.
         Участник получает один короткоживущий LiveKit JWT выбранного Origin или
         подтверждённого прямого Edge. Это не персональный пропуск REST.
@@ -165,6 +727,9 @@ paths:
         sfu_healthy, известная достаточная ёмкость и непросроченная готовность всей цепочки.
         При отсутствии маршрута 503 no_capacity, не выдавать JWT на неподходящую ноду.
         Ответ содержит Cache-Control: no-store; токены не журналируются.
+        Срок токена подключения — одна минута; выдача защищает вход от завершения
+        по пустоте в течение этой минуты, но не означает присутствие и не обходит
+        анонимный предел эфира. Имя берётся из проверенного профиля, не из тела join.
       requestBody:
         required: true
         content:
@@ -280,8 +845,59 @@ components:
       type: apiKey
       in: cookie
       name: vks_session
-      description: HttpOnly Secure SameSite=Strict cookie, создаваемая доверенным шлюзом авторизации
+      description: Прежняя HttpOnly Secure SameSite=Strict cookie доверенного шлюза только для progress; не cookie аккаунта/владельца лобби
+    accountSession:
+      type: apiKey
+      in: cookie
+      name: __Host-vks_account
+      description: HTTPS; Secure, HttpOnly, SameSite=Strict, Path=/, без Domain, абсолютные 7 суток. Требуется вместе с sessionSelector
+    accountSessionLocal:
+      type: apiKey
+      in: cookie
+      name: vks_account_local
+      description: Только HTTP localhost/loopback; HttpOnly, SameSite=Strict, Path=/v1/, без Secure и Domain. Требуется вместе с sessionSelector
+    anonymousSession:
+      type: apiKey
+      in: cookie
+      name: __Host-vks_owner
+      description: HTTPS; Secure, HttpOnly, SameSite=Strict, Path=/, без Domain. Заготовка либо владелец одной встречи; требуется вместе с sessionSelector
+    anonymousSessionLocal:
+      type: apiKey
+      in: cookie
+      name: vks_owner_local
+      description: Только HTTP localhost/loopback; HttpOnly, SameSite=Strict, Path=/v1/, без Secure и Domain. Требуется вместе с sessionSelector
+    sessionSelector:
+      type: apiKey
+      in: header
+      name: X-VKS-Session
+      description: >-
+        Ровно один несекретный session_id по common.id вместе с соответствующей cookie.
+        Селектор не Bearer и не выдаёт прав сам по себе; одновременно Authorization запрещён.
+        Если селектора нет, защищённый REST использует только прежнюю Bearer-аутентификацию,
+        независимо от наличия cookie. Повторные/пустые селекторы запрещены.
   parameters:
+    Origin:
+      name: Origin
+      in: header
+      required: true
+      description: >-
+        Ровно один same-origin Origin: HTTPS либо HTTP на localhost/loopback.
+        Authority включая порт совпадает с Host; без userinfo, пути, query и fragment.
+        Отсутствие, повторы, чужой Origin и удалённый HTTP — 403 forbidden.
+        X-Forwarded-* не доверяются; CORS не предоставляется.
+      schema:
+        type: string
+    CookieOrigin:
+      name: Origin
+      in: header
+      required: false
+      description: >-
+        Обязателен ровно один same-origin Origin для мутации с X-VKS-Session и cookie,
+        по тем же правилам HTTPS/loopback и Host с портом, что для /auth/*.
+        Для прежних CLI Bearer-запросов не требуется. Неверный/отсутствующий
+        Origin cookie-запроса — 403 forbidden, без доверия X-Forwarded-*.
+      schema:
+        type: string
     MeetingId:
       name: meeting_id
       in: path
@@ -302,7 +918,123 @@ components:
       schema:
         type: string
         minLength: 1
+  requestBodies:
+    Empty:
+      required: true
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/empty_request
+  headers:
+    NoStore:
+      schema:
+        const: no-store
+    AccountCookie:
+      description: >-
+        Только после commit. HTTPS __Host-vks_account, Secure, HttpOnly, SameSite=Strict,
+        Path=/; локальный HTTP vks_account_local, без Secure, Path=/v1/.
+        Без Domain; Max-Age и Expires по абсолютному сроку 7×24 часа, без продления.
+        Случайный секрет Base64URL без padding, не session_id и не JWT.
+      schema:
+        type: string
+    OwnerCookie:
+      description: >-
+        Только после commit. HTTPS __Host-vks_owner, Secure, HttpOnly, SameSite=Strict,
+        Path=/; локальный HTTP vks_owner_local, без Secure, Path=/v1/.
+        Без Domain; Max-Age и Expires на 28 часов от подготовки, без бесконечного
+        продления. Случайный секрет Base64URL без padding, не session_id и не JWT.
+        Заготовка в БД действует 10 минут; после создания срок сессии привязан к встрече.
+      schema:
+        type: string
   responses:
+    AccountSession:
+      description: Аккаунтный BrowserSession без email, JWT и секрета cookie; cookie только после commit
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Set-Cookie:
+          $ref: '#/components/headers/AccountCookie'
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/account_session
+    BrowserBadRequest:
+      description: 400 invalid_request; неверная форма, Content-Type, query, UTF-8, повторные/лишние ключи, null или размер свыше 8192 байт
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
+    BrowserUnauthenticated:
+      description: 401 unauthenticated; отсутствующая, неверная, истёкшая или отозванная пара селектор/cookie
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
+    BrowserForbidden:
+      description: 403 forbidden; отсутствующий, повторный, неверный или чужой Origin, удалённый HTTP либо несовместимый способ авторизации
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
+    BrowserUnavailable:
+      description: 503 dependency_unavailable; сбой БД или зависимости, без приватных деталей, не имитация выхода
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
+    AnonymousForbidden:
+      description: >-
+        403 anonymous_disabled, retryable=false, «Создание встреч без регистрации отключено.»
+        до SQL при выключенном флаге; иначе forbidden за Authorization или неверный Origin
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
+    AnonymousExists:
+      description: 409 anonymous_exists, retryable=false; «В этом браузере уже есть незавершённая встреча.»; cookie не заменяется
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
+    RateLimited:
+      description: >-
+        429 rate_limited, retryable=true; «Слишком много запросов. Повторите позже.»
+        Фиксированные минутные окна по часам PostgreSQL, общие для всех API;
+        попытки не возвращаются при откате бизнес-транзакции.
+        Retry-After 60; при двух занятых слотах Argon2 — 1.
+        Nginx дополнительно ограничивает POST login до 10r/m, burst=9,
+        register/prepare-anonymous/anonymous-meetings отдельно до 5r/m, burst=4,
+        по клиентскому адресу без доверия X-Forwarded-For; nodelay, Retry-After 60.
+      headers:
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Retry-After:
+          description: Число секунд до повтора
+          schema:
+            type: integer
+            enum: [1, 60]
+      content:
+        application/json:
+          schema:
+            $ref: schemas/rest.schema.json#/$defs/error_response
     Meeting:
       description: Текущее состояние встречи
       content:
@@ -322,7 +1054,8 @@ components:
     Error:
       description: >-
         400 invalid_request; 401 unauthenticated; 403 forbidden; 404 not_found;
-        409 invalid_state/resource_not_ready; 503 no_capacity/dependency_unavailable.
+        409 invalid_state/resource_not_ready/email_unavailable/anonymous_exists;
+        429 rate_limited; 503 no_capacity/dependency_unavailable.
         message на русском, без секретов и лишних ПДн; retryable описывает возможность повтора.
       content:
         application/json:

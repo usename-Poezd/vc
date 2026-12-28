@@ -1,6 +1,7 @@
 import type { Connection, Meeting } from './api';
 import type { Participation, ControlError } from './room-control';
 import { Call, type Source } from './media';
+import { participantLabel } from './identity';
 
 const panel = document.querySelector<HTMLElement>('#room')!;
 const stage = document.querySelector<HTMLElement>('#stage')!;
@@ -89,11 +90,13 @@ export async function enterRoom(
       if (!waiting.has(id)) { element.remove(); handRows.delete(id); }
     }
     for (const id of waiting) {
-      if (handRows.has(id)) continue;
-      const element = document.createElement('li');
-      element.textContent = id;
-      hands.append(element);
-      handRows.set(id, element);
+      let element = handRows.get(id);
+      if (!element) {
+        element = document.createElement('li');
+        hands.append(element);
+        handRows.set(id, element);
+      }
+      element.textContent = participantLabel(id, state?.display_names);
     }
     document.querySelector<HTMLElement>('#no-hands')!.hidden = waiting.size > 0;
 
@@ -129,10 +132,11 @@ export async function enterRoom(
         rows.set(person.user_id, row);
       }
       row.sid = person.participant_sid;
-      row.label.textContent = `${person.user_id}${person.pending ? ' · Ожидаем подтверждения' : ''}`;
+      const label = participantLabel(person.user_id, state?.display_names);
+      row.label.textContent = `${label}${person.pending ? ' · Ожидаем подтверждения' : ''}`;
       for (const [source, button] of row.buttons) {
         button.textContent = `${person.permissions[source] ? 'Запретить' : 'Разрешить'} ${names[source]}`;
-        button.setAttribute('aria-label', `${person.user_id}: ${button.textContent}`);
+        button.setAttribute('aria-label', `${label}: ${button.textContent}`);
         button.disabled = disabled;
       }
     }

@@ -54,6 +54,7 @@ type admission struct {
 	Generation         int64            `json:"generation"`
 	IsHost             bool             `json:"is_host"`
 	DefaultPermissions MediaPermissions `json:"default_permissions"`
+	DisplayName        string           `json:"display_name,omitempty"`
 }
 
 func parseAdmission(data []byte, node string) (admissionRequest, bool) {
@@ -72,18 +73,56 @@ func readAdmission(ctx context.Context, db rowQuerier, roles map[string]string, 
 		return admission{}, pgx.ErrNoRows
 	}
 	err := db.QueryRow(ctx, `SELECT m.recording_node_id, p.generation, p.is_host,
-		m.default_microphone, m.default_camera, m.default_screen
+		m.default_microphone, m.default_camera, m.default_screen, COALESCE(p.display_name,'')
 		FROM meeting_participants AS p JOIN meetings AS m USING (meeting_id)
 		WHERE m.meeting_state = 'live' AND p.meeting_id = $1 AND p.user_id = $2
 		AND p.join_id = $3 AND p.last_joined_node_id = $4 AND m.recording_node_id IS NOT NULL`,
 		req.MeetingID, req.UserID, req.JoinID, req.NodeID).
 		Scan(&result.OriginID, &result.Generation, &result.IsHost,
-			&result.DefaultPermissions.Microphone, &result.DefaultPermissions.Camera, &result.DefaultPermissions.Screen)
+			&result.DefaultPermissions.Microphone, &result.DefaultPermissions.Camera, &result.DefaultPermissions.Screen, &result.DisplayName)
 	if err != nil {
 		return admission{}, err
 	}
 	if roles[result.OriginID] != "origin" || !identifier.Valid(result.OriginID) || result.Generation < 1 {
 		return admission{}, pgx.ErrNoRows
+	}
+	return result, nil
+}
+
+// confirmAdmission serializes SFU confirmation with joins and meeting closure.
+// Failed or stale admissions roll back the entry version as well as the lock.
+func confirmAdmission(ctx context.Context, db meetingDB, roles map[string]string, req admissionRequest) (admission, error) {
+	if role := roles[req.NodeID]; role != "origin" && role != "edge" {
+		return admission{}, pgx.ErrNoRows
+	}
+	tx, err := db.BeginTx(ctx, pgx.TxOptions{IsoLevel: pgx.ReadCommitted})
+	if err != nil {
+		return admission{}, err
+	}
+	defer tx.Rollback(ctx)
+	var id string
+	// Acquire the lock before checking the clock: waiting for another operation
+	// must not allow an admission whose deadline passed during that wait.
+	err = tx.QueryRow(ctx, `SELECT meeting_id FROM meetings
+		WHERE meeting_id=$1 AND meeting_state='live' FOR UPDATE`, req.MeetingID).Scan(&id)
+	if err != nil {
+		return admission{}, err
+	}
+	tag, err := tx.Exec(ctx, `UPDATE meetings SET entry_version=entry_version+1
+		WHERE meeting_id=$1 AND meeting_state='live'
+		AND (owner_kind<>'anonymous' OR clock_timestamp()<started_at+interval '3 hours')`, req.MeetingID)
+	if err != nil {
+		return admission{}, err
+	}
+	if tag.RowsAffected() == 0 {
+		return admission{}, pgx.ErrNoRows
+	}
+	result, err := readAdmission(ctx, tx, roles, req)
+	if err != nil {
+		return admission{}, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return admission{}, err
 	}
 	return result, nil
 }
@@ -210,7 +249,7 @@ func StartRoomControl(parent context.Context, db *pgxpool.Pool, nc *nats.Conn, r
 					continue
 				}
 				queryCtx, stop := context.WithTimeout(ctx, time.Second)
-				result, err := readAdmission(queryCtx, db, roles, req)
+				result, err := confirmAdmission(queryCtx, db, roles, req)
 				stop()
 				if errors.Is(err, pgx.ErrNoRows) {
 					_ = msg.Respond([]byte("denied"))

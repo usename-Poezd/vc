@@ -2,10 +2,16 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "SFU-authoritative room control v1",
   "x-owner": "sfu",
-  "oneOf": [{"$ref":"#/$defs/admission_request"},{"$ref":"#/$defs/admission"},{"$ref":"#/$defs/lifecycle"},{"$ref":"#/$defs/request"},{"$ref":"#/$defs/state"}],
+  "oneOf": [{"$ref":"#/$defs/admission_request"},{"$ref":"#/$defs/admission"},{"$ref":"#/$defs/occupancy_request"},{"$ref":"#/$defs/lifecycle"},{"$ref":"#/$defs/request"},{"$ref":"#/$defs/state"}],
   "$defs": {
     "sid": {"type":"string","pattern":"^PA_[A-Za-z0-9]+$","maxLength":128},
     "request_id": {"type":"string","minLength":1,"maxLength":128},
+    "occupancy_request": {
+      "type":"object","additionalProperties":false,
+      "required":["version","meeting_id"],
+      "properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"}},
+      "description":"API-only addressed Core NATS request, UTF-8 JSON at most 512 bytes, no duplicate keys. Reply only to _INBOX.api. with exact ASCII occupied or empty from local managed human registrations, not projected presence. Invalid requests and closing SFUs do not reply; missing or invalid replies mean unknown."
+    },
     "admission_request": {
       "type":"object","additionalProperties":false,
       "required":["version","meeting_id","user_id","join_id","node_id"],
@@ -14,9 +20,10 @@
     "admission": {
       "type":"object","additionalProperties":false,
       "required":["version","meeting_id","user_id","join_id","node_id","origin_id","generation","is_host","default_permissions"],
-      "properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"join_id":{"$ref":"common.schema.json#/$defs/id"},"node_id":{"$ref":"common.schema.json#/$defs/id"},"origin_id":{"$ref":"common.schema.json#/$defs/id"},"generation":{"type":"integer","minimum":1},"is_host":{"type":"boolean"},"default_permissions":{"$ref":"common.schema.json#/$defs/media_permissions"}}
+      "description":"API admission response only. Optional display_name is verified display metadata, never a role, ID or permission; omitted for unnamed participants. Admission requests cannot supply it.",
+      "properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"},"user_id":{"$ref":"common.schema.json#/$defs/id"},"join_id":{"$ref":"common.schema.json#/$defs/id"},"node_id":{"$ref":"common.schema.json#/$defs/id"},"origin_id":{"$ref":"common.schema.json#/$defs/id"},"generation":{"type":"integer","minimum":1},"is_host":{"type":"boolean"},"default_permissions":{"$ref":"common.schema.json#/$defs/media_permissions"},"display_name":{"$ref":"common.schema.json#/$defs/display_name"}}
     },
-    "lifecycle": {"type":"object","additionalProperties":false,"required":["version","meeting_id","state"],"properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"},"state":{"const":"ended"}},"description":"API-only durable end delivery over Core NATS. Reply exact ASCII ok after terminal ended is applied or room is absent. End explicitly revokes ordinary publication and blocks new controls/admissions; existing transports/listening remain until actual room closes. Repeated delivery is idempotent."},
+    "lifecycle": {"type":"object","additionalProperties":false,"required":["version","meeting_id","state"],"properties":{"version":{"const":1},"meeting_id":{"$ref":"common.schema.json#/$defs/id"},"state":{"const":"ended"}},"description":"API-only durable end delivery over Core NATS. Reply exact ASCII ok after terminal ended is applied or room is absent. End explicitly revokes all managed human publication, including hosts, and blocks new controls/admissions; existing transports/listening remain until actual room closes. Repeated delivery is idempotent."},
     "request": {
       "type":"object","additionalProperties":false,"required":["version","request_id","action"],
       "description":"Reserved reliable DataChannel vks.control.request.v1, intercepted by SFU and never forwarded. Authenticated managed session only, explicit assignments with bounded per-session deduplication. No arbitrary data permission. Host control remains valid for the admitted session regardless of API JWT expiry.",
@@ -34,6 +41,7 @@
         "self":{"type":"object","additionalProperties":false,"required":["user_id","hand_raised"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"},"hand_raised":{"type":"boolean"}}},
         "raised_hands":{"type":"array","items":{"type":"object","additionalProperties":false,"required":["user_id"],"properties":{"user_id":{"$ref":"common.schema.json#/$defs/id"}}}},
         "roster":{"type":"array","uniqueItems":true,"items":{"$ref":"common.schema.json#/$defs/id"},"description":"All active user IDs in snapshot order, including self when active. count equals roster length; an empty roster is []."},
+        "display_names":{"type":"object","propertyNames":{"$ref":"common.schema.json#/$defs/id"},"additionalProperties":{"$ref":"common.schema.json#/$defs/display_name"},"description":"Optional display-only metadata for active IDs; keys must be a subset of roster (checked by browser/runtime, not expressible by standard JSON Schema). Unnamed IDs use their normal ID fallback; equal names never merge identities. Omitted when no names or when names alone exceed the 65536-byte browser frame limit."},
         "count":{"type":"integer","minimum":0},"participants":{"type":"array","items":{"$ref":"#/$defs/participant"}}
       },
       "allOf":[{"if":{"properties":{"is_host":{"const":true}}},"then":{"required":["participants"]},"else":{"not":{"required":["participants"]}}}]

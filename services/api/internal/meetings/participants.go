@@ -18,7 +18,7 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request, p Principal) erro
 
 	var connection Connection
 	_, err := h.locked(r.Context(), r.PathValue("meeting_id"), p, func(tx pgx.Tx, m *meeting) error {
-		if m.States.Meeting != "live" {
+		if m.States.Meeting != "live" || m.expired {
 			return invalidState
 		}
 
@@ -30,8 +30,19 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request, p Principal) erro
 			return noCapacity
 		}
 
+		tag, err := tx.Exec(r.Context(), `UPDATE meetings
+			SET join_until = statement_timestamp() + interval '1 minute'
+			WHERE meeting_id = $1 AND meeting_state = 'live'
+				AND (owner_kind <> 'anonymous' OR clock_timestamp() < started_at + interval '3 hours')`, m.ID)
+		if err != nil {
+			return err
+		}
+		if tag.RowsAffected() == 0 {
+			return invalidState
+		}
+
 		connection.ExpiresAt = connection.ExpiresAt.UTC()
-		return insertParticipant(r.Context(), tx, m.ID, p.UserID, connection.NodeID, joinID, m.host(p))
+		return insertParticipant(r.Context(), tx, m.ID, p.UserID, connection.NodeID, joinID, m.host(p), p.DisplayName)
 	})
 	if err != nil {
 		return err

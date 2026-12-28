@@ -52,7 +52,7 @@ func TestAuthenticationAndValidation(t *testing.T) {
 		{"join identity injection", "POST", "/v1/meetings/m/join", `{"user_id":"host"}`, Principal{UserID: "guest", MeetingID: "m"}, nil, 400},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			h := New(nil, nil, func(*http.Request) (Principal, error) { return tc.principal, tc.authErr })
+			h := New(nil, nil, func(*http.Request) (Principal, error) { return tc.principal, tc.authErr }, nil, false)
 			w := httptest.NewRecorder()
 			r := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
 			r.Header.Set("Content-Type", "application/json")
@@ -85,7 +85,7 @@ func TestObsoleteRoomControlHTTPRoutesAreAbsent(t *testing.T) {
 	h := New(nil, nil, func(*http.Request) (Principal, error) {
 		t.Fatal("obsolete route authenticated a request")
 		return Principal{}, nil
-	})
+	}, nil, false)
 	for _, route := range []struct{ method, path string }{
 		{"POST", "/v1/meetings/meeting/audio"},
 		{"GET", "/v1/meetings/meeting/participation"},

@@ -47,6 +47,10 @@ func run() error {
 }
 
 func serve(ctx context.Context, key tokens.AccessKey) error {
+	allowAnonymous, err := anonymousMeetings()
+	if err != nil {
+		return err
+	}
 	roles, keys, bridgeURLs, err := nodes()
 	if err != nil {
 		return err
@@ -73,6 +77,8 @@ func serve(ctx context.Context, key tokens.AccessKey) error {
 		return fmt.Errorf("initialize room admission and lifecycle: %w", err)
 	}
 	defer stopRoomControl()
+	stopExpiry := meetings.StartMeetingExpiry(ctx, db, nc, roles)
+	defer stopExpiry()
 
 	router, err := routing.New(ctx, nc, roles)
 	if err != nil {
@@ -99,11 +105,14 @@ func serve(ctx context.Context, key tokens.AccessKey) error {
 	placement := tokens.Placement{
 		RoutePlanner: router, Keys: keys,
 	}
+	lobby := meetings.NewLobby(ctx, db, key.Verify)
+	defer lobby.Close()
 	mux := http.NewServeMux()
 
 	// Доступность API не означает, что есть свободный SFU для нового участника.
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) })
-	mux.Handle("/", meetings.New(db, placement, key.Authenticate))
+	mux.Handle("GET /v1/lobby", lobby)
+	mux.Handle("/", meetings.New(db, placement, key.Authenticate, key.Issue, allowAnonymous))
 
 	return listen(ctx, mux)
 }

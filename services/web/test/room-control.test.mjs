@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { browser, flush, load } from './helpers.mjs';
 
-const { RoomControl } = await load('room-control');
+const { RoomControl } = await load('room-control', { './identity': await load('identity') });
 const participation = () => ({ is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [], count: 3, roster: ['me', 'student', 'teacher'] });
 const encode = value => new TextEncoder().encode(JSON.stringify(value));
 async function setup({ synced = true } = {}) {
@@ -84,6 +84,31 @@ test('strict malformed and bounded snapshots cannot replace current state or ack
   app.control.receive(new Uint8Array([0xff]));
   app.control.receive(encode(null));
   assert.equal(app.control.participation, current);
+  app.control.close();
+});
+
+test('display names are normalized own roster fields and never acknowledge malformed correlated state', async () => {
+  const app = await setup();
+  const request = app.control.request({ action: 'set_hand', raised: true });
+  let settled = false;
+  void request.then(() => { settled = true; });
+  await flush();
+  const request_id = app.sent.at(-1).request_id;
+  for (const display_names of [
+    null, [], 'Анна', { outsider: 'Анна' }, { 'bridge:edge': 'Анна' }, { student: '' },
+    { student: 'А'.repeat(65) }, { student: ' Анна' }, { student: 'Анна ' },
+    { student: '\u0085Анна' }, { student: 'Анна\u0085' }, { student: 'Анна\u202e' },
+    { student: 'Анна\n' }, { student: 1 },
+  ]) {
+    app.control.receive(encode(app.snapshot({ revision: 2, request_id, participation: { ...participation(), display_names } })));
+    await flush();
+    assert.equal(settled, false);
+    assert.equal(app.control.participation.display_names, undefined);
+  }
+  const display_names = { student: 'Анна', teacher: 'Анна', me: '\ufeff' + '😃'.repeat(62) + '\ufeff' };
+  app.control.receive(encode(app.snapshot({ revision: 2, request_id, participation: { ...participation(), display_names } })));
+  await request;
+  assert.deepEqual(app.control.participation.display_names, display_names);
   app.control.close();
 });
 

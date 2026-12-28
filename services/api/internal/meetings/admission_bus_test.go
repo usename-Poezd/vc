@@ -77,7 +77,7 @@ func TestAdmissionPostgresCore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := insertParticipant(ctx, tx, id, "student", "edge", "join", false); err != nil {
+	if err := insertParticipant(ctx, tx, id, "student", "edge", "join", false, ""); err != nil {
 		_ = tx.Rollback(ctx)
 		t.Fatal(err)
 	}

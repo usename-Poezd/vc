@@ -4,8 +4,9 @@ import { test } from 'node:test';
 import { RoomEvent, ParticipantEvent, LocalParticipant, LocalVideoTrack, ConnectionState, DataPacket_Kind, Track, LogLevel } from 'livekit-client';
 import { browser, Element, flush, load } from './helpers.mjs';
 
-const stage = await load('stage');
-const controlModule = await load('room-control');
+const identity = await load('identity');
+const stage = await load('stage', { './identity': identity });
+const controlModule = await load('room-control', { './identity': identity });
 async function setup({ failProcessor = false, deferProcessor = false, deferCapture = false, deferPublish = false, offered = [],
   allowed = ['microphone', 'camera', 'screen'], sdkVideo = false, respondControl = true } = {}) {
   const dom = browser();
@@ -402,6 +403,31 @@ test('accepted roster updates immediately, survives interruption and ignores lat
   send(['me', 'late'], { revision: 99 });
   assert.deepEqual(captions(), []);
   assert.equal(app.timers.size, 0);
+});
+
+test('name-only control pushes reuse trackless tiles and survive SDK refresh without capture', async () => {
+  const app = await setup({ respondControl: false });
+  const a = 'guest_ABCDEF', b = 'guest_UVWXYZ';
+  const send = (revision, names, request_id) => app.room.emit(RoomEvent.DataReceived,
+    new TextEncoder().encode(JSON.stringify({
+      version: 1, epoch: 'origin', revision, request_id,
+      participation: { is_host: false, self: { user_id: 'me', hand_raised: false }, raised_hands: [],
+        count: 3, roster: ['me', a, b], display_names: names },
+    })), undefined, DataPacket_Kind.RELIABLE, 'vks.control.state.v1', undefined, 'vks:control');
+  const tiles = () => app.root.children.filter(element => element.className === 'tile');
+  send(1, { [a]: 'Анна', [b]: 'Анна' }, app.packets[0].request.request_id); await flush();
+  const original = tiles();
+  assert.deepEqual(original.map(tile => tile.children[2].textContent), ['me · Вы', 'Анна · гость ABCDEF', 'Анна · гость UVWXYZ']);
+  send(2, { [a]: 'Мария', [b]: 'Анна' }); await flush();
+  assert.deepEqual(tiles(), original);
+  assert.equal(tiles()[1].children[2].textContent, 'Мария · гость ABCDEF');
+  app.room.emit(RoomEvent.TrackSubscribed);
+  assert.equal(tiles()[1].children[2].textContent, 'Мария · гость ABCDEF');
+  send(3, undefined); await flush();
+  assert.equal(tiles()[1].children[2].textContent, a);
+  assert.deepEqual(tiles(), original);
+  assert.equal(app.captured.length, 0);
+  await app.call.disconnect();
 });
 
 test('SDK automatic unpublish and stopped screen can be followed by an explicit new capture', async () => {

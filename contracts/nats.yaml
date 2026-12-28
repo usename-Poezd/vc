@@ -118,6 +118,29 @@ channels:
     x-transport: core
     x-publisher: audio-{source_node}
     x-consumer: audio-{target_node}
+  roomOccupancy:
+    address: roomctl.{node_id}.occupancy
+    description: >-
+      Addressed request to local managed human registrations, including pending
+      admission and attached sessions without tracks. Not the projected roster,
+      heartbeat, publisher count or SQL admission history. UTF-8 JSON, at most
+      512 bytes, with no duplicate or additional keys. Only _INBOX.api. replies
+      are accepted. Invalid requests and closing SFUs receive no response;
+      timeout or an unsupported node means unknown, never empty.
+    parameters:
+      node_id:
+        description: Configured target SFU, common.id; current ACL origin-1 and edge-1.
+    messages:
+      occupancy:
+        $ref: '#/components/messages/RoomOccupancyRequest'
+    x-transport: core
+    x-publisher: api
+    x-consumer: audio-{node_id}
+    x-reply:
+      schema:
+        type: string
+        enum: [occupied, empty]
+      description: Exact ASCII occupied or empty, not JSON; no user IDs, SIDs, names or permissions.
   roomLifecycle:
     address: roomctl.{node_id}.lifecycle
     parameters:
@@ -198,6 +221,10 @@ components:
       x-owner: sfu
       payload:
         $ref: schemas/room-control.schema.json#/$defs/admission_request
+    RoomOccupancyRequest:
+      x-owner: api
+      payload:
+        $ref: schemas/room-control.schema.json#/$defs/occupancy_request
     RoomLifecycle:
       x-owner: api
       payload:
@@ -298,7 +325,7 @@ x-room-control:
   nats_user: audio-<node_id>
   inbox_prefix: _INBOX.permissions.<node_id>
   publish_only: [roomctl.api.admit.<self>, roomctl.<target>.from.<self>]
-  subscribe: [roomctl.<self>.from.*, roomctl.<self>.lifecycle, _INBOX.permissions.<self>.>]
+  subscribe: [roomctl.<self>.from.*, roomctl.<self>.lifecycle, roomctl.<self>.occupancy, _INBOX.permissions.<self>.>]
   respond_only: {max: 1, expires: 5s}
   browser:
     request_topic: vks.control.request.v1
@@ -311,10 +338,16 @@ x-room-control:
       $ref: schemas/room-control.schema.json#/$defs/state
   x-rules:
     - API persists latest admission, verified host and monotonic manual admission generation, not hands, dynamic rights or presence.
+    - API alone requests occupancy on each assigned SFU. Only live local managed human registrations count, even before ACTIVE or without tracks; Bridge, Recorder, audio slots and lobby do not. Closed, cancelled and removed registrations do not count.
+    - Occupancy does not expire rights or end rooms locally. Install migration and ACL, update both SFUs, then deploy API/web; a missing or invalid response is unknown, never evidence of departure.
     - SFU checks current admission before managed duplicate replacement or new transport admission. Stale join cannot replace newer session.
     - Origin owns hands, count and rights; Edge participants keep actual Origin room alive even with no local humans.
     - Browser commands are explicit assignments, authenticated by transport/session and bounded deduplication; client control packets are intercepted, never forwarded.
     - Everyone receives roster with active user IDs including self, even without tracks. Count equals roster length. Only the host receives participants with SIDs and rights excluding self.
+    - Optional admission.display_name exists only in API responses, never admission requests; it is normalized display metadata from the last successful join, not identity, authority or presence.
+    - Browser participation.display_names is optional, maps common.id keys to common.display_name values, and its own keys must be a subset of the validated active roster. Browser rejects malformed names, service IDs and out-of-roster keys before ACK; standard JSON Schema validates structure but cannot enforce the cross-field subset or count equality.
+    - Equal names are valid for different IDs. Missing names use ID-based labels; names never replace IDs/SIDs in media attribution, DOM keys or permission targets. An empty names map is omitted.
+    - If display_names alone makes a control snapshot exceed 65536 bytes, SFU sends the same complete roster and permissions without names, without mutating its saved snapshot or raising the browser limit.
     - Rights do not expire on API JWT expiry or NATS failure. Partition keeps last applied rights but blocks new controls/admissions until reconciliation.
     - Manual join resets hand and temporary true overrides to defaults; explicit false survives only while actual Origin room exists. SDK resume preserves state.
     - New Origin epoch invalidates old commands and requires full sync. API retries lifecycle end until terminal-ended/absent acknowledgment; ended revokes publication and controls, not transport/listening.

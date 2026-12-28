@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { Track } from 'livekit-client';
 import { browser, Element, load } from './helpers.mjs';
 
-const { Stage } = await load('stage');
+const { Stage } = await load('stage', { './identity': await load('identity') });
 
 function media() {
   return {
@@ -157,6 +157,48 @@ test('roster gates early and late media, retains avatars and keeps repeated tile
   stage.update(call, []);
   assert.deepEqual(captions(root), []);
   assert.equal(stage.count, 0);
+});
+
+test('names distinguish trackless twins and rename camera and bridged screen without recreating tiles', () => {
+  browser();
+  const root = new Element();
+  const stage = new Stage(root);
+  const a = 'guest_ABCDEF', b = 'guest_UVWXYZ';
+  const camera = publication(a, Track.Source.Camera, 'cam');
+  const screen = publication(a, Track.Source.ScreenShare, 'screen');
+  const call = room([participant('bridge:edge', [camera, screen], { name: 'Never use bridge name' })]);
+  stage.update(call, [a, b], { [a]: 'Анна', [b]: 'Анна' });
+  assert.deepEqual(captions(root), ['Анна · гость ABCDEF', 'Анна · гость UVWXYZ', 'Анна · гость ABCDEF · Экран']);
+  const tiles = [...root.children];
+  const video = [...camera.track.attached][0];
+  stage.update(call, [a, b], { [a]: 'Мария', [b]: 'Анна' });
+  assert.deepEqual(root.children, tiles);
+  assert.equal([...camera.track.attached][0], video);
+  assert.deepEqual(captions(root), ['Мария · гость ABCDEF', 'Анна · гость UVWXYZ', 'Мария · гость ABCDEF · Экран']);
+  const inherited = Object.create({ [a]: 'Forged' });
+  stage.update(call, [a, b], inherited);
+  assert.deepEqual(captions(root), [a, b, `${a} · Экран`]);
+});
+
+test('account, anonymous owner and guest twins keep neutral owner labels on avatars, camera and screen', () => {
+  browser();
+  const root = new Element();
+  const stage = new Stage(root);
+  const a = 'acct_ABCDEF', b = 'anon_UVWXYZ', guest = 'guest_GHIJKL';
+  const camera = publication(a, Track.Source.Camera, 'account-camera');
+  const screen = publication(b, Track.Source.ScreenShare, 'owner-screen');
+  const call = room([participant('bridge:edge', [camera, screen])]);
+  const names = { [a]: 'Анна', [b]: 'Анна', [guest]: 'Анна' };
+  stage.update(call, [a, b, guest], names);
+  assert.deepEqual(captions(root), ['Анна · ABCDEF', 'Анна · UVWXYZ', 'Анна · гость GHIJKL', 'Анна · UVWXYZ · Экран']);
+  const tiles = [...root.children];
+  const video = [...camera.track.attached][0];
+  stage.update(call, [a, b, guest], { ...names, [b]: 'Мария' });
+  assert.deepEqual(root.children, tiles);
+  assert.equal([...camera.track.attached][0], video);
+  assert.deepEqual(captions(root), ['Анна · ABCDEF', 'Мария · UVWXYZ', 'Анна · гость GHIJKL', 'Мария · UVWXYZ · Экран']);
+  stage.update(call, [a, b, guest]);
+  assert.deepEqual(captions(root), [a, b, guest, `${b} · Экран`], 'missing names keep the original ID fallback');
 });
 
 test('malformed bridge publications and mirrored local media do not appear or play', () => {

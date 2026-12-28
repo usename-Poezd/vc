@@ -2,9 +2,11 @@ package tokens
 
 import (
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"dipl/api/internal/meetings"
 	"dipl/api/internal/routing"
 	"github.com/golang-jwt/jwt/v5"
 )
@@ -22,6 +24,14 @@ func TestBearerScope(t *testing.T) {
 		{"not scoped", func(c jwt.MapClaims) { delete(c, "meeting_id") }, false},
 		{"ambiguous", func(c jwt.MapClaims) { c["organizer"] = true }, false},
 		{"wildcard", func(c jwt.MapClaims) { c["meeting_id"] = "*" }, false},
+		{"guest name", func(c jwt.MapClaims) { c["display_name"] = "Анна" }, true},
+		{"unnormalized name", func(c jwt.MapClaims) { c["display_name"] = " Анна " }, false},
+		{"long name", func(c jwt.MapClaims) { c["display_name"] = strings.Repeat("я", 65) }, false},
+		{"control name", func(c jwt.MapClaims) { c["display_name"] = "a\nb" }, false},
+		{"bidi name", func(c jwt.MapClaims) { c["display_name"] = "a\u202eb" }, false},
+		{"unnormalized whitespace", func(c jwt.MapClaims) { c["display_name"] = "\u0085Анна\u0085" }, false},
+		{"preserved format character", func(c jwt.MapClaims) { c["display_name"] = "\ufeffАнна" }, true},
+		{"organizer name", func(c jwt.MapClaims) { delete(c, "meeting_id"); c["organizer"] = true; c["display_name"] = "Анна" }, false},
 
 		{"missing expiration", func(c jwt.MapClaims) { delete(c, "exp") }, false},
 		{"expired", func(c jwt.MapClaims) { c["exp"] = 1 }, false},
@@ -45,6 +55,62 @@ func TestBearerScope(t *testing.T) {
 				t.Fatalf("unexpected access: %+v, %v", principal, err)
 			}
 		})
+	}
+}
+
+func TestAccessGuestRoundTrip(t *testing.T) {
+	key := AccessKey("test API signing secret with enough bytes")
+	for _, p := range []meetings.Principal{
+		{UserID: "guest_random", MeetingID: "meeting", DisplayName: "Анна"},
+		{UserID: "guest_random", MeetingID: "meeting", DisplayName: strings.Repeat("я", 64)},
+		{UserID: "invited", MeetingID: "meeting"},
+		{UserID: "host", Organizer: true},
+	} {
+		before := time.Now()
+		raw, err := key.Issue(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, expiry, err := key.Verify(raw)
+		if err != nil || got != p || expiry.Before(before.Add(time.Hour-time.Second)) || expiry.After(time.Now().Add(time.Hour)) {
+			t.Fatalf("roundtrip=%+v expiry=%v err=%v", got, expiry, err)
+		}
+		r := httptest.NewRequest("GET", "/", nil)
+		r.Header.Set("Authorization", "Bearer "+raw)
+		got, err = key.Authenticate(r)
+		if err != nil || got != p {
+			t.Fatalf("REST roundtrip=%+v err=%v", got, err)
+		}
+		for _, headers := range [][]string{{"Bearer " + raw, "Bearer " + raw}, {"Bearer " + raw + " extra"}, {"Bearer  " + raw}, {raw}, {"Basic " + raw}, {}} {
+			r.Header.Del("Authorization")
+			for _, value := range headers {
+				r.Header.Add("Authorization", value)
+			}
+			if _, err := key.Authenticate(r); err == nil {
+				t.Fatal("accepted ambiguous or missing Bearer")
+			}
+		}
+	}
+	for _, p := range []meetings.Principal{
+		{UserID: "acct_user", SessionKind: "account", Organizer: true},
+		{UserID: "anon_user", SessionKind: "anonymous", MeetingID: "meeting", DisplayName: "Анна"},
+		{UserID: "guest", MeetingID: "meeting", DisplayName: " Анна"},
+		{UserID: "guest", MeetingID: "meeting", DisplayName: "a\u2066b"},
+		{UserID: "guest", MeetingID: "meeting", DisplayName: strings.Repeat("я", 65)},
+		{UserID: "host", Organizer: true, DisplayName: "Анна"},
+		{UserID: "guest", DisplayName: "Анна"},
+	} {
+		if _, err := key.Issue(p); err == nil {
+			t.Fatalf("issued invalid principal %+v", p)
+		}
+	}
+	livekit := LiveKitKey{"livekit", []byte(key)}
+	connection, err := livekit.connection(routing.Node{ID: "origin", URL: "ws://localhost"}, "meeting", "guest_random", "join")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := key.Verify(connection.Token); err == nil {
+		t.Fatal("LiveKit token accepted as API token")
 	}
 }
 

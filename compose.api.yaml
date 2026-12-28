@@ -12,6 +12,7 @@ services:
       api-migrate: {condition: service_completed_successfully}
       nats-init: {condition: service_completed_successfully}
     environment:
+      ALLOW_ANONYMOUS_MEETINGS: "${ALLOW_ANONYMOUS_MEETINGS:-false}"
       PGHOST: postgres
       PGDATABASE: ${POSTGRES_DB:?run make init}
       PGPASSWORD: ${PG_API_PASSWORD:?run make init}

@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import { RoomEvent, ConnectionState, DataPacket_Kind, Track } from 'livekit-client';
 import { browser, Element, load } from './helpers.mjs';
 
-const stage = await load('stage');
+const stage = await load('stage', { './identity': await load('identity') });
 
 async function setup() {
   const dom = browser();

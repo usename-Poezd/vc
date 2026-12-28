@@ -1,4 +1,5 @@
 import { Track, type Participant, type Room } from 'livekit-client';
+import { participantLabel } from './identity';
 
 const userID = /^[A-Za-z0-9_-]{1,128}$/;
 export const isUser = (identity: string) => userID.test(identity);
@@ -21,10 +22,9 @@ class Tile {
     this.element.append(this.avatar, this.video, this.caption);
   }
 
-  update(participant: Participant | undefined, track?: Track) {
+  update(participant: Participant | undefined, track?: Track, names?: Readonly<Record<string, string>>) {
     const local = !!participant?.isLocal;
-    const name = participant?.identity === this.identity
-      ? participant.name?.trim() || this.identity : this.identity;
+    const name = participantLabel(this.identity, names, participant?.identity === this.identity ? participant.name : undefined);
     this.element.classList.toggle('local', local);
     this.caption.textContent = `${name}${this.screen ? ' · Экран' : ''}${local ? ' · Вы' : ''}`;
     this.avatar.textContent = name.slice(0, 2).toLocaleUpperCase('ru');
@@ -50,18 +50,18 @@ export class Stage {
   constructor(private readonly root: HTMLElement) {}
   get count() { return this.participants; }
 
-  private show(key: string, identity: string, participant: Participant | undefined, screen: boolean, track?: Track) {
+  private show(key: string, identity: string, participant: Participant | undefined, screen: boolean, track?: Track, names?: Readonly<Record<string, string>>) {
     let tile = this.tiles.get(key);
     if (!tile) {
       tile = new Tile(identity, screen);
       this.tiles.set(key, tile);
       this.root.append(tile.element);
     }
-    tile.update(participant, track);
+    tile.update(participant, track, names);
     tile.speaking(this.active.has(identity));
   }
 
-  update(room: Room, roster: readonly string[] = []) {
+  update(room: Room, roster: readonly string[] = [], displayNames?: Readonly<Record<string, string>>) {
     const visible = new Set<string>();
     const people = new Map<string, { participant?: Participant; track?: Track }>();
     for (const identity of roster) people.set(identity, {});
@@ -96,12 +96,12 @@ export class Stage {
     for (const [identity, person] of people) {
       const key = `participant:${identity}`;
       visible.add(key);
-      this.show(key, identity, person.participant, false, person.track);
+      this.show(key, identity, person.participant, false, person.track, displayNames);
     }
     for (const [identity, screen] of screens) {
       const key = `screen:${identity}`;
       visible.add(key);
-      this.show(key, identity, screen.participant, true, screen.track);
+      this.show(key, identity, screen.participant, true, screen.track, displayNames);
     }
     this.participants = people.size;
     for (const [key, tile] of this.tiles) {

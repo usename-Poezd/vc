@@ -24,7 +24,7 @@ func TestCreateRejectsNonExactOrDuplicateKeys(t *testing.T) {
 			// No database: invalid input must fail before attempting persistence.
 			h := New(nil, nil, func(*http.Request) (Principal, error) {
 				return Principal{UserID: "host", Organizer: true}, nil
-			})
+			}, nil, false)
 			w := httptest.NewRecorder()
 			h.ServeHTTP(w, httptest.NewRequest("POST", "/v1/meetings", strings.NewReader(tc.body)))
 			if w.Code != http.StatusBadRequest {

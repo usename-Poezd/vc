@@ -35,7 +35,7 @@ func (r workflowRow) Scan(dest ...any) error {
 func workflowMeetingRow(m meeting) pgx.Row {
 	return workflowRow{values: []any{m.ID, m.Title, m.DefaultPermissions.Microphone, m.DefaultPermissions.Camera, m.DefaultPermissions.Screen, m.CreatedAt, m.StartedAt,
 		m.EndedAt, m.DurationMS, m.States.Meeting, m.States.Recording, m.States.Transcription,
-		m.States.Analysis, m.ManifestKey, m.MediaKey, m.owner}}
+		m.States.Analysis, m.ManifestKey, m.MediaKey, m.owner, m.ownerKind, m.expired}}
 }
 
 type workflowTx struct {
@@ -46,9 +46,20 @@ type workflowTx struct {
 	commitErr error
 	commits   int
 	hosts     map[string]bool
+	names     map[string]string
+	joinUntil bool
+	noJoinRow bool
+	stateErr  error
 }
 
 func (tx *workflowTx) QueryRow(_ context.Context, query string, args ...any) pgx.Row {
+	if strings.Contains(query, "UPDATE meetings SET meeting_state") {
+		if tx.stateErr != nil {
+			return workflowRow{err: tx.stateErr}
+		}
+		tx.meeting.States.Meeting = args[1].(string)
+		return workflowMeetingRow(tx.meeting)
+	}
 	if strings.Contains(query, "FROM meetings") {
 		return workflowMeetingRow(tx.meeting)
 	}
@@ -59,13 +70,24 @@ func (tx *workflowTx) QueryRow(_ context.Context, query string, args ...any) pgx
 	return workflowRow{err: pgx.ErrNoRows}
 }
 
-func (tx *workflowTx) Exec(_ context.Context, _ string, args ...any) (pgconn.CommandTag, error) {
+func (tx *workflowTx) Exec(_ context.Context, query string, args ...any) (pgconn.CommandTag, error) {
 	if tx.writeErr != nil {
 		return pgconn.CommandTag{}, tx.writeErr
+	}
+	if strings.Contains(query, "SET join_until") {
+		if tx.noJoinRow {
+			return pgconn.NewCommandTag("UPDATE 0"), nil
+		}
+		tx.joinUntil = true
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
+	if strings.Contains(query, "meeting_lifecycle_deliveries") && !strings.Contains(query, "WITH admission AS") {
+		return pgconn.NewCommandTag("INSERT 0 1"), nil
 	}
 	user, node := args[1].(string), args[2].(string)
 	tx.nodes[user] = &node
 	tx.hosts[user] = args[4].(bool)
+	tx.names[user] = args[5].(string)
 	return pgconn.NewCommandTag("INSERT 0 1"), nil
 }
 func (tx *workflowTx) Commit(context.Context) error   { tx.commits++; return tx.commitErr }
@@ -81,16 +103,22 @@ func (db *workflowDB) QueryRow(_ context.Context, _ string, args ...any) pgx.Row
 	owner := args[2].(string)
 	m := meeting{ID: args[0].(string), Title: args[1].(string),
 		DefaultPermissions: MediaPermissions{Microphone: args[3].(bool), Camera: args[4].(bool), Screen: args[5].(bool)},
-		owner:              &owner, States: states{Meeting: "scheduled"}}
+		owner:              &owner, ownerKind: args[6].(string), States: states{Meeting: "scheduled"}}
 	db.tx.meeting = m
 	return workflowMeetingRow(m)
 }
 
 type workflowPlacement struct {
 	Placement
-	joinNode  string
-	joinErr   error
-	joinCalls int
+	joinNode   string
+	joinErr    error
+	joinCalls  int
+	startCalls int
+}
+
+func (p *workflowPlacement) Start(context.Context, string) (string, error) {
+	p.startCalls++
+	return "origin", nil
 }
 
 func (p *workflowPlacement) Join(_ context.Context, meetingID, _, _ string) (Connection, error) {
@@ -100,7 +128,7 @@ func (p *workflowPlacement) Join(_ context.Context, meetingID, _, _ string) (Con
 func workflowHandler(state string) (*handler, *workflowTx, *workflowPlacement) {
 	owner := "host"
 	tx := &workflowTx{meeting: meeting{ID: "meeting", owner: &owner, States: states{Meeting: state}},
-		nodes: map[string]*string{}, hosts: map[string]bool{}}
+		nodes: map[string]*string{}, hosts: map[string]bool{}, names: map[string]string{}}
 	placement := &workflowPlacement{joinNode: "edge"}
 	return &handler{db: &workflowDB{tx: tx}, placement: placement}, tx, placement
 }
@@ -166,7 +194,7 @@ func TestJoinRequiresLiveAccessibleMeeting(t *testing.T) {
 				t.Fatalf("status=%d, want=%d", w.Code, tc.want)
 			}
 			if tc.want == 200 {
-				if placement.joinCalls != 1 || tx.nodes[tc.principal.UserID] == nil || *tx.nodes[tc.principal.UserID] != "edge" || tx.commits != 1 {
+				if placement.joinCalls != 1 || tx.nodes[tc.principal.UserID] == nil || *tx.nodes[tc.principal.UserID] != "edge" || tx.commits != 1 || !tx.joinUntil {
 					t.Fatal("successful join failed to persist the user's assigned node")
 				}
 			} else if placement.joinCalls != 0 || tx.commits != 0 || len(tx.nodes) != 0 {

@@ -13,6 +13,17 @@ import (
 	"github.com/nats-io/nats.go"
 )
 
+func anonymousMeetings() (bool, error) {
+	switch os.Getenv("ALLOW_ANONYMOUS_MEETINGS") {
+	case "", "false":
+		return false, nil
+	case "true":
+		return true, nil
+	default:
+		return false, errors.New("ALLOW_ANONYMOUS_MEETINGS must be true or false")
+	}
+}
+
 // LIVEKIT_NODES связывает ID из реестра с ролью и префиксом переменных окружения.
 // Ключи подписи и внутренние адреса Bridge не поступают в реестр Node Agent.
 func nodes() (map[string]string, map[string]tokens.LiveKitKey, map[string]string, error) {

@@ -3,6 +3,7 @@ package meetings
 import (
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"unicode/utf8"
@@ -11,7 +12,7 @@ import (
 )
 
 func (h *handler) create(w http.ResponseWriter, r *http.Request, p Principal) error {
-	if !p.Organizer {
+	if !p.canCreate() {
 		return forbidden
 	}
 
@@ -19,22 +20,51 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request, p Principal) er
 	if err := decodeJSON(w, r, &raw); err != nil {
 		return err
 	}
+	title, _, defaults, err := parseCreation(raw, false)
+	if err != nil {
+		return err
+	}
+	if p.SessionKind == "account" {
+		if err := takeLimit(r.Context(), h.db, "account_create", []byte(p.UserID), 10); err != nil {
+			return err
+		}
+	}
+	m, err := insertMeeting(r.Context(), h.db, title, p.UserID, p.SessionKind, defaults)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Location", "/v1/meetings/"+m.ID)
+	writeJSON(w, http.StatusCreated, m)
+	return nil
+}
+
+func parseCreation(raw json.RawMessage, anonymous bool) (title, name string, defaults MediaPermissions, err error) {
+	if !utf8.Valid(raw) {
+		return "", "", MediaPermissions{}, invalidRequest
+	}
 	var input struct {
 		Title              string
+		Name               string
 		DefaultPermissions json.RawMessage
 	}
-	// The optional permissions object changes the required key set, but both
-	// accepted forms require exact, unique keys rather than struct case folding.
-	if !permissionObject(raw, map[string]any{
-		"title": &input.Title, "default_permissions": &input.DefaultPermissions,
-	}) && !permissionObject(raw, map[string]any{"title": &input.Title}) {
-		return invalidRequest
+	fields := map[string]any{"title": &input.Title, "default_permissions": &input.DefaultPermissions}
+	withoutDefaults := map[string]any{"title": &input.Title}
+	if anonymous {
+		fields["display_name"], withoutDefaults["display_name"] = &input.Name, &input.Name
+	}
+	// Both forms require exact, unique keys rather than struct case folding.
+	if !permissionObject(raw, fields) && !permissionObject(raw, withoutDefaults) {
+		return "", "", MediaPermissions{}, invalidRequest
 	}
 	if n := utf8.RuneCountInString(input.Title); n < 1 || n > 256 || strings.IndexByte(input.Title, 0) >= 0 {
-		return invalidRequest
+		return "", "", MediaPermissions{}, invalidRequest
 	}
-
-	var defaults MediaPermissions
+	if anonymous {
+		name, err = NormalizeDisplayName(input.Name)
+		if err != nil {
+			return "", "", MediaPermissions{}, err
+		}
+	}
 	if len(input.DefaultPermissions) != 0 {
 		var supplied struct {
 			Microphone *bool `json:"microphone"`
@@ -44,18 +74,11 @@ func (h *handler) create(w http.ResponseWriter, r *http.Request, p Principal) er
 		if !permissionObject(input.DefaultPermissions, map[string]any{
 			"microphone": &supplied.Microphone, "camera": &supplied.Camera, "screen": &supplied.Screen,
 		}) || supplied.Microphone == nil || supplied.Camera == nil || supplied.Screen == nil {
-			return invalidRequest
+			return "", "", MediaPermissions{}, invalidRequest
 		}
 		defaults = MediaPermissions{Microphone: *supplied.Microphone, Camera: *supplied.Camera, Screen: *supplied.Screen}
 	}
-
-	m, err := h.insertMeeting(r.Context(), input.Title, p.UserID, defaults)
-	if err != nil {
-		return err
-	}
-	w.Header().Set("Location", "/v1/meetings/"+m.ID)
-	writeJSON(w, http.StatusCreated, m)
-	return nil
+	return input.Title, name, defaults, nil
 }
 
 func (h *handler) get(w http.ResponseWriter, r *http.Request, p Principal) error {
@@ -64,6 +87,9 @@ func (h *handler) get(w http.ResponseWriter, r *http.Request, p Principal) error
 		return err
 	}
 
+	if p.SessionKind == "" && !p.Organizer && p.MeetingID != "" && p.DisplayName != "" {
+		m.ManifestKey, m.MediaKey = nil, nil
+	}
 	writeJSON(w, http.StatusOK, m)
 	return nil
 }
@@ -77,6 +103,11 @@ func (h *handler) list(w http.ResponseWriter, r *http.Request, p Principal) erro
 	items, err := h.listMeetings(r.Context(), p, limit, cursor)
 	if err != nil {
 		return err
+	}
+	if p.SessionKind == "" && !p.Organizer && p.MeetingID != "" && p.DisplayName != "" {
+		for i := range items {
+			items[i].ManifestKey, items[i].MediaKey = nil, nil
+		}
 	}
 	var next *string
 	if len(items) > limit {
@@ -109,6 +140,9 @@ func (h *handler) changeState(action string) operation {
 			if err != nil || !changed {
 				return err
 			}
+			if action == "start" && m.expired {
+				return invalidState
+			}
 
 			var origin string
 			if action == "start" {
@@ -119,6 +153,9 @@ func (h *handler) changeState(action string) operation {
 			}
 
 			updated, err := updateMeetingState(r.Context(), tx, m.ID, next, origin)
+			if action == "start" && errors.Is(err, pgx.ErrNoRows) {
+				return invalidState
+			}
 			if err == nil {
 				*m = updated
 			}

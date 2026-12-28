@@ -1,9 +1,46 @@
 package main
 
 import (
+	"os"
 	"strings"
 	"testing"
 )
+
+func TestAnonymousMeetings(t *testing.T) {
+	const key = "ALLOW_ANONYMOUS_MEETINGS"
+	t.Setenv(key, "")
+	if err := os.Unsetenv(key); err != nil {
+		t.Fatal(err)
+	}
+	if on, err := anonymousMeetings(); on || err != nil {
+		t.Fatal("enabled by default")
+	}
+	for _, value := range []string{"", "false", "true", "1", "TRUE", "ture"} {
+		t.Setenv(key, value)
+		on, err := anonymousMeetings()
+		valid := value == "" || value == "true" || value == "false"
+		if on != (value == "true") || (err == nil) != valid || err != nil && err.Error() != key+" must be true or false" {
+			t.Fatalf("value %q: enabled=%v err=%v", value, on, err)
+		}
+	}
+}
+
+func TestIssueTokenIgnoresServerFlag(t *testing.T) {
+	t.Setenv("ALLOW_ANONYMOUS_MEETINGS", "invalid")
+	t.Setenv("API_JWT_SECRET", strings.Repeat("a", 32))
+	args, stdout := os.Args, os.Stdout
+	defer func() { os.Args, os.Stdout = args, stdout }()
+	out, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer out.Close()
+	os.Stdout = out
+	os.Args = []string{"api", "issue-token", "-user", "teacher", "-organizer"}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func configureTestNodes(t *testing.T) {
 	t.Helper()

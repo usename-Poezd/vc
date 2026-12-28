@@ -49,9 +49,18 @@ export class Element {
     element.parent = parent;
     parent.children.splice(index, 0, element);
   }
-  focus() {}
+  focus() { globalThis.document.activeElement = this; }
+  setCustomValidity(message) { this.validationMessage = message; }
+  click() { this.onclick?.(); }
+  insertBefore(element, before) {
+    element.remove();
+    element.parent = this;
+    const index = before ? this.children.indexOf(before) : this.children.length;
+    this.children.splice(index, 0, element);
+  }
   removeAttribute(name) { this.attributes.delete(name); }
   querySelector(selector) {
+    if (selector.startsWith('.')) return this.children.find(child => child.className === selector.slice(1)) ?? null;
     this.queries ??= new Map();
     if (!this.queries.has(selector)) this.queries.set(selector, new Element());
     return this.queries.get(selector);
@@ -92,8 +101,13 @@ export function browser() {
       return elements.get(selector);
     },
   };
+  const listeners = new Map();
   const window = {
-    addEventListener() {}, removeEventListener() {},
+    addEventListener(type, listener) {
+      if (!listeners.has(type)) listeners.set(type, new Set());
+      listeners.get(type).add(listener);
+    },
+    removeEventListener(type, listener) { listeners.get(type)?.delete(listener); },
     setTimeout: (fn, delay) => { const id = nextTimer++; fn.delay = delay; timers.set(id, fn); return id; },
     clearTimeout: id => timers.delete(id),
   };
@@ -104,7 +118,13 @@ export function browser() {
   });
   globalThis.document = document;
   globalThis.window = window;
+  globalThis.location = { protocol: 'https:', host: 'meet.example', origin: 'https://meet.example', hash: '', pathname: '/', search: '' };
+  globalThis.history = { replaceState(_state, _unused, url) { location.hash = new URL(url, location.origin).hash; } };
   return { elements, timers, get: document.querySelector,
+    async dispatch(type, event = {}) {
+      for (const listener of [...listeners.get(type) ?? []]) listener(event);
+      await flush();
+    },
     async tick(delay) {
       const entry = [...timers].find(([, fn]) => fn.delay === delay);
       if (!entry) throw new Error(`No timer for ${delay}ms`);
@@ -115,4 +135,19 @@ export function browser() {
   };
 }
 
+// Native WebSocket boundary with explicit server delivery and managed clocks.
+export function webSockets() {
+  const sockets = [];
+  globalThis.WebSocket = class {
+    sent = [];
+    closed = false;
+    constructor(url) { this.url = url; sockets.push(this); }
+    send(data) { this.sent.push(JSON.parse(data)); }
+    close() { this.closed = true; }
+    open() { this.onopen?.({}); }
+    message(value) { this.onmessage?.({ data: JSON.stringify(value) }); }
+    end(code = 1006) { this.onclose?.({ code }); }
+  };
+  return sockets;
+}
 export const flush = () => new Promise(resolve => setImmediate(resolve));

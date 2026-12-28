@@ -46,15 +46,26 @@ type meetingDB interface {
 }
 
 type handler struct {
-	db           meetingDB
-	placement    Placement
-	authenticate func(*http.Request) (Principal, error)
+	db             meetingDB
+	placement      Placement
+	authenticate   func(*http.Request) (Principal, error)
+	issue          func(Principal) (string, error)
+	allowAnonymous bool
+	hashSlots      chan struct{}
 }
 
 // New обслуживает жизненный цикл встреч и участие в них через маршруты /v1.
-func New(db *pgxpool.Pool, placement Placement, authenticate func(*http.Request) (Principal, error)) http.Handler {
-	h := &handler{db: db, placement: placement, authenticate: authenticate}
+func New(db *pgxpool.Pool, placement Placement, authenticate func(*http.Request) (Principal, error), issue func(Principal) (string, error), allowAnonymous bool) http.Handler {
+	h := &handler{db: db, placement: placement, authenticate: authenticate, issue: issue,
+		allowAnonymous: allowAnonymous, hashSlots: make(chan struct{}, 2)}
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("POST /v1/auth/register", browserPost(h.account(true)))
+	mux.HandleFunc("POST /v1/auth/login", browserPost(h.account(false)))
+	mux.HandleFunc("POST /v1/auth/session", browserPost(h.session))
+	mux.HandleFunc("POST /v1/auth/logout", browserPost(h.logout))
+	mux.HandleFunc("POST /v1/auth/prepare-anonymous", browserPost(h.anonymous(h.prepareAnonymous)))
+	mux.HandleFunc("POST /v1/anonymous-meetings", browserPost(h.anonymous(h.createAnonymous)))
 
 	mux.HandleFunc("GET /v1/meetings", h.wrap(h.list))
 	mux.HandleFunc("POST /v1/meetings", h.wrap(h.create))
@@ -65,6 +76,7 @@ func New(db *pgxpool.Pool, placement Placement, authenticate func(*http.Request)
 	}
 
 	mux.HandleFunc("POST /v1/meetings/{meeting_id}/join", h.wrap(h.join))
+	mux.HandleFunc("POST /v1/meetings/{meeting_id}/guest", h.guest)
 
 	return mux
 }
@@ -75,8 +87,15 @@ func (h *handler) wrap(next operation) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-store")
 
-		p, err := h.authenticate(r)
-		if err != nil || !identifier.Valid(p.UserID) || (p.MeetingID != "" && !identifier.Valid(p.MeetingID)) {
+		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+		defer cancel()
+		r = r.WithContext(ctx)
+		p, err := h.authorize(r)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if !identifier.Valid(p.UserID) || (p.MeetingID != "" && !identifier.Valid(p.MeetingID)) {
 			writeError(w, unauthenticated)
 			return
 		}
@@ -90,10 +109,7 @@ func (h *handler) wrap(next operation) http.HandlerFunc {
 			return
 		}
 
-		ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
-		defer cancel()
-
-		if err := next(w, r.WithContext(ctx), p); err != nil {
+		if err := next(w, r, p); err != nil {
 			writeError(w, err)
 		}
 	}
@@ -112,6 +128,13 @@ func writeError(w http.ResponseWriter, err error) {
 		e = known
 	}
 
+	if e.status == http.StatusTooManyRequests {
+		retry := "60"
+		if e == hashBusy {
+			retry = "1"
+		}
+		w.Header().Set("Retry-After", retry)
+	}
 	if e.status == http.StatusUnauthorized {
 		w.Header().Set("WWW-Authenticate", "Bearer")
 	}

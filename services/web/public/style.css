@@ -19,9 +19,14 @@ header, .brand, #profile, .heading, .room-header, .controls, button, small, #not
   gap: 12px;
 }
 header, .heading { justify-content: space-between; }
+.heading { flex-wrap: wrap; }
+#lobby-status { color: var(--muted); font-size: 14px; }
+.share-link { user-select: all; }
 header { padding: clamp(20px, 4vh, 44px) 0; }
 .brand { font-size: 26px; font-weight: 750; letter-spacing: -.05em; }
 #profile, #user { min-width: 0; }
+#profile { flex-wrap: wrap; justify-content: flex-end; }
+#user { max-width: min(38vw, 320px); }
 #user, .caption, #room-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 h1 { font-size: clamp(26px, 3vw, 33px); letter-spacing: -.045em; line-height: 1.15; }
 h2 { font-size: 21px; letter-spacing: -.03em; overflow-wrap: anywhere; }
@@ -72,15 +77,18 @@ input::placeholder { color: #81869e; }
 }
 .scene p { color: inherit; font-size: clamp(32px, 4vw, 48px); font-weight: 650; letter-spacing: -.045em; line-height: 1.1; }
 .wave { width: 58px; height: 26px; stroke-width: 3; }
-#login { align-self: center; padding: clamp(40px, 7.5vh, 76px) 14%; }
-#login p { margin: 14px 0 30px; }
-#token { margin: 9px 0 16px; min-height: 52px; }
-#login button { width: 100%; min-height: 52px; font-size: 16px; }
-.separator, #login small { display: flex; align-items: center; justify-content: center; gap: 9px; font-size: 13px; color: var(--muted); }
+.access-panel { min-width: 0; align-self: center; padding: clamp(32px, 6vh, 60px) 12%; }
+.access-panel h1 { margin-bottom: 24px; }
+.access-form p { margin: 14px 0 24px; }
+.access-form input:not([type=file]) { margin: 9px 0 16px; min-height: 52px; }
+.access-form button { width: 100%; min-height: 52px; font-size: 16px; }
+.access-form button + button { margin-top: 8px; }
+.separator, .access-form small { display: flex; align-items: center; justify-content: center; gap: 9px; font-size: 13px; color: var(--muted); }
+#password-hint { margin: -8px 0 16px; justify-content: flex-start; }
 .separator { margin: 18px 0; gap: 15px; }
 .separator::before, .separator::after { content: ''; height: 1px; background: var(--line); flex: 1; }
 #login small { margin-top: 32px; }
-#login small svg { width: 16px; height: 16px; flex-shrink: 0; }
+.access-form small svg { width: 16px; height: 16px; flex-shrink: 0; }
 
 /* Встречи */
 #lobby { display: flex; align-items: flex-start; gap: 36px; margin: 32px 0; }
@@ -95,6 +103,9 @@ article div { margin-top: 22px; display: flex; flex-wrap: wrap; gap: 8px; }
 code { display: block; overflow-wrap: anywhere; margin-top: 6px; color: var(--muted); user-select: all; }
 #create { width: min(360px, 42%); order: 1; display: grid; gap: 20px; }
 #create input, select { margin-top: 8px; }
+#lobby[aria-labelledby=create-title] { justify-content: center; }
+#lobby[aria-labelledby=create-title] #create { width: min(480px, 100%); }
+#lobby-hint { margin-top: 14px; font-size: 14px; }
 
 /* Комната */
 #room {
@@ -178,7 +189,7 @@ code { display: block; overflow-wrap: anywhere; margin-top: 6px; color: var(--mu
 
 @media (min-width: 821px) and (max-height: 660px) {
   header { padding: 14px 0; }
-  #login { padding-block: 26px; }
+  .access-panel { padding-block: 26px; }
   #login small { margin-top: 20px; }
 }
 
@@ -187,8 +198,8 @@ code { display: block; overflow-wrap: anywhere; margin-top: 6px; color: var(--mu
   .scene { padding: 22px; height: 144px; background-position: center 63%; box-shadow: inset 90px 20px 70px #312c7666; }
   .scene p { font-size: 25px; text-shadow: 0 2px 6px #16133a70; }
   .wave { display: none; }
-  #login { padding: 26px 7%; }
-  #login p { margin: 10px 0 20px; }
+  .access-panel { padding: 26px 7%; }
+  .access-form p { margin: 10px 0 20px; }
   #login small { margin-top: 20px; }
   #lobby { flex-direction: column; margin-top: 6px; gap: 20px; }
   #create, .meetings { order: 0; width: 100%; }

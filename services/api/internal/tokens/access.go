@@ -23,8 +23,9 @@ type AccessKey []byte
 
 type accessClaims struct {
 	jwt.RegisteredClaims
-	Organizer bool   `json:"organizer,omitempty"`
-	MeetingID string `json:"meeting_id,omitempty"`
+	Organizer   bool   `json:"organizer,omitempty"`
+	MeetingID   string `json:"meeting_id,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
 }
 
 // Validate вызывается и при выпуске, и при проверке подписи библиотекой JWT.
@@ -33,6 +34,12 @@ func (c accessClaims) Validate() error {
 	organizer := c.Organizer && c.MeetingID == ""
 	guest := !c.Organizer && identifier.Valid(c.MeetingID)
 
+	if c.DisplayName != "" {
+		name, err := meetings.NormalizeDisplayName(c.DisplayName)
+		if err != nil || name != c.DisplayName || !guest {
+			return errors.New("invalid guest display name or scope")
+		}
+	}
 	if !identifier.Valid(c.Subject) || !(organizer || guest) {
 		return errors.New("expected a user ID and exactly one of -organizer or -meeting ID")
 	}
@@ -40,8 +47,11 @@ func (c accessClaims) Validate() error {
 	return nil
 }
 
-// Issue выдаёт оператору часовой пропуск с одной областью доступа.
+// Issue выдаёт часовой пропуск с одной областью доступа.
 func (key AccessKey) Issue(p meetings.Principal) (string, error) {
+	if p.SessionKind != "" {
+		return "", errors.New("cannot issue a JWT for a browser session")
+	}
 	c := accessClaims{
 		RegisteredClaims: jwt.RegisteredClaims{
 			Issuer:    issuer,
@@ -49,8 +59,9 @@ func (key AccessKey) Issue(p meetings.Principal) (string, error) {
 			Subject:   p.UserID,
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
 		},
-		Organizer: p.Organizer,
-		MeetingID: p.MeetingID,
+		Organizer:   p.Organizer,
+		MeetingID:   p.MeetingID,
+		DisplayName: p.DisplayName,
 	}
 
 	if err := c.Validate(); err != nil {
@@ -67,6 +78,12 @@ func (key AccessKey) Authenticate(req *http.Request) (meetings.Principal, error)
 		return meetings.Principal{}, errors.New("expected bearer token")
 	}
 
+	p, _, err := key.Verify(raw)
+	return p, err
+}
+
+// Verify проверяет API JWT и возвращает подписанный срок его действия.
+func (key AccessKey) Verify(raw string) (meetings.Principal, time.Time, error) {
 	var c accessClaims
 	_, err := jwt.ParseWithClaims(raw, &c, func(*jwt.Token) (any, error) { return []byte(key), nil },
 		jwt.WithValidMethods([]string{"HS256"}),
@@ -75,8 +92,8 @@ func (key AccessKey) Authenticate(req *http.Request) (meetings.Principal, error)
 		jwt.WithAudience(audience),
 	)
 	if err != nil {
-		return meetings.Principal{}, err
+		return meetings.Principal{}, time.Time{}, err
 	}
 
-	return meetings.Principal{UserID: c.Subject, Organizer: c.Organizer, MeetingID: c.MeetingID}, nil
+	return meetings.Principal{UserID: c.Subject, Organizer: c.Organizer, MeetingID: c.MeetingID, DisplayName: c.DisplayName}, c.ExpiresAt.Time, nil
 }

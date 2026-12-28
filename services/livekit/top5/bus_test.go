@@ -68,16 +68,16 @@ authorization {
   users: [
     {user: "audio-edge-1", password: "secret", permissions: {
       publish: {allow: ["roomctl.api.admit.edge-1", "roomctl.origin-1.from.edge-1", "roomctl.edge-1.from.edge-1"]}
-      subscribe: {allow: ["roomctl.edge-1.from.*", "roomctl.edge-1.lifecycle", "_INBOX.permissions.edge-1.>"]}
+      subscribe: {allow: ["roomctl.edge-1.from.*", "roomctl.edge-1.lifecycle", "roomctl.edge-1.occupancy", "_INBOX.permissions.edge-1.>"]}
       allow_responses: {max: 1, expires: "5s"}
     }},
     {user: "audio-origin-1", password: "secret", permissions: {
       publish: {allow: ["roomctl.api.admit.origin-1", "roomctl.edge-1.from.origin-1", "roomctl.origin-1.from.origin-1"]}
-      subscribe: {allow: ["roomctl.origin-1.from.*", "roomctl.origin-1.lifecycle", "_INBOX.permissions.origin-1.>"]}
+      subscribe: {allow: ["roomctl.origin-1.from.*", "roomctl.origin-1.lifecycle", "roomctl.origin-1.occupancy", "_INBOX.permissions.origin-1.>"]}
       allow_responses: {max: 1, expires: "5s"}
     }},
     {user: "api", password: "secret", permissions: {
-      publish: {allow: ["roomctl.edge-1.lifecycle", "roomctl.origin-1.lifecycle", "_INBOX.permissions.edge-1.>", "_INBOX.permissions.origin-1.>"]}
+      publish: {allow: ["roomctl.edge-1.lifecycle", "roomctl.origin-1.lifecycle", "roomctl.edge-1.occupancy", "roomctl.origin-1.occupancy", "_INBOX.permissions.edge-1.>", "_INBOX.permissions.origin-1.>"]}
       subscribe: {allow: ["roomctl.api.admit.edge-1", "roomctl.api.admit.origin-1", "_INBOX.api.>"]}
     }}
   ]
@@ -278,14 +278,16 @@ func TestBusPushesTracklessJoinAndLeaveWithoutEdgeReconciliation(t *testing.T) {
 	endpoint, _ := startControlNATS(t, "-1")
 	host := authorityAdmission("host", "origin-1", 1, true, MediaPermissions{})
 	guest := authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{})
+	host.DisplayName = "Анна"
+	guest.DisplayName = "Анна"
 	controlAPI(t, endpoint, host, guest)
 	origin := controlBus(t, endpoint, "origin-1")
 	edge := controlBus(t, endpoint, "edge-1")
-	origin.BindRoom("meeting")
+	a := origin.BindRoom("meeting")
 	edge.BindRoom("meeting")
 	busAdmit(t, edge, guest, "PA_guest")
 	replies := make(chan ControlSnapshot, 64)
-	edge.Attach("meeting", "guest", "PA_guest", func(MediaPermissions) bool { return true }, func(v ControlSnapshot) { replies <- v })
+	g := edge.Attach("meeting", "guest", "PA_guest", func(MediaPermissions) bool { return true }, func(v ControlSnapshot) { replies <- v })
 	edge.reconcile()
 	// Prevent the repair path from hiding missing pushes, independent of timing.
 	edge.reconcileMu.Lock()
@@ -298,8 +300,25 @@ func TestBusPushesTracklessJoinAndLeaveWithoutEdgeReconciliation(t *testing.T) {
 			select {
 			case v := <-replies:
 				if v.Revision > after && v.Participation != nil && strings.Join(v.Participation.Roster, ",") == want {
-					if v.Participation.Participants != nil || v.ID != "" {
+					if v.Participation.Participants != nil || v.Participation.Host || v.ID != "" {
 						t.Fatal("guest push included private controls or a request ID")
+					}
+					if len(v.Participation.DisplayNames) != len(v.Participation.Roster) {
+						t.Fatalf("names retained departed IDs or lost active IDs: %+v", v.Participation)
+					}
+					for _, user := range v.Participation.Roster {
+						if v.Participation.DisplayNames[user] != "Анна" {
+							t.Fatalf("Edge lost name for %s: %+v", user, v.Participation.DisplayNames)
+						}
+					}
+					data := string(busJSON(t, v))
+					for _, private := range []string{"participant_sid", "permissions", "PA_"} {
+						if strings.Contains(data, private) {
+							t.Fatalf("guest push leaked %q: %s", private, data)
+						}
+					}
+					if busPermissions(g) != (MediaPermissions{}) {
+						t.Fatal("display name granted guest publication rights")
 					}
 					return v.Revision
 				}
@@ -311,6 +330,10 @@ func TestBusPushesTracklessJoinAndLeaveWithoutEdgeReconciliation(t *testing.T) {
 	busAdmit(t, origin, host, "PA_host")
 	h := origin.Attach("meeting", "host", "PA_host", func(MediaPermissions) bool { return true }, nil)
 	joined := awaitRoster(0, "guest,host")
+	view := authoritySnapshot(a, "host", "PA_host").Participation
+	if view.DisplayNames["guest"] != "Анна" || view.DisplayNames["host"] != "Анна" || view.Participants == nil || len(*view.Participants) != 1 || (*view.Participants)[0].SID != "PA_guest" {
+		t.Fatalf("Origin lost names or identity-based controls: %+v", view)
+	}
 	h.Close()
 	awaitRoster(joined, "guest")
 }
@@ -399,13 +422,208 @@ func TestBusRemoteLivenessExpiryDoesNotExpirePublicationPermissions(t *testing.T
 	}
 }
 
+func TestBusNATSOccupancyUsesOnlyLocalHumanRegistrations(t *testing.T) {
+	endpoint, _ := startControlNATS(t, "-1")
+	guest := authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{})
+	host := authorityAdmission("host", "origin-1", 1, true, MediaPermissions{})
+	api := controlAPI(t, endpoint, guest, host)
+	origin := controlBus(t, endpoint, "origin-1")
+	edge := controlBus(t, endpoint, "edge-1")
+	query := func(node, meeting, want string) {
+		t.Helper()
+		response, err := api.Request("roomctl."+node+".occupancy", busJSON(t, struct {
+			Version int    `json:"version"`
+			Meeting string `json:"meeting_id"`
+		}{1, meeting}), time.Second)
+		if err != nil {
+			t.Fatalf("%s occupancy: %v", node, err)
+		}
+		if string(response.Data) != want {
+			t.Fatalf("%s occupancy = %q, want exact ASCII %q", node, response.Data, want)
+		}
+	}
+	query("origin-1", "meeting", "empty")
+	query("edge-1", "meeting", "empty")
+	authority := origin.BindRoom("meeting")
+	edgeAuthority := edge.BindRoom("meeting")
+	query("origin-1", "meeting", "empty")
+	query("edge-1", "meeting", "empty")
+
+	// Admission counts before ACTIVE, even without any publication permission.
+	busAdmit(t, edge, guest, "PA_guest")
+	query("edge-1", "meeting", "occupied")
+	query("origin-1", "meeting", "empty")
+	edge.CancelAdmission("meeting", "guest", "PA_other")
+	query("edge-1", "meeting", "occupied")
+	edge.CancelAdmission("meeting", "guest", "PA_guest")
+	query("edge-1", "meeting", "empty")
+
+	busAdmit(t, edge, guest, "PA_attached")
+	session := edge.Attach("meeting", "guest", "PA_attached", func(MediaPermissions) bool { return true }, nil)
+	if session == nil {
+		t.Fatal("trackless guest did not attach")
+	}
+	edge.reconcile()
+	query("edge-1", "meeting", "occupied")
+	// The Origin roster now sees the Edge human, but its local room is empty.
+	if view := authoritySnapshot(authority, "guest", "PA_attached"); view.Participation == nil || view.Participation.Count != 1 {
+		t.Fatal("test did not establish remote projected presence")
+	}
+	query("origin-1", "meeting", "empty")
+	query("edge-1", "another-meeting", "empty")
+	session.Close()
+	query("edge-1", "meeting", "empty")
+
+	busAdmit(t, origin, host, "PA_host")
+	query("origin-1", "meeting", "occupied")
+	query("edge-1", "meeting", "empty")
+	busAdmit(t, edge, guest, "PA_removed")
+	query("edge-1", "meeting", "occupied")
+	edge.UnbindRoom("meeting", edgeAuthority)
+	query("edge-1", "meeting", "empty")
+	origin.UnbindRoom("meeting", authority)
+	query("origin-1", "meeting", "empty")
+}
+
+func TestBusNATSOccupancyRejectsInvalidRequestsAndForeignInbox(t *testing.T) {
+	endpoint, _ := startControlNATS(t, "-1")
+	api := controlAPI(t, endpoint)
+	origin := controlBus(t, endpoint, "origin-1")
+	valid := `{"version":1,"meeting_id":"meeting"}`
+	invalid := []struct{ name, data string }{
+		{"empty", ""},
+		{"not JSON", "occupied"},
+		{"array", `[1,"meeting"]`},
+		{"null", `null`},
+		{"missing version", `{"meeting_id":"meeting"}`},
+		{"missing meeting", `{"version":1}`},
+		{"wrong version", `{"version":2,"meeting_id":"meeting"}`},
+		{"string version", `{"version":"1","meeting_id":"meeting"}`},
+		{"null version", `{"version":null,"meeting_id":"meeting"}`},
+		{"null meeting", `{"version":1,"meeting_id":null}`},
+		{"number meeting", `{"version":1,"meeting_id":12}`},
+		{"empty meeting", `{"version":1,"meeting_id":""}`},
+		{"service identity", `{"version":1,"meeting_id":"bridge:meeting"}`},
+		{"subject wildcard", `{"version":1,"meeting_id":"meeting.*"}`},
+		{"overlong meeting", `{"version":1,"meeting_id":"` + strings.Repeat("x", 129) + `"}`},
+		{"extra identity", `{"version":1,"meeting_id":"meeting","user_id":"guest"}`},
+		{"lifecycle", `{"version":1,"meeting_id":"meeting","state":"ended"}`},
+		{"duplicate version", `{"version":1,"version":1,"meeting_id":"meeting"}`},
+		{"duplicate meeting", `{"version":1,"meeting_id":"meeting","meeting_id":"other"}`},
+		{"escaped duplicate", `{"version":1,"meeting_id":"meeting","meeting\u005fid":"other"}`},
+		{"trailing object", valid + `{}`},
+		{"trailing junk", valid + `x`},
+		{"unclosed object", `{"version":1,"meeting_id":"meeting"`},
+		{"invalid UTF-8", valid + string([]byte{0xff})},
+		{"over 512 bytes", valid + strings.Repeat(" ", 513-len(valid))},
+	}
+	for _, request := range invalid {
+		t.Run(request.name, func(t *testing.T) {
+			response, err := api.Request("roomctl.origin-1.occupancy", []byte(request.data), 50*time.Millisecond)
+			if !errors.Is(err, nats.ErrTimeout) {
+				t.Fatalf("invalid request answered: %v, %v", response, err)
+			}
+		})
+	}
+	// The limit is inclusive and object key ordering is irrelevant.
+	boundary := `{"meeting_id":"meeting","version":1}`
+	boundary += strings.Repeat(" ", 512-len(boundary))
+	response, err := api.Request("roomctl.origin-1.occupancy", []byte(boundary), time.Second)
+	if err != nil || string(response.Data) != "empty" {
+		t.Fatalf("valid 512-byte request: %v, %v", response, err)
+	}
+
+	foreign := "_INBOX.permissions.origin-1.occupancy"
+	sub, err := origin.nc.SubscribeSync(foreign)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sub.Unsubscribe()
+	if err := origin.nc.FlushTimeout(time.Second); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.PublishRequest("roomctl.origin-1.occupancy", foreign, []byte(valid)); err != nil {
+		t.Fatal(err)
+	}
+	if response, err := sub.NextMsg(50 * time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+		t.Fatalf("foreign inbox received occupancy: %v, %v", response, err)
+	}
+
+	// Model the closing window while the subscription is still registered.
+	func() {
+		origin.mu.Lock()
+		origin.closed = true
+		origin.mu.Unlock()
+		defer func() {
+			origin.mu.Lock()
+			origin.closed = false
+			origin.mu.Unlock()
+		}()
+		if response, err := api.Request("roomctl.origin-1.occupancy", []byte(valid), 50*time.Millisecond); !errors.Is(err, nats.ErrTimeout) {
+			t.Fatalf("closing bus answered occupancy: %v, %v", response, err)
+		}
+	}()
+}
+
+func TestBusLocallyOccupiedIgnoresClosedAndUnregisteredSessions(t *testing.T) {
+	open := &LocalSession{}
+	closed := &LocalSession{closed: true}
+	b := &Bus{sessions: map[string]map[string]*LocalSession{
+		"closed": {"guest": closed},
+		"mixed":  {"closed": closed, "open": open},
+	}}
+	if b.locallyOccupied("missing") || b.locallyOccupied("closed") {
+		t.Fatal("absent or closed local registrations counted as humans")
+	}
+	if !b.locallyOccupied("mixed") {
+		t.Fatal("open admission without tracks was omitted")
+	}
+	open.mu.Lock()
+	open.closed = true
+	open.mu.Unlock()
+	if b.locallyOccupied("mixed") {
+		t.Fatal("closing the final registration left occupancy")
+	}
+}
+
+func TestBusTerminalProjectionRevokesEveryRoleAndCannotRestorePublication(t *testing.T) {
+	for _, host := range []bool{false, true} {
+		t.Run(fmt.Sprintf("host=%t", host), func(t *testing.T) {
+			full := MediaPermissions{true, true, true}
+			state := SessionState{
+				Admission: authorityAdmission("human", "edge-1", 1, host, full),
+				SID:       "PA_human", Permissions: full, Applied: full, Confirmed: true, Active: true,
+			}
+			applied := full
+			session := &LocalSession{State: state, epoch: "epoch1", revision: 1, apply: func(p MediaPermissions) bool {
+				applied = p
+				return true
+			}}
+			b := &Bus{sessions: map[string]map[string]*LocalSession{"meeting": {"human": session}}}
+			terminal := controlEnvelope{Version: 1, Meeting: "meeting", Epoch: "epoch1", Revision: 2, Sessions: []SessionState{state}, Ended: true}
+			b.project("meeting", terminal)
+			if applied != (MediaPermissions{}) || session.State.Permissions != (MediaPermissions{}) || session.closed || !session.ended {
+				t.Fatalf("terminal projection did not revoke publication while retaining transport: %+v, applied %+v", session.State, applied)
+			}
+			// A delayed projection can have a greater revision but cannot undo end.
+			terminal.Ended = false
+			terminal.Revision++
+			b.project("meeting", terminal)
+			if applied != (MediaPermissions{}) || session.State.Permissions != (MediaPermissions{}) || session.closed || !session.ended {
+				t.Fatal("late projection restored publication or disconnected transport")
+			}
+		})
+	}
+}
+
 func TestBusNATSEndRevokesGuestWithoutRemovingTransport(t *testing.T) {
 	endpoint, _ := startControlNATS(t, "-1")
 	guest := authorityAdmission("guest", "edge-1", 1, false, MediaPermissions{Microphone: true, Camera: true, Screen: true})
-	api := controlAPI(t, endpoint, guest)
+	host := authorityAdmission("host", "edge-1", 1, true, MediaPermissions{})
+	api := controlAPI(t, endpoint, guest, host)
 	origin := controlBus(t, endpoint, "origin-1")
 	edge := controlBus(t, endpoint, "edge-1")
-	origin.BindRoom("meeting")
+	authority := origin.BindRoom("meeting")
 	edge.BindRoom("meeting")
 	busAdmit(t, edge, guest, "PA_guest")
 	replies := make(chan ControlSnapshot, 256)
@@ -413,24 +631,40 @@ func TestBusNATSEndRevokesGuestWithoutRemovingTransport(t *testing.T) {
 	if s == nil {
 		t.Fatal("guest did not attach")
 	}
+	busAdmit(t, edge, host, "PA_host")
+	hostReplies := make(chan ControlSnapshot, 256)
+	h := edge.Attach("meeting", "host", "PA_host", func(MediaPermissions) bool { return true }, func(v ControlSnapshot) { hostReplies <- v })
+	if h == nil {
+		t.Fatal("host did not attach")
+	}
 	edge.reconcile()
+	epoch, revision, states := authority.view()
+	late := controlEnvelope{Version: 1, Meeting: "meeting", Epoch: epoch, Revision: revision + 100, Sessions: states}
 	response, err := api.Request("roomctl.origin-1.lifecycle", []byte(`{"version":1,"meeting_id":"meeting","state":"ended"}`), time.Second)
 	if err != nil || string(response.Data) != "ok" {
 		t.Fatalf("end lifecycle response: %v %v", response, err)
 	}
 	edge.reconcile()
-	if got := busPermissions(s); got != (MediaPermissions{}) {
-		t.Fatalf("ended room left guest publishing: %+v", got)
-	}
-	busControl(t, s, ControlRequest{Version: 1, ID: "after-end", Action: "sync"})
-	if reply := awaitControlReply(t, replies, "after-end"); reply.Error != "meeting_ended" {
-		t.Fatalf("ended transport control response: %+v", reply)
-	}
-	s.mu.Lock()
-	closed := s.closed
-	s.mu.Unlock()
-	if closed {
-		t.Fatal("meeting end disconnected existing listening transport")
+	// A later-arriving pre-end projection must never restore either role.
+	edge.project("meeting", late)
+	edge.reconcile()
+	for _, participant := range []struct {
+		session *LocalSession
+		replies <-chan ControlSnapshot
+	}{{s, replies}, {h, hostReplies}} {
+		if got := busPermissions(participant.session); got != (MediaPermissions{}) {
+			t.Fatalf("ended room left %s publishing: %+v", participant.session.State.Admission.User, got)
+		}
+		busControl(t, participant.session, ControlRequest{Version: 1, ID: "after-end", Action: "sync"})
+		if reply := awaitControlReply(t, participant.replies, "after-end"); reply.Error != "meeting_ended" {
+			t.Fatalf("ended transport control response: %+v", reply)
+		}
+		participant.session.mu.Lock()
+		closed := participant.session.closed
+		participant.session.mu.Unlock()
+		if closed {
+			t.Fatal("meeting end disconnected existing listening transport")
+		}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()

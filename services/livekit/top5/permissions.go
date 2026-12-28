@@ -28,6 +28,8 @@ type Admission struct {
 	Generation uint64           `json:"generation"`
 	Host       bool             `json:"is_host"`
 	Defaults   MediaPermissions `json:"default_permissions"`
+
+	DisplayName string `json:"display_name,omitempty"`
 }
 
 type ControlRequest struct {
@@ -59,6 +61,7 @@ type Participation struct {
 	Hands        []Hand                `json:"raised_hands"`
 	Count        int                   `json:"count"`
 	Roster       []string              `json:"roster"`
+	DisplayNames map[string]string     `json:"display_names,omitempty"`
 	Participants *[]ControlParticipant `json:"participants,omitempty"`
 }
 type ControlSnapshot struct {
@@ -107,9 +110,7 @@ func (a *Authority) End() {
 	}
 	a.ended = true
 	for _, s := range a.sessions {
-		if !s.Admission.Host {
-			s.Permissions = MediaPermissions{}
-		}
+		s.Permissions = MediaPermissions{}
 	}
 	a.Revision++
 }
@@ -233,6 +234,12 @@ func snapshot(epoch string, revision uint64, sessions []SessionState, user, sid,
 			continue
 		}
 		p.Roster = append(p.Roster, s.Admission.User)
+		if s.Admission.DisplayName != "" {
+			if p.DisplayNames == nil {
+				p.DisplayNames = make(map[string]string)
+			}
+			p.DisplayNames[s.Admission.User] = s.Admission.DisplayName
+		}
 		if s.Hand {
 			p.Hands = append(p.Hands, Hand{s.Admission.User})
 		}

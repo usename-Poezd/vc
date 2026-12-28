@@ -9,39 +9,44 @@ import (
 
 func TestSnapshotRosterActivityAndPrivacy(t *testing.T) {
 	sessions := []SessionState{
-		{Admission: Admission{User: "guest"}, SID: "PA_guest", Active: true},
-		{Admission: Admission{User: "absent"}, SID: "PA_absent"},
-		{Admission: Admission{User: "host", Host: true}, SID: "PA_host", Active: true},
+		{Admission: Admission{User: "guest", DisplayName: "Анна"}, SID: "PA_guest", Active: true},
+		{Admission: Admission{User: "absent", DisplayName: "Скрытое имя"}, SID: "PA_absent"},
+		{Admission: Admission{User: "host", Host: true, DisplayName: "Анна"}, SID: "PA_host", Active: true},
+		{Admission: Admission{User: "unnamed"}, SID: "PA_unnamed", Active: true},
 	}
 	guest := snapshot("epoch", 1, sessions, "guest", "PA_guest", "", "").Participation
-	if !reflect.DeepEqual(guest.Roster, []string{"guest", "host"}) || guest.Count != len(guest.Roster) {
+	if !reflect.DeepEqual(guest.Roster, []string{"guest", "host", "unnamed"}) || guest.Count != len(guest.Roster) {
 		t.Fatalf("guest roster: %+v", guest)
+	}
+	if !reflect.DeepEqual(guest.DisplayNames, map[string]string{"guest": "Анна", "host": "Анна"}) {
+		t.Fatalf("guest names: %+v", guest.DisplayNames)
 	}
 	data, err := json.Marshal(guest)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, private := range []string{"participants", "participant_sid", "permissions", "PA_"} {
+	for _, private := range []string{"participants", "participant_sid", "permissions", "PA_", "Скрытое имя"} {
 		if strings.Contains(string(data), private) {
 			t.Fatalf("guest leaked %q: %s", private, data)
 		}
 	}
 	host := snapshot("epoch", 1, sessions, "host", "PA_host", "", "").Participation
-	if !reflect.DeepEqual(host.Roster, guest.Roster) || host.Participants == nil || len(*host.Participants) != 1 || (*host.Participants)[0].User != "guest" {
+	if !reflect.DeepEqual(host.Roster, guest.Roster) || !reflect.DeepEqual(host.DisplayNames, guest.DisplayNames) || host.Participants == nil || len(*host.Participants) != 2 || (*host.Participants)[0].User != "guest" {
 		t.Fatalf("host composition: %+v", host)
 	}
 	sessions[0].Active = false
 	left := snapshot("epoch", 2, sessions, "guest", "PA_guest", "", "").Participation
-	if !reflect.DeepEqual(left.Roster, []string{"host"}) || left.Count != 1 {
+	if !reflect.DeepEqual(left.Roster, []string{"host", "unnamed"}) || left.Count != 2 || !reflect.DeepEqual(left.DisplayNames, map[string]string{"host": "Анна"}) {
 		t.Fatalf("departed self remains: %+v", left)
 	}
 	sessions[2].Active = false
+	sessions[3].Active = false
 	empty := snapshot("epoch", 3, sessions, "guest", "PA_guest", "", "").Participation
 	if empty.Roster == nil || len(empty.Roster) != 0 || empty.Count != 0 {
 		t.Fatalf("empty roster: %+v", empty)
 	}
 	data, err = json.Marshal(empty)
-	if err != nil || !strings.Contains(string(data), `"roster":[]`) {
+	if err != nil || !strings.Contains(string(data), `"roster":[]`) || strings.Contains(string(data), `"display_names"`) || empty.DisplayNames != nil {
 		t.Fatalf("empty roster JSON: %s, %v", data, err)
 	}
 }
@@ -291,10 +296,20 @@ func TestAuthorityRoomResetClearsOverridesAndEndRemainsTerminal(t *testing.T) {
 	if code := fresh.command("origin-1", "host", "PA_host", oldEpoch, deny); code != "stale_revision" {
 		t.Fatalf("old room command crossed reset: %q", code)
 	}
-	fresh.End()
-	if got := authorityParticipant(t, fresh, "guest").Permissions; got != (MediaPermissions{}) {
-		t.Fatalf("ended room retained guest publication: %+v", got)
+	checkRevoked := func() {
+		t.Helper()
+		states := fresh.states()
+		if len(states) != 2 {
+			t.Fatal("end removed a listening session")
+		}
+		for _, state := range states {
+			if state.Permissions != (MediaPermissions{}) {
+				t.Fatalf("ended room retained %s publication: %+v", state.Admission.User, state.Permissions)
+			}
+		}
 	}
+	fresh.End()
+	checkRevoked()
 	if view := authoritySnapshot(fresh, "guest", "PA_guest"); view.Participation == nil || view.Participation.Count != 2 {
 		t.Fatal("ending forcibly removed existing listening participants")
 	}
@@ -306,9 +321,8 @@ func TestAuthorityRoomResetClearsOverridesAndEndRemainsTerminal(t *testing.T) {
 		t.Fatalf("ended room accepted admission: %q", code)
 	}
 	fresh.reconcile("edge-1", []SessionState{{Admission: guest, SID: "PA_guest", Active: true, Confirmed: true, Applied: guest.Defaults}})
-	if got := authorityParticipant(t, fresh, "guest").Permissions; got != (MediaPermissions{}) {
-		t.Fatal("reconciliation restored publication after end")
-	}
+	fresh.reconcile("origin-1", []SessionState{{Admission: host, SID: "PA_host", Active: true, Confirmed: true, Applied: MediaPermissions{true, true, true}}})
+	checkRevoked()
 }
 
 func TestControlInvalidTypesPreserveOnlyValidCorrelationIDs(t *testing.T) {

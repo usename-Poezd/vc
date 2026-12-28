@@ -9,7 +9,7 @@ import (
 	"dipl/api/internal/tokens"
 )
 
-// Выпуск пропуска доступен оператору через CLI, но не клиентам через HTTP.
+// Оператор выпускает личные пропуска через CLI; гостевые сессии доступны через HTTP.
 // В stdout пишем только токен: его забирает вызывающая команда.
 func issueToken(key tokens.AccessKey, args []string) error {
 	var p meetings.Principal

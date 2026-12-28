@@ -67,6 +67,7 @@ export class Call {
   private readonly permissions: Record<Source, boolean> = { microphone: false, camera: false, screen: false };
   private closed = false;
   private roster: readonly string[] = [];
+  private displayNames?: Readonly<Record<string, string>>;
 
   private readonly permissionsChanged = () => {
     if (this.closed) return;
@@ -119,10 +120,12 @@ export class Call {
       payload => this.room.localParticipant.publishData(payload, { reliable: true, topic: requestTopic }),
       () => {
         const roster = this.control.participation?.roster;
+        const names = this.control.participation?.display_names;
         if (!this.closed && roster && (roster.length !== this.roster.length
-          || roster.some((identity, index) => identity !== this.roster[index]))) {
+          || roster.some((identity, index) => identity !== this.roster[index] || names?.[identity] !== this.displayNames?.[identity]))) {
           this.roster = roster;
-          this.stage.update(this.room, roster);
+          this.displayNames = names;
+          this.stage.update(this.room, roster, names);
         }
         onChange();
       }, onControlError,
@@ -186,7 +189,7 @@ export class Call {
         if (publication.isDesired !== wanted) publication.setSubscribed(wanted);
       }
     }
-    this.stage.update(this.room, this.control.participation?.roster);
+    this.stage.update(this.room, this.control.participation?.roster, this.control.participation?.display_names);
     this.onChange();
   }
 
