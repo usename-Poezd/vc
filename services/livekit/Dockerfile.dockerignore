@@ -1,8 +1,0 @@
-**
-!services/livekit/livekit-go.sh
-!services/livekit/patches/*.patch
-!services/livekit/audio/*.go
-!services/livekit/roomcontrol/*.go
-!services/livekit/rtc/*.go
-!services/livekit/service/*.go
-!services/livekit/sfu/**/*.go

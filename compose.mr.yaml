@@ -1,0 +1,157 @@
+# One Linux media host. Supply only this MR's credentials via --env-file.
+# Images must be prebuilt from the matching application revision; no sources required.
+name: ${MR_PROJECT_NAME:-dipl-vks-mr}
+
+x-hardened: &hardened
+  restart: unless-stopped
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: [no-new-privileges:true]
+
+x-broker: &broker
+  NODE_ID: ${MR_ID:-mr-1}
+  NATS_URL: tls://${MR_NATS_HOST:-127.0.0.1}:${MR_NATS_PORT:-4222}
+  NATS_CA_FILE: /tls/ca.crt
+
+services:
+  livekit:
+    <<: *hardened
+    image: ${MR_LIVEKIT_IMAGE:-dipl-livekit:v1.14.1-top5}
+    stop_grace_period: 60s
+    # Render the same inline configuration from each service's environment, so
+    # local extends can change ports without copying the LiveKit configuration.
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        export LIVEKIT_CONFIG="$$(cat <<EOF
+        port: $${SIGNAL_PORT}
+        bind_addresses: [0.0.0.0]
+        prometheus:
+          port: $${METRICS_PORT}
+        rtc:
+          tcp_port: $${ICE_TCP_PORT}
+          port_range_start: $${ICE_UDP_START}
+          port_range_end: $${ICE_UDP_END}
+          use_external_ip: false
+          enable_loopback_candidate: true
+          advertise_internal_ip: true
+        turn:
+          enabled: true
+          bind_addresses: [0.0.0.0]
+          udp_port: $${TURN_UDP_PORT}
+          tls_port: 0
+          relay_range_start: $${RELAY_UDP_START}
+          relay_range_end: $${RELAY_UDP_END}
+          allow_restricted_peer_cidrs: [127.0.0.1/32, "$${NODE_IP}/32"]
+        audio:
+          update_interval: 100
+        room:
+          enabled_codecs:
+            - mime: audio/opus
+            - mime: video/vp9
+        logging:
+          level: info
+        EOF
+        )"
+        export LIVEKIT_KEYS="$$(printf '"%s": "%s"\n' "$${LIVEKIT_API_KEY}" "$${LIVEKIT_API_SECRET}")"
+        exec /livekit-server
+    environment:
+      NODE_ID: ${MR_ID:-mr-1}
+      NODE_IP: ${MR_NODE_IP:-127.0.0.1}
+      RESOURCE_CONTROL_TOKEN: ${MR_CONTROL_TOKEN:?set MR_CONTROL_TOKEN or run make init for local config}
+      LIVEKIT_API_KEY: ${MR_LIVEKIT_API_KEY:-mr-api}
+      LIVEKIT_API_SECRET: ${MR_LIVEKIT_API_SECRET:?set MR_LIVEKIT_API_SECRET or run make init for local config}
+      SIGNAL_PORT: ${MR_SIGNAL_PORT:-7880}
+      METRICS_PORT: ${MR_METRICS_PORT:-6789}
+      ICE_TCP_PORT: ${MR_ICE_TCP_PORT:-7881}
+      ICE_UDP_START: ${MR_ICE_UDP_START:-50000}
+      ICE_UDP_END: ${MR_ICE_UDP_END:-50999}
+      TURN_UDP_PORT: ${MR_TURN_UDP_PORT:-3478}
+      RELAY_UDP_START: ${MR_RELAY_UDP_START:-30000}
+      RELAY_UDP_END: ${MR_RELAY_UDP_END:-30499}
+    # Never publish signaling on a public interface. Use a private VPN IPv4.
+    # Metrics are reachable only through host loopback, not the VPN/public interface.
+    ports:
+      - "${MR_SIGNAL_BIND_IP:-127.0.0.1}:${MR_SIGNAL_PORT:-7880}:${MR_SIGNAL_PORT:-7880}/tcp"
+      - "127.0.0.1:${MR_METRICS_PORT:-6789}:${MR_METRICS_PORT:-6789}/tcp"
+      - "${MR_MEDIA_BIND_IP:-127.0.0.1}:${MR_ICE_TCP_PORT:-7881}:${MR_ICE_TCP_PORT:-7881}/tcp"
+      - "${MR_MEDIA_BIND_IP:-127.0.0.1}:${MR_ICE_UDP_START:-50000}-${MR_ICE_UDP_END:-50999}:${MR_ICE_UDP_START:-50000}-${MR_ICE_UDP_END:-50999}/udp"
+      - "${MR_MEDIA_BIND_IP:-127.0.0.1}:${MR_TURN_UDP_PORT:-3478}:${MR_TURN_UDP_PORT:-3478}/udp"
+    healthcheck:
+      test: [CMD-SHELL, 'wget -q -T 2 -O /dev/null "http://127.0.0.1:$${SIGNAL_PORT}/"']
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  bridge:
+    <<: *hardened
+    image: ${MR_BRIDGE_IMAGE:-dipl-bridge:local}
+    network_mode: host
+    stop_grace_period: 20s
+    depends_on:
+      livekit: {condition: service_healthy}
+    volumes:
+      - ${MR_NATS_CA_PATH:-./tls/ca.crt}:/tls/ca.crt:ro
+    environment:
+      <<: *broker
+      LIVEKIT_URL: ws://${MR_SIGNAL_BIND_IP:-127.0.0.1}:${MR_SIGNAL_PORT:-7880}
+      NATS_PASSWORD: ${MR_NATS_BRIDGE_PASSWORD:?set MR_NATS_BRIDGE_PASSWORD or run make init for local config}
+
+  node-agent:
+    <<: *hardened
+    image: ${MR_NODE_AGENT_IMAGE:-dipl-node-agent:local}
+    # Host networking is required for host NIC counters, not SFU connectivity.
+    network_mode: host
+    depends_on:
+      livekit: {condition: service_healthy}
+    volumes:
+      - ${MR_NATS_CA_PATH:-./tls/ca.crt}:/tls/ca.crt:ro
+    environment:
+      <<: *broker
+      UPLINK_CAP_MBPS: ${MR_UPLINK_CAP_MBPS:-100}
+      NIC_SOURCE: host
+      NIC_INTERFACE: ${MR_NIC_INTERFACE:-eth0}
+      LIVEKIT_HEALTH_URL: http://${MR_SIGNAL_BIND_IP:-127.0.0.1}:${MR_SIGNAL_PORT:-7880}/
+      LIVEKIT_METRICS_URL: http://127.0.0.1:${MR_METRICS_PORT:-6789}/metrics
+      NATS_PASSWORD: ${MR_NATS_NODE_PASSWORD:?set MR_NATS_NODE_PASSWORD or run make init for local config}
+
+  prometheus:
+    <<: *hardened
+    image: ${MR_PROMETHEUS_IMAGE:-prom/prometheus:v3.17.0}
+    network_mode: host
+    depends_on:
+      livekit: {condition: service_healthy}
+    entrypoint: [/bin/sh, -ec]
+    command:
+      - |
+        sed -e "s|@MR_ID@|$${NODE_ID}|g" -e "s|@MR_TARGET@|$${METRICS_TARGET}|g" /etc/prometheus/template.yaml > /tmp/prometheus.yaml
+        exec /bin/prometheus --config.file=/tmp/prometheus.yaml --storage.tsdb.path=/prometheus --storage.tsdb.retention.time=7d --storage.tsdb.retention.size=1GB --web.listen-address="$${WEB_LISTEN_ADDRESS}"
+    environment:
+      NODE_ID: ${MR_ID:-mr-1}
+      METRICS_TARGET: 127.0.0.1:${MR_METRICS_PORT:-6789}
+      WEB_LISTEN_ADDRESS: 127.0.0.1:${MR_PROMETHEUS_PORT:-19090}
+    configs:
+      - source: mr-prometheus
+        target: /etc/prometheus/template.yaml
+    volumes:
+      - prometheus-data:/prometheus
+    tmpfs:
+      - /tmp:mode=1777,size=1m
+
+configs:
+  mr-prometheus:
+    content: |
+      global:
+        scrape_interval: 5s
+        scrape_timeout: 2s
+        external_labels:
+          media_host: '@MR_ID@'
+      scrape_configs:
+        - job_name: livekit
+          metrics_path: /metrics
+          static_configs:
+            - targets: ['@MR_TARGET@']
+
+volumes:
+  prometheus-data:

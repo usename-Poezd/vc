@@ -1,4 +1,0 @@
-name: dipl-vks-control
-
-include:
-  - path: [compose.postgres.yaml, compose.nats.yaml, compose.storage.yaml, compose.api.yaml, compose.web.yaml, infra/control.yaml]

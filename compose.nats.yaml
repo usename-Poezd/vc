@@ -5,23 +5,22 @@ services:
       context: ./infra/nats
       dockerfile_inline: |
         FROM nats:2.11.17-alpine
-        COPY nats.conf tls.conf /etc/nats/
+        COPY nats.conf /etc/nats/
     command: ["--config", "/etc/nats/nats.conf"]
     restart: unless-stopped
     environment:
       NATS_USER: '"${NATS_USER:?run make init}"'
       NATS_PASSWORD: '"${NATS_PASSWORD:?run make init}"'
-      NATS_NODE_MR1_PASSWORD: '"${NATS_NODE_MR1_PASSWORD:?run make init}"'
-      NATS_NODE_MR2_PASSWORD: '"${NATS_NODE_MR2_PASSWORD:?run make init}"'
-      NATS_NODE_MR3_PASSWORD: '"${NATS_NODE_MR3_PASSWORD:?run make init}"'
-      NATS_BRIDGE_MR1_PASSWORD: '"${NATS_BRIDGE_MR1_PASSWORD:?run make init}"'
-      NATS_BRIDGE_MR2_PASSWORD: '"${NATS_BRIDGE_MR2_PASSWORD:?run make init}"'
-      NATS_BRIDGE_MR3_PASSWORD: '"${NATS_BRIDGE_MR3_PASSWORD:?run make init}"'
-      NATS_API_PASSWORD: '"${NATS_API_PASSWORD:?run make init}"'
+      MR_NATS_NODE_PASSWORD: '"${MR_NATS_NODE_PASSWORD:?run make init}"'
+      MR_NATS_BRIDGE_PASSWORD: '"${MR_NATS_BRIDGE_PASSWORD:?run make init}"'
       NATS_RECORDER_PASSWORD: '"${NATS_RECORDER_PASSWORD:?run make init}"'
-      NATS_MEDIA_PASSWORD: '"${NATS_MEDIA_PASSWORD:?run make init}"'
-      NATS_ASR_PASSWORD: '"${NATS_ASR_PASSWORD:?run make init}"'
-      NATS_AI_PASSWORD: '"${NATS_AI_PASSWORD:?run make init}"'
+      # NATS получает готовые строки: внутри строк конфигурации подстановки нет.
+      NATS_NODE_USER: '"node-${MR_ID:-mr-1}"'
+      NATS_NODE_HEARTBEAT: '"$$KV.nodes.nodes.${MR_ID:-mr-1}"'
+      NATS_NODE_INBOX: '"_INBOX.node-${MR_ID:-mr-1}.>"'
+      NATS_BRIDGE_USER: '"bridge-${MR_ID:-mr-1}"'
+      NATS_BRIDGE_STATUS: '"bridge.${MR_ID:-mr-1}.status"'
+      NATS_BRIDGE_COMMAND: '"bridge.${MR_ID:-mr-1}.cmd"'
     volumes:
       - nats_data:/data
     networks: [private]
@@ -66,6 +65,10 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+
+networks:
+  private:
+    internal: true
 
 volumes:
   nats_data:

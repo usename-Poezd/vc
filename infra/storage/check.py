@@ -1,4 +1,4 @@
-"""Явная проверка инфраструктуры: создаёт временные объекты и удаляет их root-ключом."""
+"""Проверяет Recorder на временных объектах; удаляет их root-ключом."""
 
 from contextlib import closing
 from uuid import uuid4
@@ -7,7 +7,7 @@ from botocore.awsrequest import AWSRequest
 from botocore.exceptions import ClientError
 from botocore.httpsession import URLLib3Session
 
-from init import AdminError, BUCKET, ENDPOINT, SERVICES, admin, s3
+from init import AdminError, BUCKET, ENDPOINT, admin, s3
 
 
 def denied(label, operation):
@@ -48,7 +48,9 @@ def multipart(client, key, pending):
 
 def check_permissions():
     root = s3()
+    client = s3("recorder")
     meeting = f"storage-check-{uuid4().hex}"
+    payload = b"storage-permission-check"
     paths = {
         "audio": "raw/audio.ogg",
         "video": "raw/screen.ivf",
@@ -57,39 +59,25 @@ def check_permissions():
         "transcript": "transcripts/1.json",
         "report": "reports/1.json",
     }
-    keys = {kind: f"{meeting}/{path}" for kind, path in paths.items()}
-    payload = b"storage-permission-check"
-    readable = {
-        "recorder": set(),
-        "media": {"audio", "video", "manifest"},
-        "asr": {"audio", "manifest"},
-        "ai": {"transcript"},
-        "api": {"final", "transcript", "report"},
-    }
-    writable = {
-        "recorder": {"audio", "video", "manifest"},
-        "media": {"final"},
-        "asr": {"transcript"},
-        "ai": {"report"},
-        "api": set(),
-    }
-    multipart_writable = {
-        "recorder": {"audio", "video"},
-        "media": {"final"},
-        "asr": {"transcript"},
-        "ai": {"report"},
-        "api": set(),
-    }
-    cases = [(kind, key) for kind, key in keys.items()]
-    cases.extend((
-        ("transcript", f"{meeting}/transcripts/2.json"),
-        ("report", f"{meeting}/reports/2.json"),
-        ("transcript", f"{meeting}/transcripts/manifest.json"),
-        ("report", f"{meeting}/reports/manifest.json"),
-        ("video", f"{meeting}/raw/manifest.json"),
-        ("video", f"{meeting}/raw/recording.webm"),
-    ))
-    # В IAM «*» пересекает «/»: вложенные префиксы не должны объединять роли.
+    base_keys = [f"{meeting}/{path}" for path in paths.values()]
+    writable = [
+        f"{meeting}/raw/audio.ogg",
+        f"{meeting}/raw/screen.ivf",
+        f"{meeting}/raw/manifest.json",
+        f"{meeting}/raw/recording.webm",
+        f"{meeting}/manifest.json",
+    ]
+    forbidden = [
+        f"{meeting}/recording.webm",
+        f"{meeting}/transcripts/1.json",
+        f"{meeting}/reports/1.json",
+        f"{meeting}/transcripts/2.json",
+        f"{meeting}/reports/2.json",
+        f"{meeting}/transcripts/manifest.json",
+        f"{meeting}/reports/manifest.json",
+    ]
+    # IAM '*' пересекает '/'. Сохраняем проверки коллизий исходного
+    # контракта, не предполагая запрета любого вложенного manifest.json.
     for path in (
         "raw/transcripts/1.json",
         "raw/reports/1.json",
@@ -108,137 +96,96 @@ def check_permissions():
         "transcripts/1.json.bak",
         "reports/1.json.bak",
     ):
-        cases.append(("forbidden", f"{meeting}/{path}"))
-    # Эти имена встреч валидны; проверки не должны затрагивать существующие объекты.
+        forbidden.append(f"{meeting}/{path}")
+    # Эти имена встреч валидны; UUID исключает чужие объекты.
     revision = uuid4().int
     for reserved in ("raw", "transcripts", "reports"):
         for kind, path in paths.items():
             parent, separator, filename = path.rpartition("/")
             if not separator:
-                # Имена корневых manifest.json / recording.webm фиксированы.
                 continue
             filename = f"{revision}.json" if kind in ("transcript", "report") else f"{meeting}-{filename}"
-            cases.append((kind, f"{reserved}/{parent}/{filename}"))
+            key = f"{reserved}/{parent}/{filename}"
+            if kind in ("audio", "video"):
+                writable.append(key)
+            else:
+                forbidden.append(key)
+    keys = writable + forbidden
+    raw_keys = [key for key in writable if key.split("/")[1] == "raw"]
     pending = []
     outside = f"storage-check-{uuid4().hex}"
     root.create_bucket(Bucket=outside)
     try:
-        for key in keys.values():
+        for key in base_keys:
             root.put_object(Bucket=outside, Key=key, Body=payload)
-        for _, key in cases:
+        for key in keys:
             root.put_object(Bucket=BUCKET, Key=key, Body=payload)
+            denied(f"GetObject {key}", lambda: client.get_object(Bucket=BUCKET, Key=key))
+            denied(f"DeleteObject {key}", lambda: client.delete_object(Bucket=BUCKET, Key=key))
+            if key in writable:
+                client.put_object(Bucket=BUCKET, Key=key, Body=payload)
+                with closing(root.get_object(Bucket=BUCKET, Key=key)["Body"]) as body:
+                    assert body.read() == payload, f"Повреждены данные: {key}"
+            else:
+                denied(f"PutObject {key}", lambda: client.put_object(Bucket=BUCKET, Key=key, Body=payload))
 
-        for service in SERVICES:
-            client = s3(service)
-            for kind, key in cases:
-                if kind in readable[service]:
-                    with closing(client.get_object(Bucket=BUCKET, Key=key)["Body"]) as body:
-                        assert body.read() == payload, f"Повреждены данные: {service}/{key}"
-                    client.head_object(Bucket=BUCKET, Key=key)
-                else:
-                    denied(f"{service}: GetObject {key}", lambda: client.get_object(Bucket=BUCKET, Key=key))
-                if kind in writable[service]:
-                    client.put_object(Bucket=BUCKET, Key=key, Body=payload)
-                else:
-                    denied(f"{service}: PutObject {key}", lambda: client.put_object(Bucket=BUCKET, Key=key, Body=payload))
-                denied(f"{service}: DeleteObject {key}", lambda: client.delete_object(Bucket=BUCKET, Key=key))
-            denied(f"{service}: ListBucket", lambda: client.list_objects_v2(Bucket=BUCKET, Prefix=f"{meeting}/"))
-            denied(f"{service}: ListMultipartUploads", lambda: client.list_multipart_uploads(Bucket=BUCKET))
-            denied(f"{service}: admin", lambda: admin("GET", "list-users", service=service))
-            for kind, key in keys.items():
-                denied(
-                    f"{service}: GetObject в чужом бакете ({kind})",
-                    lambda: client.get_object(Bucket=outside, Key=key),
-                )
-                denied(
-                    f"{service}: PutObject в чужом бакете ({kind})",
-                    lambda: client.put_object(Bucket=outside, Key=key, Body=payload),
-                )
-
-            for kind in multipart_writable[service]:
-                multipart(client, keys[kind], pending)
-                root.put_object(Bucket=BUCKET, Key=keys[kind], Body=payload)
-            for kind, key in cases:
-                if kind in writable[service]:
-                    continue
-                # Даже при ошибочном разрешении upload будет удалён в finally.
                 def start_forbidden_upload():
                     result = client.create_multipart_upload(Bucket=BUCKET, Key=key)
                     pending.append((key, result["UploadId"]))
                     return result
 
-                denied(f"{service}: MultipartUpload {key}", start_forbidden_upload)
+                denied(f"MultipartUpload {key}", start_forbidden_upload)
 
-        for kind, key in keys.items():
+        denied("ListBucket", lambda: client.list_objects_v2(Bucket=BUCKET, Prefix=f"{meeting}/"))
+        denied("ListMultipartUploads", lambda: client.list_multipart_uploads(Bucket=BUCKET))
+        denied("admin", lambda: admin("GET", "list-users", service="recorder"))
+        for key in base_keys:
+            denied("GetObject в чужом бакете", lambda: client.get_object(Bucket=outside, Key=key))
+            denied("PutObject в чужом бакете", lambda: client.put_object(Bucket=outside, Key=key, Body=payload))
+
+        for key in raw_keys:
+            multipart(client, key, pending)
+            with closing(root.get_object(Bucket=BUCKET, Key=key)["Body"]) as body:
+                assert body.read() == b"part", f"Повреждён multipart: {key}"
+            root.put_object(Bucket=BUCKET, Key=key, Body=payload)
+        for key in [f"{meeting}/manifest.json", *forbidden]:
             upload_id = root.create_multipart_upload(Bucket=BUCKET, Key=key)["UploadId"]
             pending.append((key, upload_id))
-            for service in SERVICES:
-                if kind in multipart_writable[service]:
-                    continue
-                client = s3(service)
-                denied(
-                    f"{service}: ListParts {kind}",
-                    lambda: client.list_parts(Bucket=BUCKET, Key=key, UploadId=upload_id),
-                )
+            denied("ListParts вне raw", lambda: client.list_parts(Bucket=BUCKET, Key=key, UploadId=upload_id))
 
-                def abort_forbidden_upload():
-                    result = client.abort_multipart_upload(Bucket=BUCKET, Key=key, UploadId=upload_id)
-                    pending.remove((key, upload_id))
-                    return result
+            def abort_forbidden_upload():
+                result = client.abort_multipart_upload(Bucket=BUCKET, Key=key, UploadId=upload_id)
+                pending.remove((key, upload_id))
+                return result
 
-                denied(f"{service}: AbortMultipartUpload {kind}", abort_forbidden_upload)
+            denied("AbortMultipartUpload вне raw", abort_forbidden_upload)
 
         with closing(URLLib3Session(timeout=10)) as transport:
-            for service, kind in (
-                ("api", "final"), ("api", "transcript"), ("api", "report"), ("ai", "transcript"),
-            ):
-                signed_url = s3(service).generate_presigned_url(
-                    "get_object", Params={"Bucket": BUCKET, "Key": keys[kind]}, ExpiresIn=60,
-                )
-                response = transport.send(AWSRequest(
-                    method="GET", url=signed_url, headers={"Range": "bytes=0-2"},
-                ).prepare())
-                assert response.status_code == 206 and response.content == payload[:3], (
-                    f"Presigned GET/Range не работает: {service}/{kind}"
-                )
-            for service, kind in (("asr", "transcript"), ("ai", "report")):
-                signed_url = s3(service).generate_presigned_url(
-                    "put_object", Params={"Bucket": BUCKET, "Key": keys[kind]}, ExpiresIn=60,
+            for key in keys:
+                signed_url = client.generate_presigned_url(
+                    "put_object", Params={"Bucket": BUCKET, "Key": key}, ExpiresIn=60,
                 )
                 response = transport.send(AWSRequest(method="PUT", url=signed_url, data=payload).prepare())
-                assert response.status_code == 200, f"Presigned PUT не работает: {service}/{kind}"
-            for service, operation, kind in (
-                ("asr", "get_object", "transcript"),
-                ("ai", "get_object", "report"),
-                ("api", "get_object", "audio"),
-                ("api", "get_object", "manifest"),
-                ("asr", "put_object", "report"),
-                ("ai", "put_object", "transcript"),
-                ("api", "put_object", "transcript"),
-                ("api", "put_object", "report"),
-            ):
-                signed_url = s3(service).generate_presigned_url(
-                    operation, Params={"Bucket": BUCKET, "Key": keys[kind]}, ExpiresIn=60,
+                expected = 200 if key in writable else 403
+                assert response.status_code == expected, f"Неверные права presigned PUT: {key}"
+                signed_url = client.generate_presigned_url(
+                    "get_object", Params={"Bucket": BUCKET, "Key": key}, ExpiresIn=60,
                 )
-                method = "GET" if operation == "get_object" else "PUT"
-                response = transport.send(AWSRequest(
-                    method=method, url=signed_url, data=payload if method == "PUT" else None,
-                ).prepare())
-                assert response.status_code == 403, f"Лишние права presigned: {service}/{operation}/{kind}"
-            for kind in ("final", "transcript", "report"):
+                response = transport.send(AWSRequest(method="GET", url=signed_url).prepare())
+                assert response.status_code == 403, f"Лишние права presigned GET: {key}"
                 for method in ("GET", "HEAD", "PUT"):
                     response = transport.send(AWSRequest(
                         method=method,
-                        url=f"{ENDPOINT}/{BUCKET}/{keys[kind]}",
+                        url=f"{ENDPOINT}/{BUCKET}/{key}",
                         data=payload if method == "PUT" else None,
                     ).prepare())
-                    assert response.status_code == 403, f"Объект доступен без credentials: {method}/{kind}"
+                    assert response.status_code == 403, f"Объект доступен без credentials: {method}/{key}"
     finally:
         for key, upload_id in pending:
             root.abort_multipart_upload(Bucket=BUCKET, Key=key, UploadId=upload_id)
-        for _, key in cases:
+        for key in keys:
             root.delete_object(Bucket=BUCKET, Key=key)
-        for key in keys.values():
+        for key in base_keys:
             root.delete_object(Bucket=outside, Key=key)
         root.delete_bucket(Bucket=outside)
-    print("RustFS: пять ролей, ревизии, коллизии префиксов, multipart, запреты admin/delete/list, presigned Range/PUT и приватность проверены.")
+    print("RustFS: Recorder write-only, коллизии префиксов, multipart, запреты admin/delete/list, presigned PUT и приватность проверены.")

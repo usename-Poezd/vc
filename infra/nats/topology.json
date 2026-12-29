@@ -20,34 +20,9 @@
       "allow_direct": true
     },
     {
-      "name": "KV_room_routes",
-      "description": "Room routes: rooms.<meeting_id>, CAS revisions, no TTL, history 1",
-      "subjects": ["$KV.room_routes.>"],
-      "retention": "limits",
-      "storage": "file",
-      "num_replicas": 1,
-      "max_consumers": -1,
-      "max_msgs": -1,
-      "max_bytes": 67108864,
-      "max_msgs_per_subject": 1,
-      "max_msg_size": 1048576,
-      "max_age": 0,
-      "duplicate_window": 120000000000,
-      "discard": "new",
-      "allow_rollup_hdrs": true,
-      "deny_delete": true,
-      "allow_direct": true
-    },
-    {
       "name": "MEETINGS",
-      "description": "Independent durable fan-out; events expire after 7 days; MaxDeliver does not automatically publish a DLQ event",
-      "subjects": [
-        "meetings.recorded",
-        "meetings.media_ready",
-        "meetings.transcribed",
-        "meetings.analyzed",
-        "meetings.dlq"
-      ],
+      "description": "Recorder completion events retained for 7 days",
+      "subjects": ["meetings.recorded"],
       "retention": "limits",
       "storage": "file",
       "num_replicas": 1,
@@ -61,76 +36,6 @@
       "discard": "new",
       "deny_delete": true,
       "deny_purge": true
-    }
-  ],
-  "consumers": [
-    {
-      "stream_name": "MEETINGS",
-      "config": {
-        "durable_name": "api",
-        "description": "API; persist validated results before Ack; consume DLQ without republishing",
-        "deliver_policy": "all",
-        "ack_policy": "explicit",
-        "ack_wait": 60000000000,
-        "max_deliver": -1,
-        "filter_subject": "meetings.>",
-        "replay_policy": "instant",
-        "max_ack_pending": 1,
-        "max_waiting": 16,
-        "max_batch": 1,
-        "num_replicas": 1
-      }
-    },
-    {
-      "stream_name": "MEETINGS",
-      "config": {
-        "durable_name": "media",
-        "description": "Media Worker; bind existing pull consumer; publish DLQ before Term on final failure",
-        "deliver_policy": "all",
-        "ack_policy": "explicit",
-        "ack_wait": 120000000000,
-        "max_deliver": 3,
-        "filter_subject": "meetings.recorded",
-        "replay_policy": "instant",
-        "max_ack_pending": 4,
-        "max_waiting": 16,
-        "max_batch": 4,
-        "num_replicas": 1
-      }
-    },
-    {
-      "stream_name": "MEETINGS",
-      "config": {
-        "durable_name": "asr",
-        "description": "ASR Worker; InProgress heartbeat at most every 30s during long jobs",
-        "deliver_policy": "all",
-        "ack_policy": "explicit",
-        "ack_wait": 120000000000,
-        "max_deliver": 3,
-        "filter_subject": "meetings.recorded",
-        "replay_policy": "instant",
-        "max_ack_pending": 2,
-        "max_waiting": 16,
-        "max_batch": 2,
-        "num_replicas": 1
-      }
-    },
-    {
-      "stream_name": "MEETINGS",
-      "config": {
-        "durable_name": "ai",
-        "description": "One concurrent GPU job; InProgress heartbeat at most every 30s during long jobs",
-        "deliver_policy": "all",
-        "ack_policy": "explicit",
-        "ack_wait": 120000000000,
-        "max_deliver": 3,
-        "filter_subject": "meetings.transcribed",
-        "replay_policy": "instant",
-        "max_ack_pending": 1,
-        "max_waiting": 16,
-        "max_batch": 1,
-        "num_replicas": 1
-      }
     }
   ]
 }

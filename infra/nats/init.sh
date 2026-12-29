@@ -29,6 +29,10 @@ jq -c '.streams[]' /etc/nats/topology.json | while IFS= read -r config; do
     action=CREATE
   else
     require_success "$info"
+    # Существующие subjects могут обслуживать сохранённые consumers.
+    # Добавляем нужные subjects, не отзывая старые и не удаляя данные.
+    config=$(printf '%s\n' "$config" | jq -c --argjson info "$info" \
+      '.subjects = ((.subjects + $info.config.subjects) | unique)')
     action=UPDATE
   fi
   result=$(request "\$JS.API.STREAM.$action.$name" "$config")
@@ -36,14 +40,3 @@ jq -c '.streams[]' /etc/nats/topology.json | while IFS= read -r config; do
   printf 'Stream %s: %s\n' "$name" "$action"
 done
 
-# Durable CREATE API делает upsert; не удаляет consumer, ack cursor и backlog.
-# Новый api получает всю сохранившуюся историю MEETINGS через deliver_policy=all;
-# повторный запуск сохраняет его курсор, как и курсоры существующих воркеров.
-# Несовместимое изменение завершается ошибкой вместо потери состояния.
-jq -c '.consumers[]' /etc/nats/topology.json | while IFS= read -r config; do
-  stream=$(printf '%s\n' "$config" | jq -r '.stream_name')
-  durable=$(printf '%s\n' "$config" | jq -r '.config.durable_name')
-  result=$(request "\$JS.API.CONSUMER.DURABLE.CREATE.$stream.$durable" "$config")
-  require_success "$result"
-  printf 'Consumer %s/%s: готов\n' "$stream" "$durable"
-done

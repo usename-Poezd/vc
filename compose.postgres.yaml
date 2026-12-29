@@ -1,10 +1,10 @@
-x-postgres-image: &postgres-image postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
-
 services:
   postgres:
-    image: *postgres-image
+    image: postgres:16-alpine@sha256:57c72fd2a128e416c7fcc499958864df5301e940bca0a56f58fddf30ffc07777
     restart: unless-stopped
     networks: [database]
+    ports:
+      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
     environment:
       POSTGRES_DB: ${POSTGRES_DB:?run make init}
       POSTGRES_USER: ${POSTGRES_USER:?run make init}
@@ -18,45 +18,9 @@ services:
       retries: 12
       start_period: 10s
 
-  postgres-init:
-    image: *postgres-image
-    networks: [database]
-    depends_on:
-      postgres: {condition: service_healthy}
-    environment:
-      PGHOST: postgres
-      PGDATABASE: ${POSTGRES_DB:?run make init}
-      PGUSER: ${POSTGRES_USER:?run make init}
-      PGPASSWORD: ${POSTGRES_PASSWORD:?run make init}
-      PG_API_PASSWORD: ${PG_API_PASSWORD:?run make init}
-      PG_MIGRATOR_PASSWORD: ${PG_MIGRATOR_PASSWORD:?run make init}
-    volumes:
-      - ./infra/postgres.sql:/roles.sql:ro
-      - ./services/api/adopt.sql:/adopt.sql:ro
-    entrypoint: [psql, -X, --set=ON_ERROR_STOP=1, --single-transaction, -f, /roles.sql, -f, /adopt.sql]
-
-  api-migrate:
-    image: ghcr.io/pressly/goose:v3.30.2@sha256:2575c586049687ce1c9e394d9b2a85cfc2f25937449ede1a0b1542f8145d2e29
-    networks: [database]
-    depends_on:
-      postgres-init: {condition: service_completed_successfully}
-    environment:
-      GOOSE_DRIVER: postgres
-      GOOSE_DBSTRING: host=postgres user=api_migrator sslmode=disable
-      PGDATABASE: ${POSTGRES_DB:?run make init}
-      PGPASSWORD: ${PG_MIGRATOR_PASSWORD:?run make init}
-    volumes:
-      - ./services/api/migrations:/migrations:ro
-    command: [up]
-    read_only: true
-    cap_drop: [ALL]
-    security_opt: [no-new-privileges:true]
-
 volumes:
   postgres-data:
 
 networks:
   database:
-    internal: true
-  private:
     internal: true

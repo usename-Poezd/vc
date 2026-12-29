@@ -38,10 +38,6 @@ services:
     environment:
       RUSTFS_SECRET_KEY: ${RUSTFS_SECRET_KEY:?run make init}
       S3_RECORDER_SECRET_ACCESS_KEY: ${S3_RECORDER_SECRET_ACCESS_KEY:?run make init}
-      S3_MEDIA_SECRET_ACCESS_KEY: ${S3_MEDIA_SECRET_ACCESS_KEY:?run make init}
-      S3_ASR_SECRET_ACCESS_KEY: ${S3_ASR_SECRET_ACCESS_KEY:?run make init}
-      S3_AI_SECRET_ACCESS_KEY: ${S3_AI_SECRET_ACCESS_KEY:?run make init}
-      S3_API_SECRET_ACCESS_KEY: ${S3_API_SECRET_ACCESS_KEY:?run make init}
     depends_on:
       rustfs:
         condition: service_healthy
@@ -52,6 +48,10 @@ services:
       - ALL
     security_opt:
       - no-new-privileges:true
+
+networks:
+  private:
+    internal: true
 
 volumes:
   rustfs-data:

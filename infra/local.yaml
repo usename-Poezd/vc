@@ -1,5 +1,0 @@
-services:
-  api:
-    # Only trusted internal API traffic reaches signaling and RTC control.
-    # LiveKit never joins the private broker/storage or database networks.
-    networks: [mr1-media, mr2-media, mr3-media]

@@ -1,136 +1,85 @@
 name: dipl-vks-local
 
 include:
-  - path: [compose.postgres.yaml, compose.nats.yaml, compose.storage.yaml, compose.api.yaml, compose.web.yaml, compose.mr1.yaml, compose.mr2.yaml, compose.mr3.yaml, infra/local.yaml]
+  - path: [compose.postgres.yaml, compose.nats.yaml, compose.storage.yaml]
 
-x-agent: &agent
-  build: ./services/node-agent
-  restart: unless-stopped
-  read_only: true
-  cap_drop: [ALL]
-  security_opt: [no-new-privileges:true]
-  depends_on:
-    nats-init: {condition: service_completed_successfully}
+x-local-client: &local-client
+  network_mode: !reset null
+  volumes: !override []
 
 services:
-  bridge-mr1:
-    extends:
-      file: compose.bridge.yaml
-      service: bridge
-    networks: [mr1-media, mr2-media, mr3-media, private]
-    depends_on:
-      livekit-mr1: {condition: service_healthy}
-      nats-init: {condition: service_completed_successfully}
-    environment:
-      NODE_ID: mr-1
-      LIVEKIT_URL: ws://livekit-mr1:7880
-      NATS_URL: nats://nats:4222
-      NATS_PASSWORD: ${NATS_BRIDGE_MR1_PASSWORD:?run make init}
+  livekit:
+    extends: {file: compose.mr.yaml, service: livekit}
+    networks: [media]
 
-  bridge-mr2:
-    extends:
-      file: compose.bridge.yaml
-      service: bridge
-    networks: [mr1-media, mr2-media, mr3-media, private]
-    depends_on:
-      livekit-mr2: {condition: service_healthy}
+  bridge:
+    <<: *local-client
+    extends: {file: compose.mr.yaml, service: bridge}
+    networks: [media, private]
+    depends_on: !override
+      livekit: {condition: service_healthy}
       nats-init: {condition: service_completed_successfully}
     environment:
-      NODE_ID: mr-2
-      LIVEKIT_URL: ws://livekit-mr2:7980
+      LIVEKIT_URL: ws://livekit:${MR_SIGNAL_PORT:-7880}
       NATS_URL: nats://nats:4222
-      NATS_PASSWORD: ${NATS_BRIDGE_MR2_PASSWORD:?run make init}
+      NATS_CA_FILE: ""
 
-  bridge-mr3:
-    extends:
-      file: compose.bridge.yaml
-      service: bridge
-    networks: [mr1-media, mr2-media, mr3-media, private]
-    depends_on:
-      livekit-mr3: {condition: service_healthy}
+  node-agent:
+    <<: *local-client
+    extends: {file: compose.mr.yaml, service: node-agent}
+    networks: [media, private]
+    depends_on: !override
+      livekit: {condition: service_healthy}
       nats-init: {condition: service_completed_successfully}
     environment:
-      NODE_ID: mr-3
-      LIVEKIT_URL: ws://livekit-mr3:8080
+      NIC_SOURCE: livekit_metrics
+      NIC_INTERFACE: ""
+      LIVEKIT_HEALTH_URL: http://livekit:${MR_SIGNAL_PORT:-7880}/
+      LIVEKIT_METRICS_URL: http://livekit:${MR_METRICS_PORT:-6789}/metrics
       NATS_URL: nats://nats:4222
-      NATS_PASSWORD: ${NATS_BRIDGE_MR3_PASSWORD:?run make init}
+      NATS_CA_FILE: ""
+
+  prometheus:
+    network_mode: !reset null
+    extends: {file: compose.mr.yaml, service: prometheus}
+    networks: [media]
+    ports:
+      - "127.0.0.1:${MR_PROMETHEUS_PORT:-19090}:9090"
+    environment:
+      METRICS_TARGET: livekit:${MR_METRICS_PORT:-6789}
+      WEB_LISTEN_ADDRESS: 0.0.0.0:9090
 
   recorder:
-    extends:
-      file: compose.recorder.yaml
-      service: recorder
-    networks: [mr1-media, private]
+    extends: {file: compose.recorder.yaml, service: recorder}
+    networks: [private]
+    volumes: !override [recorder-data:/spool]
     depends_on:
-      livekit-mr1: {condition: service_healthy}
       nats-init: {condition: service_completed_successfully}
       storage-init: {condition: service_completed_successfully}
     environment:
-      LIVEKIT_URL: ws://livekit-mr1:7880
       NATS_URL: nats://nats:4222
+      NATS_CA_FILE: ""
+      CA_FILE: ""
       S3_ENDPOINT: http://rustfs:9000
 
-  node-agent-mr1:
-    <<: *agent
-    networks: [mr1-media, private]
-    environment:
-      NODE_ID: mr-1
-      UPLINK_CAP_MBPS: ${MR1_UPLINK_CAP_MBPS:?run make init}
-      NIC_SOURCE: livekit_metrics
-      LIVEKIT_HEALTH_URL: http://livekit-mr1:7880/
-      LIVEKIT_METRICS_URL: http://livekit-mr1:6789/metrics
-      NATS_URL: nats://nats:4222
-      NATS_PASSWORD: ${NATS_NODE_MR1_PASSWORD:?run make init}
-
-  node-agent-mr2:
-    <<: *agent
-    networks: [mr2-media, private]
-    environment:
-      NODE_ID: mr-2
-      UPLINK_CAP_MBPS: ${MR2_UPLINK_CAP_MBPS:?run make init}
-      NIC_SOURCE: livekit_metrics
-      LIVEKIT_HEALTH_URL: http://livekit-mr2:7980/
-      LIVEKIT_METRICS_URL: http://livekit-mr2:6790/metrics
-      NATS_URL: nats://nats:4222
-      NATS_PASSWORD: ${NATS_NODE_MR2_PASSWORD:?run make init}
-
-  node-agent-mr3:
-    <<: *agent
-    networks: [mr3-media, private]
-    environment:
-      NODE_ID: mr-3
-      UPLINK_CAP_MBPS: ${MR3_UPLINK_CAP_MBPS:?run make init}
-      NIC_SOURCE: livekit_metrics
-      LIVEKIT_HEALTH_URL: http://livekit-mr3:8080/
-      LIVEKIT_METRICS_URL: http://livekit-mr3:6791/metrics
-      NATS_URL: nats://nats:4222
-      NATS_PASSWORD: ${NATS_NODE_MR3_PASSWORD:?run make init}
-
-  # Separate development SQL ingress; workers cannot reach the SQL listener.
-  postgres-local:
-    image: nginx:1.30.9-alpine
-    restart: unless-stopped
-    networks: [local, database]
-    ports:
-      - "127.0.0.1:${POSTGRES_PORT:-15432}:5432"
-    volumes:
-      - ./infra/postgres-local.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      api-migrate: {condition: service_completed_successfully}
-
-  gateway:
-    image: nginx:1.30.9-alpine
-    restart: unless-stopped
-    networks: [local, private]
-    ports:
-      - "127.0.0.1:${NATS_PORT:-4222}:4222"
-    volumes:
-      - ./infra/local.conf:/etc/nginx/nginx.conf:ro
-    depends_on:
-      nats-init: {condition: service_completed_successfully}
-      storage-init: {condition: service_completed_successfully}
-
 networks:
-  local: {}
+  media: {driver: bridge}
+
+# Extends does not import top-level configs or volumes.
+configs:
+  mr-prometheus:
+    content: |
+      global:
+        scrape_interval: 5s
+        scrape_timeout: 2s
+        external_labels:
+          media_host: '@MR_ID@'
+      scrape_configs:
+        - job_name: livekit
+          metrics_path: /metrics
+          static_configs:
+            - targets: ['@MR_TARGET@']
 
 volumes:
   recorder-data:
+  prometheus-data:

@@ -20,14 +20,7 @@ ENDPOINT = "http://rustfs:9000"
 REGION = "us-east-1"
 BUCKET = "recordings"
 ROOT_ACCESS_KEY = "storage-root"
-# Роль в контракте → S3 Access Key ID (RustFS требует не менее трёх символов).
-SERVICES = {
-    "recorder": "recorder",
-    "media": "media",
-    "asr": "asr",
-    "ai": "ai-orchestrator",
-    "api": "api",
-}
+SERVICES = {"recorder": "recorder"}
 POLICIES = Path(__file__).parent / "policies"
 
 
@@ -125,7 +118,7 @@ def initialize():
             "set-user-or-group-policy",
             query={"policyName": policy_name, "userOrGroup": access_key, "isGroup": "false"},
         )
-    print("RustFS: приватный recordings и пять сервисных политик готовы.")
+    print("RustFS: приватный recordings и политика Recorder готовы.")
 
 
 def main():
