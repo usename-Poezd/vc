@@ -36,14 +36,64 @@ func empty[T any](t *testing.T, ch <-chan T) {
 	}
 }
 
-func (r *room) update() {
-	r.dispatch(func() { r.rebuild(time.Now()) })
+// Use the real room constructor for metadata and event-loop integration.
+// Seed synthetic inputs before a separate event loop starts in tests that
+// exercise routing without SFU receivers. No test writes actor-owned maps
+// after its loop starts.
+func testRoom(t *testing.T, authors ...string) *room {
+	t.Helper()
+	previous := slotsEnabled
+	EnableAudioSlots()
+	r := newRoom(&Room{protoRoom: &livekit.Room{Name: "room"}})
+	slotsEnabled = previous
+	require.NotNil(t, r)
+	if len(authors) != 0 {
+		r.Close()
+		seeded := selectionRoom()
+		seeded.publisher = r.publisher
+		seeded.events = make(chan roomEvent)
+		seeded.done = make(chan struct{})
+		for _, author := range authors {
+			selectionInput(seeded, author)
+		}
+		r = seeded
+		go r.run()
+	}
+	t.Cleanup(r.Close)
+	return r
 }
 
-func testInput(r *room, author string) *input {
-	in := &input{author: author}
-	r.dispatch(func() { r.inputs[author] = in })
-	return in
+func testInput(r *room, author string) *input { return r.inputs[author] }
+
+// Synthetic packet driver for routing-only tests. The SFU integration tests
+// separately exercise the actual AudioTap installed by evPublish.
+func pushSynthetic(r *room, in *input, pkt *buffer.ExtPacket, levelID uint8) {
+	if duration, ok := in.accept(pkt, levelID); ok {
+		for _, out := range (*r.routing.Load())[in] {
+			out.forward(pkt, duration)
+		}
+	}
+}
+
+func waitRoutes(t *testing.T, r *room, inputs ...*input) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		routing := *r.routing.Load()
+		for _, in := range inputs {
+			if len(routing[in]) == 0 {
+				return false
+			}
+		}
+		return true
+	}, time.Second, time.Millisecond)
+}
+
+func bindSlot(t *testing.T, out *output, ssrc webrtc.SSRC, packets chan<- rtp.Packet) {
+	t.Helper()
+	ctx := slotCapture{ssrc: ssrc, out: packets}
+	_, err := out.Bind(ctx)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, out.Unbind(ctx)) })
 }
 
 func testPacket(stream, seq uint64, tag byte) *buffer.ExtPacket {
@@ -56,56 +106,148 @@ func testPacket(stream, seq uint64, tag byte) *buffer.ExtPacket {
 	}
 }
 
-func bindSlots(t *testing.T, r *room, p *ParticipantImpl) <-chan rtp.Packet {
-	t.Helper()
-	packets := make(chan rtp.Packet, 32)
-	for i, out := range r.outputs[p] {
-		ctx := slotCapture{ssrc: webrtc.SSRC(100 + i), out: packets}
-		_, err := out.Bind(ctx)
+// Exercise the real event loop with deterministic time and a blocked Pion
+// write. The active fanout retains its snapshot across leave and room close.
+func TestRouterPublishesBeforeMapAndFinishesOldFanout(t *testing.T) {
+	{
+		r := testRoom(t, "alice")
+		in := testInput(r, "alice")
+		one, two := selectionListener("one"), selectionListener("two")
+		one.state.Store(livekit.ParticipantInfo_ACTIVE)
+		first, second := make(chan rtp.Packet, 2), make(chan rtp.Packet, 2)
+		entered, release := make(chan rtp.Packet, 1), make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		defer unblock()
+		a, b := newTestOutput(t, "first"), newTestOutput(t, "second")
+		_, err := a.Bind(slotWriteProbe{slotCapture: slotCapture{ssrc: 100, out: first}, entered: entered, release: release})
 		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, out.Unbind(ctx)) })
+		bindSlot(t, b, 101, second)
+		var out1, out2 [slotCount]*output
+		out1[0], out2[0] = a, b
+		require.True(t, r.send(roomEvent{kind: evJoin, participant: one, outputs: out1}))
+		require.True(t, r.send(roomEvent{kind: evJoin, participant: two, outputs: out2}))
+		pushSynthetic(r, in, testPacket(1, 1, 'a'), 0)
+		one.reliableDataInfo.joiningMessageLock.Lock()
+		unlock := sync.OnceFunc(one.reliableDataInfo.joiningMessageLock.Unlock)
+		defer unlock()
+		waitRoutes(t, r, in)
+		old := r.routing.Load()
+		require.Len(t, (*old)[in], 2)
+		// The routing snapshot is already published while map readiness is blocked.
+		unlock()
+		done := make(chan struct{})
+		go func() { pushSynthetic(r, in, testPacket(1, 2, 'b'), 0); close(done) }()
+		receive(t, entered)
+		require.True(t, r.send(roomEvent{kind: evLeave, participant: one}))
+		r.Close()
+		require.Empty(t, *r.routing.Load())
+		require.Len(t, (*old)[in], 2)
+		pushSynthetic(r, in, testPacket(1, 3, 'c'), 0)
+		unblock()
+		<-done
+		require.Equal(t, byte('b'), receive(t, first).Payload[3])
+		require.Equal(t, byte('b'), receive(t, second).Payload[3])
+		empty(t, first)
+		empty(t, second)
 	}
-	return packets
 }
 
-// Сопоставляем содержимое каждого принятого RTP с картой того же клиента.
-// SSRC в slotCapture обозначает физический выход, последний байт Opus — автора.
-func TestRouterReserveOnlyChangeAndSelfExclusion(t *testing.T) {
-	r := newRoomState(0)
-	t.Cleanup(r.Close)
-	type listener struct {
-		maps <-chan [slotCount]string
-		rtp  <-chan rtp.Packet
+func TestRouterTickerEvictsAndCloses(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		r := testRoom(t, "author")
+		in := testInput(r, "author")
+		p := selectionListener("listener")
+		var outs [slotCount]*output
+		outs[0] = &output{}
+		require.True(t, r.send(roomEvent{kind: evJoin, participant: p, outputs: outs}))
+		_, ok := in.accept(testPacket(1, 1, 'a'), 0)
+		require.True(t, ok)
+		time.Sleep(routeInterval)
+		synctest.Wait()
+		require.Equal(t, []*output{outs[0]}, (*r.routing.Load())[in])
+		time.Sleep(speechHold - routeInterval)
+		synctest.Wait()
+		require.Empty(t, *r.routing.Load())
+		r.Close()
+		require.False(t, r.send(roomEvent{kind: evSendMap, participant: p}))
+		require.Empty(t, r.inputs)
+		require.Empty(t, r.outputs)
+		require.Empty(t, *r.routing.Load())
+	})
+}
+
+func TestRouterCloseCompletesAcceptedEvent(t *testing.T) {
+	r := testRoom(t)
+	p := selectionListener("listener")
+	require.True(t, r.send(roomEvent{kind: evJoin, participant: p}))
+	p.state.Store(livekit.ParticipantInfo_ACTIVE)
+	p.reliableDataInfo.joiningMessageLock.Lock()
+	unlock := sync.OnceFunc(p.reliableDataInfo.joiningMessageLock.Unlock)
+	defer unlock()
+	// The unbuffered send establishes that the real event loop accepted it.
+	applied := make(chan struct{})
+	r.events <- roomEvent{kind: evSendMap, participant: p, done: applied}
+	closed := make(chan bool, 2)
+	for range 2 {
+		go func() { r.Close(); closed <- true }()
 	}
-	listeners := make(map[string]listener)
-	for _, id := range []string{"alice", "bob", "frank", "viewer"} {
+	empty(t, closed)
+	unlock()
+	select {
+	case <-applied:
+	case <-time.After(time.Second):
+		t.Fatal("accepted event not completed")
+	}
+	receive(t, closed)
+	receive(t, closed)
+	require.False(t, r.send(roomEvent{kind: evSendMap, participant: p}))
+	require.Empty(t, r.inputs)
+	require.Empty(t, r.outputs)
+	require.Empty(t, *r.routing.Load())
+}
+
+// A reserve-only change affects the common layout. Every ready listener
+// receives the map; only a listener whose own mic was in Top-5 changes audio.
+func TestRouterReserveOnlyChangeAndSelfExclusion(t *testing.T) {
+	names := []string{"alice", "bob", "carl", "dana", "eva", "frank", "grace"}
+	r := testRoom(t, names...)
+	type listener struct {
+		p       *ParticipantImpl
+		maps    <-chan [slotCount]string
+		packets chan rtp.Packet
+	}
+	listeners := map[string]listener{}
+	for _, id := range []string{"alice", "bob", "viewer"} {
 		p := slotParticipant(t, livekit.ParticipantIdentity(id), true)
 		maps := slotMaps(t, p)
 		p.onPrimaryTransportFullyEstablished()
 		require.NoError(t, r.join(p, &livekit.JoinResponse{}))
 		require.Equal(t, [slotCount]string{}, receive(t, maps))
-		listeners[id] = listener{maps, bindSlots(t, r, p)}
+		packets := make(chan rtp.Packet, 32)
+		for i, out := range r.outputs[p] {
+			bindSlot(t, out, webrtc.SSRC(100+i), packets)
+		}
+		listeners[id] = listener{p, maps, packets}
 	}
 	at := time.Now()
-	names := []string{"alice", "bob", "carl", "dana", "eva", "frank", "grace"}
 	var inputs []*input
 	for _, name := range names {
 		inputs = append(inputs, testInput(r, name))
 	}
-	pushAll := func(seq uint64) {
+	push := func(seq uint64, forward bool) {
 		for i, in := range inputs {
 			pkt := testPacket(uint64(i+1), seq, byte(i))
 			pkt.Arrival = at.Add(time.Duration(seq) * routeInterval).UnixNano()
-			if seq == 2 && names[i] == "eva" {
-				// Eva выходит на первое место рейтинга, но остаётся в slot:4.
-				require.NoError(t, pkt.Packet.SetExtension(1, []byte{5}))
+			if forward {
+				pushSynthetic(r, in, pkt, 0)
+			} else {
+				_, ok := in.accept(pkt, 0)
+				require.True(t, ok)
 			}
-			r.processPacket(in, pkt, 1)
 		}
 	}
 	check := func(reserve string, seq uint64) {
 		t.Helper()
-		pushAll(seq)
 		for self, l := range listeners {
 			want := [slotCount]string{"alice", "bob", "carl", "dana", "eva"}
 			for i, name := range want {
@@ -113,174 +255,70 @@ func TestRouterReserveOnlyChangeAndSelfExclusion(t *testing.T) {
 					want[i] = reserve
 				}
 			}
-			mapped := receive(t, l.maps)
-			require.Equal(t, want, mapped, self)
+			require.Equal(t, want, receive(t, l.maps))
+		}
+		push(seq, true)
+		for self, l := range listeners {
 			var got [slotCount]string
-			for len(l.rtp) > 0 {
-				pkt := <-l.rtp
+			for len(l.packets) > 0 {
+				pkt := <-l.packets
 				i := pkt.SSRC - 100
-				require.Empty(t, got[i], "duplicate slot %d for %s", i, self)
+				require.Empty(t, got[i])
 				got[i] = names[pkt.Payload[3]]
+				require.NotEqual(t, self, got[i])
 				require.Equal(t, uint16(seq-2), pkt.SequenceNumber)
 				require.Equal(t, uint32(seq-2)*960, pkt.Timestamp)
-				require.Equal(t, seq == 2 || names[i] == self && seq == 3, pkt.Marker)
+				require.Equal(t, seq == 2 || (seq == 3 && names[i] == self), pkt.Marker)
 			}
-			require.Equal(t, mapped, got, self)
+			want := [slotCount]string{"alice", "bob", "carl", "dana", "eva"}
+			for i, name := range want {
+				if name == self {
+					want[i] = reserve
+				}
+			}
+			require.Equal(t, want, got)
 		}
 	}
-	pushAll(1)
-	require.Empty(t, *r.routing.Load(), "RTP must not calculate Top")
-	r.dispatch(func() { r.rebuild(at) }) // Пакеты новее начала пересчёта.
+	push(1, false)
 	check("frank", 2)
-	snapshot := r.routing.Load()
-	r.dispatch(func() { r.rebuild(at.Add(2 * routeInterval)) })
-	require.Same(t, snapshot, r.routing.Load())
-	// При смене только резерва карту получает и viewer, хотя его источники прежние.
-	for i, reserve := range []string{"grace", ""} {
-		r.dispatch(func() {
-			delete(r.inputs, names[5+i])
-			r.rebuild(at.Add(time.Duration(i+3) * routeInterval))
-		})
-		check(reserve, uint64(i+3))
-	}
-	require.Len(t, (*snapshot)[inputs[5]], 2, "old snapshot was mutated")
+	previous := r.routing.Load()
+	require.True(t, r.send(roomEvent{kind: evRemoveInput, input: inputs[5]}))
+	check("grace", 3)
+	require.True(t, r.send(roomEvent{kind: evRemoveInput, input: inputs[6]}))
+	check("", 4)
+	require.Len(t, (*previous)[inputs[5]], 2)
 	require.NotContains(t, *r.routing.Load(), inputs[5])
+	for _, l := range listeners {
+		slotMapEmpty(t, l.p, l.maps)
+	}
 }
 
 func TestRouterPermissionJoinAndLeaveWithUnchangedTop(t *testing.T) {
-	upstream := newRoomWithParticipants(t, testRoomOpts{})
-	r := newRoomState(0)
-	upstream.slots = r
+	rm, r := slotRoom(t, "alice")
 	p := slotParticipant(t, "bob", true)
-	p.setListener(upstream.LocalParticipantListener())
-	t.Cleanup(p.ClearParticipantListener)
 	maps := slotMaps(t, p)
+	joinSlotParticipant(t, rm, p)
 	p.onPrimaryTransportFullyEstablished()
-	var sources [slotCount]*input
-	want := [slotCount]string{"a", "b", "c", "d", "e"}
-	for i, name := range want {
-		sources[i] = testInput(r, name)
-		r.processPacket(sources[i], testPacket(uint64(i+1), 1, byte(i)), 0)
-	}
-	r.update()
-	require.Empty(t, *r.routing.Load())
-	require.NoError(t, r.join(p, &livekit.JoinResponse{}))
-	packets := bindSlots(t, r, p)
-	require.Equal(t, want, receive(t, maps))
-	for range 2 {
-		r.sendMap(p)
-	}
-	for range 2 {
-		require.Equal(t, want, receive(t, maps))
-	}
-	push := func(seq uint64, audible bool) {
-		t.Helper()
-		for i, in := range sources {
-			r.processPacket(in, testPacket(uint64(i+1), seq, byte(i)), 0)
-			if audible {
-				pkt := receive(t, packets)
-				require.Equal(t, uint32(100+i), pkt.SSRC)
-				require.Equal(t, byte(i), pkt.Payload[3])
-			}
-		}
-		empty(t, packets)
-	}
-	push(2, true)
-	require.True(t, p.SetPermission(&livekit.ParticipantPermission{}))
-	push(3, false)
-	require.True(t, p.SetPermission(&livekit.ParticipantPermission{CanSubscribe: true}))
-	require.Equal(t, want, receive(t, maps))
-	push(4, true)
-
-	// Изменение Top во время запрета не должно оставить в очереди старую карту.
-	require.True(t, p.SetPermission(&livekit.ParticipantPermission{}))
-	r.sendMap(p)
-	r.dispatch(func() { r.removeInput(sources[0]) })
-	want[0] = ""
-	require.True(t, p.SetPermission(&livekit.ParticipantPermission{CanSubscribe: true}))
-	require.Equal(t, want, receive(t, maps))
-	r.leave(p)
-	r.sendMap(p)
-	push(5, false)
-	require.Empty(t, *r.routing.Load())
-	slotMapEmpty(t, p, maps)
-}
-
-func TestRouterPublishesBeforeMapAndFinishesOldFanout(t *testing.T) {
-	r := newRoomState(0)
-	t.Cleanup(r.Close)
-	one, two := slotParticipant(t, "one", true), slotParticipant(t, "two", true)
-	for _, p := range []*ParticipantImpl{one, two} {
-		require.NoError(t, r.join(p, &livekit.JoinResponse{}))
-	}
+	require.Equal(t, [slotCount]string{}, receive(t, maps))
+	packets := make(chan rtp.Packet, 8)
+	bindSlot(t, r.outputs[p][0], 100, packets)
 	in := testInput(r, "alice")
-	r.processPacket(in, testPacket(1, 1, 'a'), 0)
-	// Блокируем проверку готовности карты. Оба маршрута уже должны работать.
-	one.reliableDataInfo.joiningMessageLock.Lock()
-	unlock := sync.OnceFunc(one.reliableDataInfo.joiningMessageLock.Unlock)
-	defer unlock()
-	done := make(chan struct{})
-	go func() { r.update(); close(done) }()
-	require.Eventually(t, func() bool { return len((*r.routing.Load())[in]) == 2 }, time.Second, time.Millisecond)
-	empty(t, done)
-	route := (*r.routing.Load())[in]
-	first, second := make(chan rtp.Packet), make(chan rtp.Packet, 2)
-	for i, ch := range []chan rtp.Packet{first, second} {
-		ctx := slotCapture{ssrc: webrtc.SSRC(i + 1), out: ch}
-		out := route[i]
-		_, err := out.Bind(ctx)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, out.Unbind(ctx)) })
-	}
-	finished := make(chan struct{})
-	go func() { r.processPacket(in, testPacket(1, 2, 'b'), 0); close(finished) }()
-	require.Eventually(t, func() bool {
-		if !route[0].clock.mu.TryLock() {
-			return true
-		}
-		route[0].clock.mu.Unlock()
-		return false
-	}, time.Second, time.Millisecond)
-	unlock()
-	<-done
-	r.leave(one)
-	r.Close()
+	pushSynthetic(r, in, testPacket(1, 1, 'a'), 0)
+	require.Equal(t, [slotCount]string{"alice"}, receive(t, maps))
+	pushSynthetic(r, in, testPacket(1, 2, 'b'), 0)
+	require.Equal(t, byte('b'), receive(t, packets).Payload[3])
+	require.True(t, p.SetPermission(&livekit.ParticipantPermission{}))
+	pushSynthetic(r, in, testPacket(1, 3, 'x'), 0)
 	require.Empty(t, *r.routing.Load())
-	r.processPacket(in, testPacket(1, 3, 'c'), 0)
-	require.Equal(t, byte('b'), receive(t, first).Payload[3])
-	<-finished
-	require.Equal(t, byte('b'), receive(t, second).Payload[3])
-	empty(t, second)
-}
-
-func TestRouterTickerEvictsAndCloseCompletesAcceptedEvent(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		r := newRoomState(routeInterval)
-		in := testInput(r, "author")
-		r.processPacket(in, testPacket(1, 1, 'a'), 0)
-		time.Sleep(routeInterval)
-		synctest.Wait()
-		require.Same(t, in, r.slots[0])
-		time.Sleep(speechHold - routeInterval)
-		synctest.Wait()
-		require.Nil(t, r.slots[0])
-		entered, release := make(chan struct{}), make(chan struct{})
-		applied := make(chan bool, 1)
-		go func() { applied <- r.dispatch(func() { close(entered); <-release }) }()
-		<-entered
-		closed := make(chan bool, 2)
-		for range 2 {
-			go func() { r.Close(); closed <- true }()
-		}
-		synctest.Wait()
-		empty(t, closed)
-		close(release)
-		require.True(t, <-applied)
-		<-closed
-		<-closed
-		require.False(t, r.dispatch(func() { t.Error("late event was applied") }))
-		require.Empty(t, r.inputs)
-		require.Empty(t, r.outputs)
-		require.Empty(t, *r.routing.Load())
-	})
+	empty(t, packets)
+	require.True(t, p.SetPermission(&livekit.ParticipantPermission{CanSubscribe: true}))
+	require.Equal(t, [slotCount]string{"alice"}, receive(t, maps))
+	pushSynthetic(r, in, testPacket(1, 4, 'c'), 0)
+	require.Equal(t, byte('c'), receive(t, packets).Payload[3])
+	require.True(t, r.send(roomEvent{kind: evLeave, participant: p}))
+	r.sendMap(p)
+	pushSynthetic(r, in, testPacket(1, 5, 'x'), 0)
+	require.Empty(t, *r.routing.Load())
+	empty(t, packets)
+	slotMapEmpty(t, p, maps)
 }

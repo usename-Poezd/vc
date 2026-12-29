@@ -15,26 +15,62 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/livekit-server/pkg/config"
 	"github.com/livekit/livekit-server/pkg/routing/routingfakes"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/rtc/types/typesfakes"
 	"github.com/livekit/livekit-server/pkg/sfu"
+	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/datachannel"
 	"github.com/livekit/livekit-server/pkg/sfu/sfufakes"
 	sfutestutils "github.com/livekit/livekit-server/pkg/sfu/testutils"
 	"github.com/livekit/livekit-server/pkg/testutils/vnettest"
 	"github.com/livekit/mediatransportutil/pkg/codec"
+	"github.com/livekit/mediatransportutil/pkg/rtcconfig"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/logger"
+	"github.com/livekit/protocol/observability/roomobs"
+	"github.com/livekit/protocol/utils"
+	"github.com/livekit/protocol/utils/guid"
 )
 
 func slotParticipant(t *testing.T, id livekit.ParticipantIdentity, canSubscribe bool) *ParticipantImpl {
 	t.Helper()
-	p := newParticipantForTestWithOpts(id, &participantOpts{
-		permissions:     &livekit.ParticipantPermission{CanSubscribe: canSubscribe},
-		protocolVersion: types.CurrentProtocol,
-		clientInfo:      &livekit.ClientInfo{Sdk: livekit.ClientInfo_JS, Version: "2.15.2"},
+	// Use a real ParticipantImpl on Pion's virtual network, not host ICE
+	// interface discovery (which also makes the tests portable in CI).
+	hosts := vnettest.NewHosts(t)
+	conf := config.DefaultConfig
+	settings := vnettest.NewSettingEngine(hosts.OfferNet)
+	settings.DisableActiveTCP(true)
+	rtcConf := &WebRTCConfig{
+		WebRTCConfig: rtcconfig.WebRTCConfig{SettingEngine: settings},
+		Receiver:     ReceiverConfig{PacketBufferSizeVideo: 500, PacketBufferSizeAudio: 500},
+		Publisher:    getPublisherConfig(false, conf.RTC.FlexFEC),
+		Subscriber:   getSubscriberConfig(conf.RTC.CongestionControl.UseSendSideBWEInterceptor || conf.RTC.CongestionControl.UseSendSideBWE, conf.RTC.FlexFEC),
+	}
+	rtcConf.SetBufferFactory(buffer.NewFactoryOfBufferFactory(500, 200).CreateBufferFactory())
+	grants := &auth.ClaimGrants{Video: &auth.VideoGrant{}}
+	grants.Video.SetCanSubscribe(canSubscribe)
+	codecs := make([]*livekit.Codec, 0, len(conf.Room.EnabledCodecs))
+	for _, c := range conf.Room.EnabledCodecs {
+		codecs = append(codecs, &livekit.Codec{Mime: c.Mime, FmtpLine: c.FmtpLine})
+	}
+	sid := livekit.ParticipantID(guid.New(utils.ParticipantPrefix))
+	p, err := NewParticipant(ParticipantParams{
+		SID: sid, Identity: id, Config: rtcConf, Sink: &routingfakes.FakeMessageSink{},
+		ProtocolVersion: types.CurrentProtocol, SessionStartTime: time.Now(), PLIThrottleConfig: conf.RTC.PLIThrottle,
+		Grants: grants, PublishEnabledCodecs: codecs, SubscribeEnabledCodecs: codecs,
+		ClientInfo: ClientInfo{ClientInfo: &livekit.ClientInfo{Sdk: livekit.ClientInfo_JS, Version: "2.15.2"}},
+		Logger:     LoggerWithParticipant(logger.GetLogger(), id, sid, false),
+		Reporter:   roomobs.NewNoopParticipantSessionReporter(), TelemetryListener: &typesfakes.FakeParticipantTelemetryListener{},
+		VersionGenerator: utils.NewDefaultTimedVersionGenerator(), ParticipantListener: &typesfakes.FakeLocalParticipantListener{},
+		ParticipantHelper: &typesfakes.FakeLocalParticipantHelper{},
 	})
+	require.NoError(t, err)
+	p.updateState(livekit.ParticipantInfo_ACTIVE)
+
 	t.Cleanup(func() {
 		_ = p.Close(true, types.ParticipantCloseReasonClientRequestLeave, false)
 		<-p.CloseDone()
@@ -141,10 +177,10 @@ func slotMapEmpty(t *testing.T, p *ParticipantImpl, maps <-chan [slotCount]strin
 	require.Equal(t, [slotCount]string{"test:barrier"}, receive(t, maps), "unexpected pending slot map")
 }
 
-func slotRoom(t *testing.T) (*Room, *room) {
+func slotRoom(t *testing.T, authors ...string) (*Room, *room) {
 	t.Helper()
 	rm := newRoomWithParticipants(t, testRoomOpts{})
-	r := newRoomState(0)
+	r := testRoom(t, authors...)
 	rm.slots = r
 	return rm, r
 }
@@ -199,13 +235,13 @@ func TestAudioSlotJoin(t *testing.T) {
 			if !tc.slots {
 				require.Empty(t, response.OtherParticipants)
 				require.NotContains(t, r.outputs, p)
-				require.Nil(t, r.subscriber(p))
+				require.False(t, r.subscriber(p))
 				require.Empty(t, p.TransportManager.subscriber.pc.GetSenders())
 				return
 			}
 
-			require.Same(t, p, r.subscriber(p))
-			require.Nil(t, (*room)(nil).subscriber(p))
+			require.True(t, r.subscriber(p))
+			require.False(t, (*room)(nil).subscriber(p))
 			require.Len(t, response.OtherParticipants, 1)
 			publisher := response.OtherParticipants[0]
 			require.Same(t, r.publisher, publisher)
@@ -274,18 +310,16 @@ func (slotVideoCapture) CodecParameters() []webrtc.RTPCodecParameters {
 }
 
 func TestAudioSlotJoinWithoutAutoSubscribe(t *testing.T) {
-	rm, r := slotRoom(t)
+	rm, r := slotRoom(t, "alice")
 	p := slotParticipant(t, "bob", true)
 	joined := false
 	p.params.Sink.(*routingfakes.FakeMessageSink).WriteMessageCalls(func(msg proto.Message) error {
 		if response, ok := msg.(*livekit.SignalResponse); ok && response.GetJoin() != nil {
 			joined = true
 			complete := true
-			require.True(t, r.dispatch(func() {
-				for _, out := range r.outputs[p] {
-					complete = complete && out != nil
-				}
-			}))
+			for _, out := range r.outputs[p] {
+				complete = complete && out != nil
+			}
 			require.True(t, complete, "physical outputs must precede SendJoinResponse")
 			require.Contains(t, response.GetJoin().OtherParticipants, r.publisher)
 		}
@@ -294,15 +328,15 @@ func TestAudioSlotJoinWithoutAutoSubscribe(t *testing.T) {
 	joinSlotParticipant(t, rm, p)
 	require.True(t, joined)
 	require.False(t, rm.autoSubscribe(p))
-	require.Same(t, p, r.subscriber(p))
+	require.True(t, r.subscriber(p))
 	require.Empty(t, p.GetSubscribedTracks())
 
 	packets := make(chan rtp.Packet, 4)
 	bindSlot(t, r.outputs[p][0], 100, packets)
 	in := testInput(r, "alice")
-	r.processPacket(in, testPacket(1, 1, 'a'), 0)
-	r.update()
-	r.processPacket(in, testPacket(1, 2, 'a'), 0)
+	pushSynthetic(r, in, testPacket(1, 1, 'a'), 0)
+	waitRoutes(t, r, in)
+	pushSynthetic(r, in, testPacket(1, 2, 'a'), 0)
 	packet := receive(t, packets)
 	require.Equal(t, uint32(100), packet.SSRC)
 	require.Equal(t, uint8(109), packet.PayloadType)
@@ -316,14 +350,14 @@ func TestAudioSlotMapReadiness(t *testing.T) {
 			name = "reliable before ACTIVE"
 		}
 		t.Run(name, func(t *testing.T) {
-			rm, r := slotRoom(t)
+			rm, r := slotRoom(t, "alice", "carol")
 			p := slotParticipant(t, "bob", true)
 			maps := slotMaps(t, p)
 			p.state.Store(livekit.ParticipantInfo_JOINED)
 			joinSlotParticipant(t, rm, p)
 			alice, carol := testInput(r, "alice"), testInput(r, "carol")
-			r.processPacket(alice, testPacket(1, 1, 'a'), 0)
-			r.update()
+			pushSynthetic(r, alice, testPacket(1, 1, 'a'), 0)
+			waitRoutes(t, r, alice)
 			r.sendMap(p)
 			slotMapEmpty(t, p, maps)
 			if reliableFirst {
@@ -339,9 +373,9 @@ func TestAudioSlotMapReadiness(t *testing.T) {
 			require.Zero(t, queued, "slot maps must not enter the joining replay queue")
 
 			// После второго события готовности отправляется только актуальная карта.
-			r.dispatch(func() { r.removeInput(alice) })
-			r.processPacket(carol, testPacket(2, 1, 'c'), 0)
-			r.update()
+			r.send(roomEvent{kind: evRemoveInput, input: alice})
+			pushSynthetic(r, carol, testPacket(2, 1, 'c'), 0)
+			waitRoutes(t, r, carol)
 			slotMapEmpty(t, p, maps)
 			routes := r.routing.Load()
 			if reliableFirst {
@@ -358,7 +392,7 @@ func TestAudioSlotMapReadiness(t *testing.T) {
 }
 
 func TestAudioSlotResumePreservesSIDAndOutputs(t *testing.T) {
-	rm, r := slotRoom(t)
+	rm, r := slotRoom(t, "alice")
 	p := slotParticipant(t, "bob", true)
 	maps := slotMaps(t, p)
 	p.setListener(rm.LocalParticipantListener())
@@ -366,15 +400,15 @@ func TestAudioSlotResumePreservesSIDAndOutputs(t *testing.T) {
 	p.onPrimaryTransportFullyEstablished()
 	require.Equal(t, [slotCount]string{}, receive(t, maps))
 	alice := testInput(r, "alice")
-	r.processPacket(alice, testPacket(1, 1, 'a'), 0)
-	r.update()
+	pushSynthetic(r, alice, testPacket(1, 1, 'a'), 0)
+	waitRoutes(t, r, alice)
 	require.Equal(t, [slotCount]string{"alice"}, receive(t, maps))
 	before, routes := r.outputs[p], r.routing.Load()
 	publisher := proto.CloneOf(r.publisher)
 	senders := p.TransportManager.subscriber.pc.GetSenders()
 	packets := make(chan rtp.Packet, 4)
 	bindSlot(t, before[0], 100, packets)
-	r.processPacket(alice, testPacket(1, 2, 'a'), 0)
+	pushSynthetic(r, alice, testPacket(1, 2, 'a'), 0)
 	first := receive(t, packets)
 
 	sink := &routingfakes.FakeMessageSink{}
@@ -400,7 +434,7 @@ func TestAudioSlotResumePreservesSIDAndOutputs(t *testing.T) {
 		}
 	}
 	require.True(t, foundPublisher, "resume must advertise the same virtual publisher and track SIDs")
-	r.processPacket(alice, testPacket(1, 3, 'b'), 0)
+	pushSynthetic(r, alice, testPacket(1, 3, 'b'), 0)
 	second := receive(t, packets)
 	require.Equal(t, first.SSRC, second.SSRC)
 	require.Equal(t, first.SequenceNumber+1, second.SequenceNumber)
@@ -408,7 +442,7 @@ func TestAudioSlotResumePreservesSIDAndOutputs(t *testing.T) {
 }
 
 func TestAudioSlotSharedPublisherAndIndependentBindings(t *testing.T) {
-	r := testRoom(t)
+	r := testRoom(t, "alice", "bob")
 	alice, bob := slotParticipant(t, "alice", true), slotParticipant(t, "bob", true)
 	aliceResponse, bobResponse := &livekit.JoinResponse{}, &livekit.JoinResponse{}
 	require.NoError(t, r.join(alice, aliceResponse))
@@ -436,22 +470,22 @@ func TestAudioSlotSharedPublisherAndIndependentBindings(t *testing.T) {
 		bindSlot(t, b, webrtc.SSRC(200+i), bobOut)
 	}
 	a, b := testInput(r, "alice"), testInput(r, "bob")
-	r.processPacket(a, testPacket(1, 1, 'a'), 0)
-	r.processPacket(b, testPacket(2, 1, 'b'), 0)
-	r.update()
-	r.processPacket(a, testPacket(1, 2, 'a'), 0)
+	pushSynthetic(r, a, testPacket(1, 1, 'a'), 0)
+	pushSynthetic(r, b, testPacket(2, 1, 'b'), 0)
+	waitRoutes(t, r, a, b)
+	pushSynthetic(r, a, testPacket(1, 2, 'a'), 0)
 	bobFirst := receive(t, bobOut)
 	require.Equal(t, uint32(200), bobFirst.SSRC)
 	require.Equal(t, []byte{0xf8, 1, 2, 'a'}, bobFirst.Payload)
 	empty(t, aliceOut)
-	r.processPacket(b, testPacket(2, 2, 'b'), 0)
+	pushSynthetic(r, b, testPacket(2, 2, 'b'), 0)
 	aliceFirst := receive(t, aliceOut)
 	require.Equal(t, uint32(101), aliceFirst.SSRC)
 	require.Equal(t, []byte{0xf8, 1, 2, 'b'}, aliceFirst.Payload)
 	require.Equal(t, bobFirst.SequenceNumber, aliceFirst.SequenceNumber)
 	require.Equal(t, uint8(109), aliceFirst.PayloadType)
 	empty(t, bobOut)
-	r.processPacket(a, testPacket(1, 3, 'c'), 0)
+	pushSynthetic(r, a, testPacket(1, 3, 'c'), 0)
 	bobSecond := receive(t, bobOut)
 	require.Equal(t, bobFirst.SequenceNumber+1, bobSecond.SequenceNumber)
 	require.Equal(t, bobFirst.Timestamp+960, bobSecond.Timestamp)
@@ -466,26 +500,26 @@ func TestAudioSlotLeaveRejoin(t *testing.T) {
 			name = "participant close"
 		}
 		t.Run(name, func(t *testing.T) {
-			r := testRoom(t)
+			r := testRoom(t, "alice")
 			old := slotParticipant(t, "bob", true)
 			require.NoError(t, r.join(old, &livekit.JoinResponse{}))
 			oldTracks := r.outputs[old]
 			oldPackets := make(chan rtp.Packet, 8)
 			bindSlot(t, oldTracks[0], 100, oldPackets)
 			in := testInput(r, "alice")
-			r.processPacket(in, testPacket(1, 1, 'a'), 0)
-			r.update()
-			r.processPacket(in, testPacket(1, 2, 'a'), 0)
+			pushSynthetic(r, in, testPacket(1, 1, 'a'), 0)
+			waitRoutes(t, r, in)
+			pushSynthetic(r, in, testPacket(1, 2, 'a'), 0)
 			require.Equal(t, uint32(100), receive(t, oldPackets).SSRC)
 			if closeParticipant {
 				require.NoError(t, old.Close(true, types.ParticipantCloseReasonClientRequestLeave, false))
 				<-old.CloseDone()
 			} else {
-				r.leave(old)
+				r.send(roomEvent{kind: evLeave, participant: old})
 			}
-			require.Nil(t, r.subscriber(old))
+			require.False(t, r.subscriber(old))
 			require.NotContains(t, r.outputs, old)
-			r.processPacket(in, testPacket(1, 3, 'b'), 0)
+			pushSynthetic(r, in, testPacket(1, 3, 'b'), 0)
 			empty(t, oldPackets)
 
 			current := slotParticipant(t, "bob", true)
@@ -498,10 +532,10 @@ func TestAudioSlotLeaveRejoin(t *testing.T) {
 			}
 			packets := make(chan rtp.Packet, 4)
 			bindSlot(t, r.outputs[current][0], 200, packets)
-			r.leave(old)
+			r.send(roomEvent{kind: evLeave, participant: old})
 			r.sendMap(old)
-			require.Same(t, current, r.subscriber(current))
-			r.processPacket(in, testPacket(1, 4, 'c'), 0)
+			require.True(t, r.subscriber(current))
+			pushSynthetic(r, in, testPacket(1, 4, 'c'), 0)
 			require.Equal(t, uint32(200), receive(t, packets).SSRC)
 			empty(t, oldPackets)
 		})
@@ -522,7 +556,7 @@ func (b slotVideoBinding) AddOnBind(onBind func(error)) {
 }
 
 func TestAudioSlotSubscriptionsAndSettingsKeepVideo(t *testing.T) {
-	rm, r := slotRoom(t)
+	rm, r := slotRoom(t, "alice", "carol")
 	pub, p := slotParticipant(t, "publisher", false), slotParticipant(t, "bob", true)
 	joinSlotParticipant(t, rm, pub)
 	joinSlotParticipant(t, rm, p)
@@ -563,15 +597,15 @@ func TestAudioSlotSubscriptionsAndSettingsKeepVideo(t *testing.T) {
 		bindSlot(t, out, webrtc.SSRC(100+i), packets)
 	}
 	alice, carol := testInput(r, "alice"), testInput(r, "carol")
-	r.processPacket(alice, testPacket(1, 1, 'a'), 0)
-	r.processPacket(carol, testPacket(2, 1, 'c'), 0)
-	r.update()
+	pushSynthetic(r, alice, testPacket(1, 1, 'a'), 0)
+	pushSynthetic(r, carol, testPacket(2, 1, 'c'), 0)
+	waitRoutes(t, r, alice, carol)
 	sequence := uint64(1)
 	checkAudio := func() {
 		t.Helper()
 		sequence++
-		r.processPacket(alice, testPacket(1, sequence, 'a'), 0)
-		r.processPacket(carol, testPacket(2, sequence, 'c'), 0)
+		pushSynthetic(r, alice, testPacket(1, sequence, 'a'), 0)
+		pushSynthetic(r, carol, testPacket(2, sequence, 'c'), 0)
 		for i, tag := range []byte{'a', 'c'} {
 			pkt := receive(t, packets)
 			require.Equal(t, uint32(100+i), pkt.SSRC)
@@ -680,4 +714,35 @@ func TestAudioSlotSubscriptionsAndSettingsKeepVideo(t *testing.T) {
 	signalSettings(false)
 	checkVideo(waitVideo(false))
 	checkAudio()
+}
+
+// No two-second heartbeat: an unchanged Top sends no maps, even while RTP
+// continues. An explicit resume/ready event may resend the current snapshot.
+func TestAudioSlotMapNoHeartbeat(t *testing.T) {
+	r := testRoom(t, "alice")
+	p := slotParticipant(t, "bob", true)
+	maps := slotMaps(t, p)
+	p.onPrimaryTransportFullyEstablished()
+	require.NoError(t, r.join(p, &livekit.JoinResponse{}))
+	require.Equal(t, [slotCount]string{}, receive(t, maps))
+	in := testInput(r, "alice")
+	pushSynthetic(r, in, testPacket(1, 1, 'a'), 0)
+	require.Equal(t, [slotCount]string{"alice"}, receive(t, maps))
+	ticker := time.NewTicker(routeInterval)
+	defer ticker.Stop()
+	deadline := time.NewTimer(2200 * time.Millisecond)
+	defer deadline.Stop()
+	seq := uint64(2)
+	for {
+		select {
+		case <-ticker.C:
+			pushSynthetic(r, in, testPacket(1, seq, 'a'), 0)
+			seq++
+		case <-deadline.C:
+			slotMapEmpty(t, p, maps)
+			r.sendMap(p)
+			require.Equal(t, [slotCount]string{"alice"}, receive(t, maps))
+			return
+		}
+	}
 }

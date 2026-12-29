@@ -108,9 +108,7 @@ func slotInputListener(t *testing.T, r *room) (*ParticipantImpl, <-chan rtp.Pack
 
 func slotCurrentInput(t *testing.T, r *room, author string) *input {
 	t.Helper()
-	var in *input
-	require.True(t, r.dispatch(func() { in = r.inputs[author] }))
-	return in
+	return r.inputs[author]
 }
 
 type slotInputSpeech struct {
@@ -164,7 +162,7 @@ func TestAudioSlotInputArrivalLateAndInvalidPackets(t *testing.T) {
 	require.Equal(t, at, in.voice.lastPacket)
 }
 
-func TestAudioSlotVoiceAttackReleaseHoldAndReset(t *testing.T) {
+func TestAudioSlotVoiceAttackReleaseHold(t *testing.T) {
 	var in input
 	at := time.Unix(50, 0)
 	accept := func(dt time.Duration, level byte, payload []byte) {
@@ -192,16 +190,9 @@ func TestAudioSlotVoiceAttackReleaseHoldAndReset(t *testing.T) {
 	require.Equal(t, float64(62), in.voice.score)
 	require.Equal(t, 6, in.voice.priority)
 	require.Equal(t, at, in.voice.waitSince)
-	in.voice.reset()
-	require.True(t, in.voice.onset.IsZero())
-	require.True(t, in.voice.lastVoice.IsZero())
-	require.True(t, in.voice.lastPacket.IsZero())
-	require.Zero(t, in.voice.score)
-	require.Equal(t, 6, in.voice.priority)
-	require.Equal(t, at, in.voice.waitSince)
 
 	accept(time.Second, 66, voice)
-	require.True(t, in.voice.lastVoice.IsZero(), "above the dBov threshold is not speech")
+	require.Equal(t, at.Add(40*time.Millisecond+speechHold), in.voice.lastVoice, "above the dBov threshold does not refresh speech")
 	accept(time.Second+20*time.Millisecond, 0x80|65, voice)
 	require.Equal(t, float64(62), in.voice.score, "the V bit does not suppress audible Opus")
 }
@@ -217,7 +208,7 @@ func TestAudioSlotReceiverLateDuplicateAndNextSplice(t *testing.T) {
 	pub.packet(t, 100, 'a')
 	first := receive(t, seen)
 	require.False(t, first.late)
-	r.update()
+	waitRoutes(t, r, in)
 
 	pub.packet(t, 101, 'b')
 	got := receive(t, packets)
@@ -270,7 +261,7 @@ func TestAudioSlotReceiverLateDuplicateAndNextSplice(t *testing.T) {
 	nextSeen, _ := observeSlotInputTap(t, next.receiver)
 	next.packet(t, 10, 'f')
 	receive(t, nextSeen)
-	r.update()
+	waitRoutes(t, r, slotCurrentInput(t, r, "carl"))
 	next.packet(t, 11, 'g')
 	got = receive(t, packets)
 	splice := receive(t, nextSeen)
@@ -301,14 +292,12 @@ func TestAudioSlotReceiverRestartWaitsForTapAndFlushesQueuedPackets(t *testing.T
 	seen, _ := observeSlotInputTap(t, pub.receiver)
 	pub.packet(t, 5000, 'a')
 	first := receive(t, seen)
-	r.update()
+	waitRoutes(t, r, slotCurrentInput(t, r, "alice"))
 	pub.packet(t, 5001, 'b')
 	before := receive(t, packets)
 	receive(t, seen)
 	in := slotCurrentInput(t, r, "alice")
-	var priority int
-	r.dispatch(func() { priority = in.voice.priority })
-	require.Positive(t, priority)
+	require.NotEmpty(t, (*r.routing.Load())[in])
 
 	// Канал отмечает завершение фазы 3 настоящего перезапуска.
 	marked := make(chan struct{}, 1)
@@ -356,9 +345,7 @@ func TestAudioSlotReceiverRestartWaitsForTapAndFlushesQueuedPackets(t *testing.T
 	require.Equal(t, last.SequenceNumber+1, after.SequenceNumber)
 	require.Greater(t, after.Timestamp, last.Timestamp)
 	require.True(t, after.Marker)
-	var afterPriority int
-	r.dispatch(func() { afterPriority = in.voice.priority })
-	require.Equal(t, priority, afterPriority)
+	require.NotEmpty(t, (*r.routing.Load())[in])
 	require.Same(t, in, slotCurrentInput(t, r, "alice"))
 	empty(t, packets)
 	empty(t, seen)
@@ -375,7 +362,7 @@ func TestAudioSlotBridgeRepublish(t *testing.T) {
 	require.Same(t, old.track, oldInput.track)
 	old.packet(t, 100, 'a')
 	receive(t, oldSeen)
-	r.update()
+	waitRoutes(t, r, oldInput)
 	old.packet(t, 101, 'b')
 	before := receive(t, packets)
 	receive(t, oldSeen)
@@ -401,7 +388,7 @@ func TestAudioSlotBridgeRepublish(t *testing.T) {
 	require.Same(t, currentInput, slotCurrentInput(t, r, "alice"))
 	current.packet(t, 1, 'c')
 	receive(t, currentSeen)
-	r.update()
+	waitRoutes(t, r, currentInput)
 	current.packet(t, 2, 'd')
 	after := receive(t, packets)
 	receive(t, currentSeen)
@@ -429,9 +416,7 @@ func TestAudioSlotBridgeRepublish(t *testing.T) {
 	current.track.Close(false)
 	require.Nil(t, current.receiver.AudioTap.Load())
 	require.Nil(t, slotCurrentInput(t, r, "alice"))
-	var slots [slotCount + 1]*input
-	r.dispatch(func() { slots = r.slots })
-	require.Equal(t, [slotCount + 1]*input{}, slots)
+	require.Empty(t, *r.routing.Load())
 	require.Empty(t, *r.routing.Load())
 	empty(t, packets)
 }
@@ -484,14 +469,12 @@ func TestAudioSlotLocalPublicationWinsBridge(t *testing.T) {
 			seen, _ := observeSlotInputTap(t, localPub.receiver)
 			localPub.packet(t, 1, 'a')
 			receive(t, seen)
-			r.update()
+			waitRoutes(t, r, in)
 			localPub.packet(t, 2, 'l')
 			got := receive(t, packets)
 			receive(t, seen)
 			require.Equal(t, byte('l'), got.Payload[3])
-			var source *input
-			r.dispatch(func() { source = r.source(0, "bob") })
-			require.Same(t, in, source)
+			require.NotEmpty(t, (*r.routing.Load())[in])
 		})
 	}
 }
@@ -505,7 +488,7 @@ func TestAudioSlotMuteRequiresFreshSpeech(t *testing.T) {
 	in := slotCurrentInput(t, r, "alice")
 	pub.packet(t, 1, 'a')
 	receive(t, seen)
-	r.update()
+	waitRoutes(t, r, in)
 	pub.packet(t, 2, 'b')
 	before := receive(t, packets)
 	receive(t, seen)
@@ -515,23 +498,18 @@ func TestAudioSlotMuteRequiresFreshSpeech(t *testing.T) {
 	r.publish(alice, pub.track)
 	pub.packet(t, 3, 'm')
 	receive(t, seen)
-	r.update()
 	require.Equal(t, slotInputSpeech{}, slotSpeech(in))
 	empty(t, packets)
-	var slots [slotCount + 1]*input
-	r.dispatch(func() { slots = r.slots })
-	require.Equal(t, [slotCount + 1]*input{}, slots)
+	require.Empty(t, *r.routing.Load())
 
 	pub.track.SetMuted(false)
 	r.publish(alice, pub.track)
-	r.update()
 	require.Same(t, tap, pub.receiver.AudioTap.Load())
 	require.Same(t, in, slotCurrentInput(t, r, "alice"))
-	r.dispatch(func() { slots = r.slots })
-	require.Equal(t, [slotCount + 1]*input{}, slots)
+	require.Empty(t, *r.routing.Load())
 	pub.packet(t, 4, 'c')
 	receive(t, seen)
-	r.update()
+	waitRoutes(t, r, in)
 	pub.packet(t, 5, 'u')
 	after := receive(t, packets)
 	receive(t, seen)
@@ -554,7 +532,7 @@ func TestAudioSlotMuteSerializesInflightScoring(t *testing.T) {
 	pub.track.SetMuted(true)
 	reset := make(chan struct{}, 1)
 	go func() {
-		in.voice.reset()
+		r.publish(alice, pub.track)
 		reset <- struct{}{}
 	}()
 	in.voice.mu.Unlock()
@@ -566,45 +544,41 @@ func TestAudioSlotMuteSerializesInflightScoring(t *testing.T) {
 func TestAudioSlotConcurrentVoiceScoringAndReset(t *testing.T) {
 	r := testRoom(t)
 	_, packets := slotInputListener(t, r)
-	alice, carol := testInput(r, "alice"), testInput(r, "carol")
-	at := time.Now()
+	alice := slotParticipant(t, "alice", true)
+	pub := newSlotInputPublication(t, r, alice, addRecvonlyAudioTransceiver(t, alice).Receiver(), "TR_concurrent", "mic")
+	in := slotCurrentInput(t, r, "alice")
 	start := make(chan struct{})
 	var writers sync.WaitGroup
-	for n, in := range []*input{alice, carol} {
-		writers.Go(func() {
-			<-start
-			for i := range 256 {
-				pkt := testPacket(uint64(n+1), uint64(i+1), byte(n))
-				pkt.Arrival = at.Add(time.Duration(i) * time.Microsecond).UnixNano()
-				in.accept(pkt, 0)
-			}
-		})
-	}
 	writers.Go(func() {
 		<-start
-		for range 256 {
-			alice.voice.reset()
-			carol.voice.reset()
+		for i := range 256 {
+			in.accept(testPacket(1, uint64(i+1), 'a'), 0)
+		}
+	})
+	writers.Go(func() {
+		<-start
+		for range 64 {
+			pub.track.SetMuted(true)
+			r.publish(alice, pub.track)
+			pub.track.SetMuted(false)
+			r.publish(alice, pub.track)
 		}
 	})
 	close(start)
-	for range 256 {
-		r.dispatch(func() { r.rebuild(at.Add(time.Millisecond)) })
-	}
 	writers.Wait()
-
-	// После параллельной оценки голоса и сброса новая речь доходит до выходного трека.
-	alice.voice.reset()
-	carol.voice.reset()
-	r.dispatch(func() { r.rebuild(at.Add(2 * time.Millisecond)) })
-	pkt := testPacket(1, 300, 'a')
-	pkt.Arrival = at.Add(2 * time.Millisecond).UnixNano()
-	r.processPacket(alice, pkt, 0)
-	r.dispatch(func() { r.rebuild(time.Unix(0, pkt.Arrival)) })
-	pkt = testPacket(1, 301, 'z')
-	pkt.Arrival = at.Add(3 * time.Millisecond).UnixNano()
-	r.processPacket(alice, pkt, 0)
+	pub.track.SetMuted(true)
+	r.publish(alice, pub.track)
+	require.Equal(t, slotInputSpeech{}, slotSpeech(in))
+	require.Empty(t, *r.routing.Load())
+	pub.track.SetMuted(false)
+	r.publish(alice, pub.track)
+	seen, _ := observeSlotInputTap(t, pub.receiver)
+	pub.packet(t, 300, 'a')
+	receive(t, seen)
+	waitRoutes(t, r, in)
+	pub.packet(t, 301, 'z')
 	require.Equal(t, byte('z'), receive(t, packets).Payload[3])
+	receive(t, seen)
 	empty(t, packets)
 }
 
@@ -636,4 +610,27 @@ func TestOpusFramingPaddingAndEmptyFrames(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Canonical author identity comes from a trusted Bridge track name, not
+// the Bridge's own identity. The real receiver must never deliver self-audio.
+func TestAudioSlotBridgeNeverDeliversOwnMic(t *testing.T) {
+	r := testRoom(t)
+	_, bobPackets := slotInputListener(t, r)
+	alice := slotParticipant(t, "alice", true)
+	require.NoError(t, r.join(alice, &livekit.JoinResponse{}))
+	alicePackets := make(chan rtp.Packet, 8)
+	for i, out := range r.outputs[alice] {
+		bindSlot(t, out, webrtc.SSRC(200+i), alicePackets)
+	}
+	bridge := slotParticipant(t, "bridge:remote", true)
+	pub := newSlotInputPublication(t, r, bridge, addRecvonlyAudioTransceiver(t, bridge).Receiver(), "TR_alice", "alice")
+	seen, _ := observeSlotInputTap(t, pub.receiver)
+	pub.packet(t, 100, 'a')
+	receive(t, seen)
+	waitRoutes(t, r, slotCurrentInput(t, r, "alice"))
+	pub.packet(t, 101, 'b')
+	require.Equal(t, byte('b'), receive(t, bobPackets).Payload[3])
+	receive(t, seen)
+	empty(t, alicePackets)
 }

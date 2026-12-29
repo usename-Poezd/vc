@@ -20,8 +20,10 @@ import (
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/livekit-server/pkg/sfu/bwe"
 	"github.com/livekit/livekit-server/pkg/sfu/pacer"
+	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
 	"github.com/livekit/livekit-server/pkg/sfu/sfufakes"
 	"github.com/livekit/livekit-server/pkg/sfu/testutils"
+	"github.com/livekit/livekit-server/pkg/testutils/vnettest"
 	util "github.com/livekit/mediatransportutil"
 	"github.com/livekit/mediatransportutil/pkg/codec"
 	"github.com/livekit/protocol/livekit"
@@ -42,14 +44,42 @@ func outputPacket(stream, seq, ts uint64, at int64, late bool, tag byte) *buffer
 
 func newTestOutput(t *testing.T, id string) *output {
 	t.Helper()
-	out, err := newSlotOutput(id, "audio:slots", logger.GetLogger())
+	track, err := webrtc.NewTrackLocalStaticRTP(webrtc.RTPCodecCapability{
+		MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2,
+	}, id, "audio:slots")
 	require.NoError(t, err)
+	stats := rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, 512)
+	stats.SetLogger(logger.GetLogger())
+	stats.SetClockRate(48000)
+	out := &output{TrackLocalStaticRTP: track, stats: stats}
 	t.Cleanup(out.stats.Stop)
 	return out
 }
 
+// Use the production RTCP collection path instead of recreating senderReport.
+func newReportOutput(t *testing.T, id string) (*output, func() *rtcp.SenderReport) {
+	t.Helper()
+	out := newTestOutput(t, id)
+	pc, _ := slotReportPC(t)
+	sender, err := pc.AddTrack(out)
+	require.NoError(t, err)
+	ssrc := uint32(sender.GetParameters().Encodings[0].SSRC)
+	tm := &TransportManager{subscriber: &PCTransport{pc: pc}}
+	return out, func() *rtcp.SenderReport {
+		reports, _ := tm.slotReports()
+		for _, report := range reports {
+			if sr, ok := report.(*rtcp.SenderReport); ok && sr.SSRC == ssrc {
+				return sr
+			}
+		}
+		return nil
+	}
+}
+
 func TestAudioSlotTimelineSegments(t *testing.T) {
-	var clock timeline
+	out := newTestOutput(t, "timeline")
+	wire := make(chan rtp.Packet, 1)
+	bindSlot(t, out, 100, wire)
 	base := time.Now().Add(-time.Second).UnixNano()
 	cases := []struct {
 		name            string
@@ -90,25 +120,26 @@ func TestAudioSlotTimelineSegments(t *testing.T) {
 			pkt := outputPacket(tc.stream, tc.seq, tc.ts, base+int64(tc.at), tc.late, 'a')
 			pkt.Packet.Marker = tc.marker
 			original := pkt.Packet.Clone()
-			var media rtp.Packet
-			seq, ts, ok := clock.rewrite(pkt, tc.duration, &media)
-			require.Equal(t, tc.ok, ok)
+			out.forward(pkt, tc.duration)
 			require.Equal(t, original, pkt.Packet)
-			if !ok {
+			if !tc.ok {
+				empty(t, wire)
 				return
 			}
-			require.Equal(t, tc.wantSeq, seq)
-			require.Equal(t, tc.wantTS, ts)
-			require.Equal(t, uint16(seq), media.SequenceNumber)
-			require.Equal(t, uint32(ts), media.Timestamp)
+			media := receive(t, wire)
+			require.Equal(t, uint16(tc.wantSeq), media.SequenceNumber)
+			require.Equal(t, uint32(tc.wantTS), media.Timestamp)
 			require.Equal(t, tc.wantMarker, media.Marker)
-			require.True(t, &media.Payload[0] == &pkt.Packet.Payload[0], "payload must be borrowed")
+			require.Equal(t, pkt.Packet.Payload, media.Payload)
+
 		})
 	}
 }
 
 func TestAudioSlotTimelineWrap(t *testing.T) {
-	var clock timeline
+	out := newTestOutput(t, "timeline")
+	wire := make(chan rtp.Packet, 1)
+	bindSlot(t, out, 100, wire)
 	base := time.Now().UnixNano()
 	cases := []struct {
 		stream, seq, ts uint64
@@ -124,13 +155,11 @@ func TestAudioSlotTimelineWrap(t *testing.T) {
 		{1, 100 + 65537, 1000 + (1 << 32) + 960, false, 65539, (1 << 32) + 2880},
 	}
 	for _, tc := range cases {
-		var media rtp.Packet
-		seq, ts, ok := clock.rewrite(outputPacket(tc.stream, tc.seq, tc.ts, base, tc.late, 'a'), 960, &media)
-		require.True(t, ok)
-		require.Equal(t, tc.wantSeq, seq)
-		require.Equal(t, tc.wantTS, ts)
+		out.forward(outputPacket(tc.stream, tc.seq, tc.ts, base, tc.late, 'a'), 960)
+		media := receive(t, wire)
 		require.Equal(t, uint16(tc.wantSeq), media.SequenceNumber)
 		require.Equal(t, uint32(tc.wantTS), media.Timestamp)
+
 	}
 }
 
@@ -149,7 +178,7 @@ func (c slotWriteProbe) WriteRTP(h *rtp.Header, payload []byte) (int, error) {
 }
 
 func TestAudioSlotOutputSerializesBlockedSends(t *testing.T) {
-	out := newTestOutput(t, "blocked")
+	out, senderReport := newReportOutput(t, "blocked")
 	wire := make(chan rtp.Packet, 2)
 	entered := make(chan rtp.Packet, 2)
 	release := make(chan struct{})
@@ -180,7 +209,7 @@ func TestAudioSlotOutputSerializesBlockedSends(t *testing.T) {
 	<-secondStarted
 	reports := make(chan *rtcp.SenderReport, 1)
 	reportStarted := make(chan struct{})
-	go func() { close(reportStarted); reports <- out.senderReport(100) }()
+	go func() { close(reportStarted); reports <- senderReport() }()
 	<-reportStarted
 
 	neighbor := newTestOutput(t, "neighbor")
@@ -213,7 +242,7 @@ func TestAudioSlotOutputSerializesBlockedSends(t *testing.T) {
 }
 
 func TestAudioSlotOutputConcurrentSources(t *testing.T) {
-	out := newTestOutput(t, "concurrent")
+	out, senderReport := newReportOutput(t, "concurrent")
 	const count = 32
 	wire := make(chan rtp.Packet, count)
 	bindSlot(t, out, 100, wire)
@@ -237,7 +266,7 @@ func TestAudioSlotOutputConcurrentSources(t *testing.T) {
 		require.False(t, seen[pkt.Payload[3]])
 		seen[pkt.Payload[3]] = true
 	}
-	report := out.senderReport(100)
+	report := senderReport()
 	require.NotNil(t, report)
 	require.Equal(t, uint32(count), report.PacketCount)
 	assertSlotReportClock(t, report, (count-1)*960, at)
@@ -254,20 +283,20 @@ func (c slotFailCapture) WriteRTP(h *rtp.Header, payload []byte) (int, error) {
 }
 
 func TestAudioSlotOutputWriteErrorsKeepClock(t *testing.T) {
-	out := newTestOutput(t, "errors")
+	out, senderReport := newReportOutput(t, "errors")
 	wire := make(chan rtp.Packet, 4)
 	_, err := out.Bind(slotFailCapture{slotCapture{ssrc: 111, out: wire}})
 	require.NoError(t, err)
 	base := time.Now().Add(-time.Second).UnixNano()
 	out.forward(outputPacket(1, 500, 10000, base, false, 'x'), 960)
-	require.Nil(t, out.senderReport(111), "failed first write must not initialize sender stats")
+	require.Nil(t, senderReport(), "failed first write must not initialize sender stats")
 	out.forward(outputPacket(2, 1, 1, base+int64(5*time.Millisecond), false, 'a'), 960)
 	pkt := receive(t, wire)
 	require.Equal(t, uint16(1), pkt.SequenceNumber)
 	require.Equal(t, uint32(960), pkt.Timestamp)
 	require.True(t, pkt.Marker)
 	out.forward(outputPacket(2, 2, 961, base+int64(25*time.Millisecond), false, 'x'), 960)
-	failedReport := out.senderReport(111)
+	failedReport := senderReport()
 	require.NotNil(t, failedReport)
 	require.Equal(t, uint32(1), failedReport.PacketCount)
 	assertSlotReportClock(t, failedReport, 1920, base+int64(25*time.Millisecond))
@@ -275,7 +304,7 @@ func TestAudioSlotOutputWriteErrorsKeepClock(t *testing.T) {
 	pkt = receive(t, wire)
 	require.Equal(t, uint16(3), pkt.SequenceNumber)
 	require.Equal(t, uint32(2880), pkt.Timestamp)
-	report := out.senderReport(111)
+	report := senderReport()
 	require.NotNil(t, report)
 	require.Equal(t, uint32(2), report.PacketCount)
 	require.Equal(t, uint32(2*(12+4)), report.OctetCount)
@@ -294,16 +323,14 @@ func assertSlotReportClock(t *testing.T, report *rtcp.SenderReport, ts uint64, a
 }
 
 func TestAudioSlotSenderReportAnchors(t *testing.T) {
-	require.Nil(t, slotSenderReport(nil, 100, 0, time.Now().UnixNano()))
-	out := newTestOutput(t, "reports")
-	require.Nil(t, out.senderReport(100))
-	require.Nil(t, slotSenderReport(out.stats, 100, 123, 0))
-	require.Nil(t, slotSenderReport(out.stats, 100, 123, time.Now().UnixNano()))
+
+	out, senderReport := newReportOutput(t, "reports")
+	require.Nil(t, senderReport())
 
 	// Pion учитывает успешные записи и без Bind.
 	base := time.Now().Add(-time.Second).UnixNano()
 	out.forward(outputPacket(1, 500, 10000, base, false, 'a'), 960)
-	report := out.senderReport(100)
+	report := senderReport()
 	require.NotNil(t, report)
 	require.Equal(t, uint32(1), report.PacketCount)
 	assertSlotReportClock(t, report, 0, base)
@@ -320,7 +347,7 @@ func TestAudioSlotSenderReportAnchors(t *testing.T) {
 	require.Equal(t, uint16(1), late.SequenceNumber)
 	require.Equal(t, uint32(960), late.Timestamp)
 	require.False(t, late.Marker)
-	report = out.senderReport(100)
+	report = senderReport()
 	require.NotNil(t, report)
 	require.Equal(t, uint32(3), report.PacketCount)
 	assertSlotReportClock(t, report, 1920, base+int64(40*time.Millisecond))
@@ -330,7 +357,7 @@ func TestAudioSlotSenderReportAnchors(t *testing.T) {
 	splice := receive(t, wire)
 	require.Equal(t, uint16(3), splice.SequenceNumber)
 	require.Equal(t, uint32(2880), splice.Timestamp, "late packet duration must not affect splice")
-	report = out.senderReport(100)
+	report = senderReport()
 	require.NotNil(t, report)
 	require.Equal(t, uint32(4), report.PacketCount)
 	assertSlotReportClock(t, report, 2880, base+int64(45*time.Millisecond))
@@ -343,16 +370,16 @@ func TestAudioSlotSenderReportAnchors(t *testing.T) {
 	resumed := receive(t, wire)
 	require.Equal(t, uint16(4), resumed.SequenceNumber)
 	require.Equal(t, uint32(3840), resumed.Timestamp)
-	require.Equal(t, uint32(5), out.senderReport(100).PacketCount)
+	require.Equal(t, uint32(5), senderReport().PacketCount)
 	require.Same(t, stats, out.stats)
 }
 
 func TestAudioSlotSenderReportWrap(t *testing.T) {
-	out := newTestOutput(t, "wrap")
+	out, senderReport := newReportOutput(t, "wrap")
 	base := time.Now().Add(-time.Second).UnixNano()
 	out.forward(outputPacket(1, 100, 1000, base, false, 'a'), 960)
 	out.forward(outputPacket(1, 101, 1000+(1<<32)-960, base+int64(time.Millisecond), false, 'b'), 960)
-	report := out.senderReport(55)
+	report := senderReport()
 	require.NotNil(t, report)
 	require.Equal(t, uint32(2), report.PacketCount)
 	assertSlotReportClock(t, report, (1<<32)-960, base+int64(time.Millisecond))
@@ -487,7 +514,8 @@ func slotReportPC(t *testing.T) (*webrtc.PeerConnection, <-chan []rtcp.Packet) {
 	capture := &slotReportInterceptor{batches: make(chan []rtcp.Packet, 2)}
 	registry := &interceptor.Registry{}
 	registry.Add(capture)
-	pc, err := webrtc.NewAPI(webrtc.WithInterceptorRegistry(registry)).NewPeerConnection(webrtc.Configuration{})
+	hosts := vnettest.NewHosts(t)
+	pc, err := webrtc.NewAPI(webrtc.WithInterceptorRegistry(registry), webrtc.WithSettingEngine(vnettest.NewSettingEngine(hosts.OfferNet))).NewPeerConnection(webrtc.Configuration{})
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, pc.Close()) })
 	return pc, capture.batches

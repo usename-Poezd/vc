@@ -2,11 +2,11 @@ package rtc
 
 import (
 	"fmt"
+	"github.com/pion/rtp"
 	"slices"
+	"sort"
 	"testing"
 	"time"
-
-	"github.com/pion/rtp"
 
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/protocol/auth"
@@ -15,11 +15,18 @@ import (
 
 var selectionEpoch = time.Unix(1, 0)
 
-func testRoom(t *testing.T) *room {
-	t.Helper()
-	r := newRoomState(0)
-	t.Cleanup(r.Close)
+// A selector-only fixture has no event goroutine. These tests are its sole
+// owner and drive rebuild with deterministic packet arrival times.
+func selectionRoom() *room {
+	r := &room{inputs: make(map[string]*input), outputs: make(map[*ParticipantImpl][slotCount]*output)}
+	r.routing.Store(new(map[*input][]*output))
 	return r
+}
+
+func selectionInput(r *room, author string) *input {
+	in := &input{author: author}
+	r.inputs[author] = in
+	return in
 }
 
 func selectionPacket(t *testing.T, at time.Time, level byte, id uint8) *buffer.ExtPacket {
@@ -35,25 +42,28 @@ func selectionPacket(t *testing.T, at time.Time, level byte, id uint8) *buffer.E
 func selectionSpeak(t *testing.T, r *room, at time.Time, level byte, users ...string) {
 	t.Helper()
 	for _, user := range users {
-		var in *input
-		r.dispatch(func() { in = r.inputs[user] })
+		in := r.inputs[user]
 		if in == nil {
-			in = testInput(r, user)
+			in = selectionInput(r, user)
 		}
-		r.processPacket(in, selectionPacket(t, at, level, 1), 1)
+		in.accept(selectionPacket(t, at, level, 1), 1)
 	}
 }
 
 func selectionExpectRank(t *testing.T, r *room, at time.Time, want ...string) {
 	t.Helper()
-	var got []string
-	r.dispatch(func() {
-		for _, c := range r.rank(at) {
-			if c.input != nil {
-				got = append(got, c.input.author)
-			}
+	r.rebuild(at)
+	ranked := make([]*input, 0, slotCount+1)
+	for _, in := range r.inputs {
+		if in.voice.priority > 0 {
+			ranked = append(ranked, in)
 		}
-	})
+	}
+	sort.Slice(ranked, func(i, j int) bool { return ranked[i].voice.priority > ranked[j].voice.priority })
+	var got []string
+	for _, in := range ranked {
+		got = append(got, in.author)
+	}
 	if !slices.Equal(got, want) {
 		t.Fatalf("ranking: %v, want %v", got, want)
 	}
@@ -62,35 +72,35 @@ func selectionExpectRank(t *testing.T, r *room, at time.Time, want ...string) {
 func selectionExpectSlots(t *testing.T, r *room, at time.Time, want [slotCount + 1]string) {
 	t.Helper()
 	var got [slotCount + 1]string
-	r.dispatch(func() {
+	{
 		r.rebuild(at)
 		for i, in := range r.slots {
 			if in != nil {
 				got[i] = in.author
 			}
 		}
-	})
+	}
 	if got != want {
 		t.Fatalf("slots: %v, want %v", got, want)
 	}
 }
 
 func TestSelectorUsesNegotiatedLevelAndDoesNotRequireVBit(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 12, "loud")
 	selectionSpeak(t, r, now, 50|0x80, "quiet")
 	selectionSpeak(t, r, now, 127|0x80, "silent")
 	selectionSpeak(t, r, now, 66, "noise")
-	r.processPacket(testInput(r, "nil"), nil, 0)
+	selectionInput(r, "nil").accept(nil, 0)
 	selectionExpectRank(t, r, now, "loud", "quiet")
-	r.processPacket(testInput(r, "missing-extension"), selectionPacket(t, now, 127, 2), 4)
+	selectionInput(r, "missing-extension").accept(selectionPacket(t, now, 127, 2), 4)
 	selectionExpectRank(t, r, now, "loud", "missing-extension", "quiet")
 }
 
 func TestSelectorFallbackRejectsDTXAndComfortNoise(t *testing.T) {
-	r := testRoom(t)
-	in := testInput(r, "noise")
+	r := selectionRoom()
+	in := selectionInput(r, "noise")
 	for i, payload := range [][]byte{
 		nil, {0xf8}, {0xf8, 1}, {0xf8, 0xff, 0xfe}, {0xf9, 0xff, 0xfe, 0xff, 0xfe},
 		{0xfb, 0x42, 5, 0xff, 0xfe, 0xff, 0xfe, 0, 0, 0, 0, 0, 0},
@@ -98,22 +108,22 @@ func TestSelectorFallbackRejectsDTXAndComfortNoise(t *testing.T) {
 		now := selectionEpoch.Add(time.Duration(i) * routeInterval)
 		pkt := selectionPacket(t, now, 1|0x80, 1)
 		pkt.Packet.Payload = payload
-		r.processPacket(in, pkt, 1)
+		in.accept(pkt, 1)
 		selectionExpectRank(t, r, now)
 	}
 	now := selectionEpoch.Add(time.Second)
 	pkt := testPacket(2, 1, 'c')
 	pkt.Arrival = now.UnixNano()
 	pkt.Packet.PayloadType = 13
-	r.processPacket(testInput(r, "cn"), pkt, 0)
+	selectionInput(r, "cn").accept(pkt, 0)
 	pkt = testPacket(3, 1, 's')
 	pkt.Arrival = now.UnixNano()
-	r.processPacket(testInput(r, "speech"), pkt, 0)
+	selectionInput(r, "speech").accept(pkt, 0)
 	selectionExpectRank(t, r, now, "speech")
 }
 
 func TestSelectorShortPauseLongPauseRemovalAndRestart(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 30, "speaker")
 	selectionSpeak(t, r, now.Add(20*time.Millisecond), 127, "speaker")
@@ -122,12 +132,12 @@ func TestSelectorShortPauseLongPauseRemovalAndRestart(t *testing.T) {
 	selectionExpectRank(t, r, now.Add(speechHold))
 	selectionSpeak(t, r, now.Add(200*time.Millisecond), 30, "speaker")
 	selectionExpectRank(t, r, now.Add(200*time.Millisecond), "speaker")
-	r.dispatch(func() { delete(r.inputs, "speaker") })
+	delete(r.inputs, "speaker")
 	selectionExpectRank(t, r, now.Add(200*time.Millisecond))
 }
 
 func TestSelectorKeepsPrimaryAndReserveOnTies(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 30, "b", "c", "d", "e", "f")
 	selectionExpectRank(t, r, now, "b", "c", "d", "e", "f")
@@ -137,12 +147,12 @@ func TestSelectorKeepsPrimaryAndReserveOnTies(t *testing.T) {
 	now = now.Add(onsetDelay)
 	selectionSpeak(t, r, now, 30, "0", "a", "b", "c", "d", "e", "f")
 	selectionExpectRank(t, r, now, "b", "c", "d", "e", "f", "a")
-	r.dispatch(func() { r.inputs["b"].voice.reset() })
+	r.inputs["b"].voice = voice{}
 	selectionExpectRank(t, r, now, "c", "d", "e", "f", "a", "0")
 }
 
 func TestSelectorDistinguishesMissingRTPFromSilence(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 30, "a", "b", "c", "d", "e", "f")
 	selectionExpectRank(t, r, now, "a", "b", "c", "d", "e", "f")
@@ -155,7 +165,7 @@ func TestSelectorDistinguishesMissingRTPFromSilence(t *testing.T) {
 }
 
 func TestSelectorRestartBeforeExpirationTickLosesPriority(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 30, "a")
 	selectionExpectRank(t, r, now, "a")
@@ -169,7 +179,7 @@ func TestSelectorRestartBeforeExpirationTickLosesPriority(t *testing.T) {
 }
 
 func TestSelectorStreamRestartKeepsPriorityUntilSpeechHold(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 30, "z")
 	selectionExpectRank(t, r, now, "z")
@@ -179,9 +189,8 @@ func TestSelectorStreamRestartKeepsPriorityUntilSpeechHold(t *testing.T) {
 	selectionSpeak(t, r, now, 30, others...)
 	pkt := selectionPacket(t, now, 30, 1)
 	pkt.StreamGeneration, pkt.ExtSequenceNumber, pkt.ExtTimestamp = 2, 0, 0
-	var in *input
-	r.dispatch(func() { in = r.inputs["z"] })
-	r.processPacket(in, pkt, 1)
+	in := r.inputs["z"]
+	in.accept(pkt, 1)
 	selectionExpectRank(t, r, now, "z", "a", "b", "c", "d", "e")
 	now = now.Add(speechHold - time.Millisecond)
 	selectionSpeak(t, r, now, 30, others...)
@@ -190,7 +199,7 @@ func TestSelectorStreamRestartKeepsPriorityUntilSpeechHold(t *testing.T) {
 }
 
 func TestSelectorHysteresisAndBoundedLoudOnset(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	users := []string{"a", "b", "c", "d", "e", "f"}
 	selectionSpeak(t, r, now, 35, users...)
@@ -204,7 +213,7 @@ func TestSelectorHysteresisAndBoundedLoudOnset(t *testing.T) {
 }
 
 func TestSelectorHysteresisCannotStarveMarginallyLouderSpeech(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	users := []string{"a", "b", "c", "d", "e", "f"}
 	selectionSpeak(t, r, now, 35, users...)
@@ -224,12 +233,11 @@ func TestSelectorHysteresisCannotStarveMarginallyLouderSpeech(t *testing.T) {
 }
 
 func TestSelectorLatePacketsDoNotReviveSpeech(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 30, "speaker")
 	selectionExpectRank(t, r, now, "speaker")
-	var in *input
-	r.dispatch(func() { in = r.inputs["speaker"] })
+	in := r.inputs["speaker"]
 	pkt := selectionPacket(t, now.Add(speechHold), 0, 1)
 	pkt.IsOutOfOrder = true
 	if duration, ok := in.accept(pkt, 1); !ok || duration != 960 {
@@ -239,14 +247,14 @@ func TestSelectorLatePacketsDoNotReviveSpeech(t *testing.T) {
 }
 
 func TestSelectorTopCapsAtSixAndUsesAuthorToBreakTies(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 30, "h", "f", "d", "b", "g", "e", "c", "a")
 	selectionExpectRank(t, r, now, "a", "b", "c", "d", "e", "f")
 }
 
 func TestSelectorStableIndicesFollowMembershipNotRanking(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionSpeak(t, r, now, 30, "a", "b", "c", "d", "e", "f")
 	selectionExpectSlots(t, r, now, [slotCount + 1]string{"a", "b", "c", "d", "e", "f"})
@@ -256,12 +264,12 @@ func TestSelectorStableIndicesFollowMembershipNotRanking(t *testing.T) {
 	selectionExpectSlots(t, r, now, [slotCount + 1]string{"a", "b", "c", "d", "e", "f"})
 	selectionSpeak(t, r, now, 0, "g")
 	selectionExpectSlots(t, r, now, [slotCount + 1]string{"a", "b", "c", "g", "e", "d"})
-	r.dispatch(func() { r.inputs["b"].voice.reset() })
+	r.inputs["b"].voice = voice{}
 	selectionExpectSlots(t, r, now, [slotCount + 1]string{"a", "d", "c", "g", "e", "f"})
 }
 
 func TestSelectorRankingPriorityIsIndependentOfSlotIndex(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	users := []string{"a", "b", "c", "d", "e", "f"}
 	selectionSpeak(t, r, now, 30, users...)
@@ -275,7 +283,7 @@ func TestSelectorRankingPriorityIsIndependentOfSlotIndex(t *testing.T) {
 	for range 30 {
 		now = now.Add(routeInterval)
 		selectionSpeak(t, r, now, 30, users...)
-		r.dispatch(func() { r.rebuild(now) })
+		r.rebuild(now)
 	}
 	selectionExpectRank(t, r, now, "e", "a", "b", "c", "d", "f")
 	selectionExpectSlots(t, r, now, want)
@@ -292,7 +300,7 @@ func selectionListener(user string) *ParticipantImpl {
 }
 
 func TestSelectorReserveReplacesOnlySelfAtTheSameIndex(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	users := []string{"alice", "bob", "carl", "dana", "eva", "frank", "grace"}
 	selectionSpeak(t, r, now, 30, users...)
@@ -300,16 +308,16 @@ func TestSelectorReserveReplacesOnlySelfAtTheSameIndex(t *testing.T) {
 	for i, user := range users {
 		p := selectionListener(user)
 		participants[i] = p
-		r.dispatch(func() {
+		{
 			var outs [slotCount]*output
 			for j := range outs {
 				outs[j] = &output{}
 			}
 			r.outputs[p] = outs
-		})
+		}
 	}
 	selectionExpectSlots(t, r, now, [slotCount + 1]string{"alice", "bob", "carl", "dana", "eva", "frank"})
-	r.dispatch(func() {
+	{
 		routes := *r.routing.Load()
 		wantCounts := make(map[*input]int)
 		for j, user := range users {
@@ -335,29 +343,29 @@ func TestSelectorReserveReplacesOnlySelfAtTheSameIndex(t *testing.T) {
 				t.Errorf("%s: %d routes, want %d", in.author, got, want)
 			}
 		}
-	})
+	}
 }
 
 func TestSelectorEmptySlotsAndReserveStaySilentWithoutCompaction(t *testing.T) {
-	r := testRoom(t)
+	r := selectionRoom()
 	now := selectionEpoch
 	selectionExpectRank(t, r, now)
 	selectionExpectSlots(t, r, now, [slotCount + 1]string{})
 	if routes := r.routing.Load(); routes == nil || len(*routes) != 0 {
 		t.Fatal("empty room has no published empty routing snapshot")
 	}
-	r.dispatch(func() {
+	{
 		for i := range slotCount {
 			if in := r.source(i, "listener"); in != nil {
 				t.Errorf("empty slot %d has source %s", i, in.author)
 			}
 		}
-	})
+	}
 	selectionSpeak(t, r, now, 30, "a", "b", "c")
 	selectionExpectSlots(t, r, now, [slotCount + 1]string{"a", "b", "c"})
-	r.dispatch(func() { r.inputs["b"].voice.reset() })
+	r.inputs["b"].voice = voice{}
 	selectionExpectSlots(t, r, now, [slotCount + 1]string{"a", "", "c"})
-	r.dispatch(func() {
+	{
 		for i, want := range [slotCount]string{"", "", "c", "", ""} {
 			in := r.source(i, "a")
 			if want == "" {
@@ -368,7 +376,7 @@ func TestSelectorEmptySlotsAndReserveStaySilentWithoutCompaction(t *testing.T) {
 				t.Errorf("slot %d: source %v, want %s", i, in, want)
 			}
 		}
-	})
+	}
 	selectionExpectSlots(t, r, now.Add(speechHold), [slotCount + 1]string{})
 }
 
@@ -386,8 +394,9 @@ func TestTimelineUsesOpusDurationAndWallClockAtSplice(t *testing.T) {
 		{"long wall gap", []byte{0xf8, 1, 2, 3}, 25 * time.Hour, 25 * 60 * 60 * 48000},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var clock timeline
-			var out rtp.Packet
+			out := newTestOutput(t, "duration")
+			wire := make(chan rtp.Packet, 2)
+			bindSlot(t, out, 100, wire)
 			now := selectionEpoch
 			duration, _, valid := opusInfo(tc.payload)
 			if !valid {
@@ -396,15 +405,17 @@ func TestTimelineUsesOpusDurationAndWallClockAtSplice(t *testing.T) {
 			pkt := testPacket(41, 5120, 'a')
 			pkt.Arrival = now.UnixNano()
 			pkt.Packet.Payload = tc.payload
-			seq, ts, ok := clock.rewrite(pkt, duration, &out)
-			if !ok || seq != 0 || ts != 0 || out.SequenceNumber != 0 || out.Timestamp != 0 || !out.Marker || &out.Payload[0] != &tc.payload[0] {
-				t.Fatalf("first packet: seq=%d ts=%d accepted=%t, header=%+v", seq, ts, ok, out.Header)
+			out.forward(pkt, duration)
+			first := receive(t, wire)
+			if first.SequenceNumber != 0 || first.Timestamp != 0 || !first.Marker {
+				t.Fatalf("first packet: %+v", first.Header)
 			}
 			pkt = testPacket(72, 832, 'c')
 			pkt.Arrival = now.Add(tc.gap).UnixNano()
-			seq, ts, ok = clock.rewrite(pkt, 960, &out)
-			if !ok || seq != 1 || ts != tc.want || out.Timestamp != uint32(tc.want) || clock.lastTS != tc.want || clock.lastAt != pkt.Arrival || out.SequenceNumber != 1 || !out.Marker {
-				t.Fatalf("splice: seq=%d ts=%d accepted=%t, header=%+v, ext=%d; want ts=%d", seq, ts, ok, out.Header, clock.lastTS, tc.want)
+			out.forward(pkt, 960)
+			second := receive(t, wire)
+			if second.SequenceNumber != 1 || second.Timestamp != uint32(tc.want) || out.clock.lastTS != tc.want || out.clock.lastAt != pkt.Arrival || !second.Marker {
+				t.Fatalf("splice: %+v, ext=%d; want ts=%d", second.Header, out.clock.lastTS, tc.want)
 			}
 		})
 	}
@@ -455,7 +466,7 @@ func TestSelectorLayoutsStableUnderRTPJitter(t *testing.T) {
 	for _, n := range []int{96, 150} {
 		for _, shuffled := range []bool{false, true} {
 			t.Run(fmt.Sprintf("voices=%d/shuffled=%t", n, shuffled), func(t *testing.T) {
-				runJitter(t, testRoom(t), n, shuffled)
+				runJitter(t, selectionRoom(), n, shuffled)
 			})
 		}
 	}
@@ -484,7 +495,7 @@ func runJitter(t *testing.T, r *room, n int, shuffled bool) {
 		}
 		p := &people[i]
 		user := fmt.Sprintf("u%03d", id)
-		p.input = testInput(r, user)
+		p.input = selectionInput(r, user)
 		p.participant = selectionListener(user)
 		p.packet = selectionPacket(t, selectionEpoch, byte(level), 1)
 		p.packet.StreamGeneration = uint64(i + 1)
@@ -494,7 +505,7 @@ func runJitter(t *testing.T, r *room, n int, shuffled bool) {
 			outs[j] = &output{}
 			destinations[outs[j]] = destination{p, j}
 		}
-		r.dispatch(func() { r.outputs[p.participant] = outs })
+		r.outputs[p.participant] = outs
 	}
 
 	// Six initial voices, then all voices. Simulate 20 seconds after settling;
@@ -503,7 +514,7 @@ func runJitter(t *testing.T, r *room, n int, shuffled bool) {
 	var changes, total int
 	for tick := -150; tick < ticks; tick++ {
 		now := selectionEpoch.Add(time.Duration(tick+150) * routeInterval)
-		r.dispatch(func() {
+		{
 			r.rebuild(now)
 			for i := range people {
 				p := &people[i]
@@ -518,7 +529,7 @@ func runJitter(t *testing.T, r *room, n int, shuffled bool) {
 				}
 				p.mapped = mapped
 			}
-		})
+		}
 		routes := *r.routing.Load()
 		for i := range people {
 			if tick < -100 && i > slotCount {
