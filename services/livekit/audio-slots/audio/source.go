@@ -39,6 +39,8 @@ type voice struct {
 	score                        float64
 }
 
+// update объединяет признак речи из Opus с уровнем RFC 6464.
+// Score растёт и затухает с разными временными окнами.
 func (v *voice) update(now time.Time, packet *rtp.Packet, levelID uint8, speaking bool) {
 	level := byte(40) // Без согласованного расширения считаем речь равной −40 dBov.
 	if levelID != 0 {
@@ -46,6 +48,7 @@ func (v *voice) update(now time.Time, packet *rtp.Packet, levelID uint8, speakin
 			level = ext[0] & 0x7f
 		}
 	}
+
 	speaking = speaking && level <= levelLimit
 	strength := float64(127 - level)
 	if v.lastVoice.IsZero() || now.Sub(v.lastVoice) >= speechHold {
@@ -54,6 +57,8 @@ func (v *voice) update(now time.Time, packet *rtp.Packet, levelID uint8, speakin
 		}
 		return
 	}
+
+	// Переходы к громкой речи быстрее, чем затухание после неё.
 	target, window := float64(0), releaseTime
 	if speaking {
 		v.lastVoice = now
@@ -62,11 +67,13 @@ func (v *voice) update(now time.Time, packet *rtp.Packet, levelID uint8, speakin
 			window = attackTime
 		}
 	}
+
 	dt := now.Sub(v.lastPacket)
 	v.score += (target - v.score) * float64(dt) / float64(window+dt)
 	v.lastPacket = now
 }
 
+// Один буфер payload разделяют получатели пакета; refs учитывает очереди.
 type packetBuffer struct {
 	refs                        atomic.Int32
 	payload                     []byte
@@ -101,6 +108,7 @@ func (s *Source) closeLocked() {
 	s.routes.Store(nil)
 }
 
+// Mute сбрасывает накопленный голосовой score и пересчитывает маршруты.
 func (s *Source) Mute(muted bool) {
 	r := s.room
 	r.mu.Lock()
@@ -112,9 +120,11 @@ func (s *Source) Mute(muted bool) {
 	s.muted.Store(muted)
 	s.voice = voice{}
 	s.mu.Unlock()
+
 	r.rebuildLocked(time.Now())
 }
 
+// permits проверяется и при выборе источника, и при доставке RTP.
 func (s *Source) permits(self string) bool {
 	return s.user != self && !s.closed.Load() && !s.muted.Load() && (s.allowed == nil || s.allowed(self))
 }
@@ -125,10 +135,14 @@ func (s *Source) Push(packet *rtp.Packet, levelID uint8, sequence, timestamp, st
 	if packet == nil || packet.PayloadType == 13 || s.closed.Load() || s.muted.Load() {
 		return
 	}
+
+	// Opus разбирается без декодирования PCM.
 	duration, speaking, valid := opusInfo(packet.Payload)
 	if !valid {
 		return
 	}
+
+	// Отбрасываем пакеты предыдущего потока и неупорядоченные отсчёты.
 	s.mu.Lock()
 	current := s.stream.Load()
 	if s.closed.Load() || s.muted.Load() || stream < current ||
@@ -139,15 +153,19 @@ func (s *Source) Push(packet *rtp.Packet, levelID uint8, sequence, timestamp, st
 	if stream != current {
 		s.stream.Store(stream)
 	}
+
+	// Обновляем входную timeline и состояние голоса даже без получателей.
 	s.started, s.sequence, s.timestamp = true, sequence, timestamp
 	now := time.Now()
 	s.voice.update(now, packet, levelID, speaking)
 	routes := s.routes.Load()
 	s.mu.Unlock()
+
 	if routes == nil {
 		return
 	}
 
+	// Вне блокировки источника делаем одну копию заимствованного payload.
 	b := packetBuffers.Get().(*packetBuffer)
 	b.payload = append(b.payload[:0], packet.Payload...)
 	b.at, b.stream, b.sequence, b.timestamp = now, stream, sequence, timestamp
@@ -167,6 +185,8 @@ func opusInfo(payload []byte) (samples uint32, voiced, valid bool) {
 	if len(payload) == 0 {
 		return 0, false, false
 	}
+
+	// TOC определяет конфигурацию кодека и количество кадров.
 	config := payload[0] >> 3
 	var frame uint32
 	switch {
@@ -177,6 +197,7 @@ func opusInfo(payload []byte) (samples uint32, voiced, valid bool) {
 	default:
 		frame = 120 << (config & 3)
 	}
+
 	body := payload[1:]
 	count := 1
 	vbr := false
@@ -213,9 +234,12 @@ func opusInfo(payload []byte) (samples uint32, voiced, valid bool) {
 			body = body[:len(body)-padding]
 		}
 	}
+
+	// Ограничение длительности пакета Opus: не более 120 мс.
 	if count == 0 || frame*uint32(count) > 5760 {
 		return 0, false, false
 	}
+
 	if !vbr {
 		if len(body)%count != 0 || len(body)/count > 1275 {
 			return 0, false, false

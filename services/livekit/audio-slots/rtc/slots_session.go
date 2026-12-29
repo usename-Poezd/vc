@@ -44,16 +44,20 @@ func sessionFor(participant types.LocalParticipant) *slotSession {
 	return nil
 }
 
+// join вызывается до SendJoinResponse: клиент сразу узнает о пяти треках.
 func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response *livekit.JoinResponse) error {
 	if r == nil || !validID(string(participant.Identity())) || !participant.CanSubscribe() {
 		return nil
 	}
+
 	p := participant.(*ParticipantImpl)
 	pub := &livekit.ParticipantInfo{
 		Sid: guid.New(utils.ParticipantPrefix), Identity: "audio:slots", State: livekit.ParticipantInfo_ACTIVE,
 		Version: 1, IsPublisher: true, JoinedAt: time.Now().Unix(),
 		Permission: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true},
 	}
+
+	// Пять локальных треков добавляются непосредственно к транспорту участника.
 	s := &slotSession{owner: p, publisher: pub}
 	for i := range s.tracks {
 		id := guid.New(utils.TrackPrefix + "AM")
@@ -65,6 +69,7 @@ func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response 
 			return err
 		}
 		s.tracks[i] = &slotTrack{TrackLocalStaticRTP: track, owner: p}
+
 		if _, _, err = p.AddTrackLocal(s.tracks[i], types.AddTrackParams{}); err != nil {
 			return err
 		}
@@ -73,12 +78,17 @@ func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response 
 			Type: livekit.TrackType_AUDIO, MimeType: webrtc.MimeTypeOpus, DisableRed: true,
 		})
 	}
+
+	// Привязываем персональный listener к реальным исходящим RTP-трекам.
 	s.listener = r.router.AddListener(string(p.Identity()), s.write, s.sendMap)
 	for i := range s.tracks {
 		s.subscribed[i] = auto
 	}
 	s.listener.Enable(s.enabledLocked())
+
 	p.slots.Store(s)
+
+	// Закрытие участника инвалидирует сессию и освобождает очередь.
 	p.AddOnClose("audio:slots", func(types.LocalParticipant) {
 		p.slots.CompareAndSwap(s, nil)
 		s.listener.Close()
@@ -86,6 +96,7 @@ func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response 
 			p.GetLogger().Warnw("audio slot queue drops", nil, "packets", n)
 		}
 	})
+
 	s.startMaps()
 	response.OtherParticipants = append(response.OtherParticipants, pub)
 	return nil
@@ -97,10 +108,13 @@ func (s *slotSession) write(i int, pkt *rtp.Packet, sequence, timestamp uint64) 
 	}
 }
 
+// sendMap сообщает одному клиенту соответствие slot index → ID автора.
+// Карта является снимком, а не журналом смены спикеров.
 func (s *slotSession) sendMap(sources [audio.SlotCount]string) {
 	if !s.owner.CanSubscribe() || s.owner.IsClosed() {
 		return
 	}
+
 	data, _ := json.Marshal(struct {
 		Sources [audio.SlotCount]string `json:"sources"`
 	}{sources})
@@ -112,6 +126,7 @@ func (s *slotSession) sendMap(sources [audio.SlotCount]string) {
 			ParticipantIdentity: pub.Identity, ParticipantSid: pub.Sid, Topic: &topic, Payload: data,
 		}},
 	}
+
 	raw, err := proto.Marshal(dp)
 	if err == nil {
 		// Личная карта не попадает в кэш повторной доставки комнаты.
@@ -129,9 +144,11 @@ func (s *slotSession) startMaps() {
 	p.reliableDataInfo.joiningMessageLock.Lock()
 	ready := p.reliableDataInfo.canWriteReliable
 	p.reliableDataInfo.joiningMessageLock.Unlock()
+
 	if !ready || p.State() != livekit.ParticipantInfo_ACTIVE {
 		return
 	}
+
 	s.mu.Lock()
 	if !s.mapsReady {
 		s.mapsReady = true
@@ -140,6 +157,7 @@ func (s *slotSession) startMaps() {
 	s.mu.Unlock()
 }
 
+// resume запрашивает снимок карты при восстановлении signaling.
 func (s *slotSession) resume() {
 	s.mu.Lock()
 	if s.mapsReady {
@@ -148,6 +166,8 @@ func (s *slotSession) resume() {
 	s.mu.Unlock()
 }
 
+// enabledLocked объединяет два независимых клиентских состояния: подписку
+// на слот и его отключение через UpdateTrackSettings.
 func (s *slotSession) enabledLocked() (enabled [audio.SlotCount]bool) {
 	for i := range enabled {
 		enabled[i] = s.subscribed[i] && !s.disabled[i]
@@ -172,6 +192,7 @@ func listed[T ~string](sid string, ids []T, groups []*livekit.ParticipantTracks)
 func (s *slotSession) sync(state *livekit.SyncState) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	for i, track := range s.publisher.Tracks {
 		if sub := state.Subscription; sub != nil {
 			s.subscribed[i] = listed(track.Sid, sub.TrackSids, sub.ParticipantTracks) == sub.Subscribe
@@ -181,9 +202,11 @@ func (s *slotSession) sync(state *livekit.SyncState) {
 	s.listener.Enable(s.enabledLocked())
 }
 
+// subscribe применяется при обычном запросе подписки из Room.
 func (s *slotSession) subscribe(ids []livekit.TrackID, groups []*livekit.ParticipantTracks, subscribe bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
 	changed := false
 	for i, track := range s.publisher.Tracks {
 		if s.subscribed[i] != subscribe && listed(track.Sid, ids, groups) {
@@ -191,11 +214,14 @@ func (s *slotSession) subscribe(ids []livekit.TrackID, groups []*livekit.Partici
 			changed = true
 		}
 	}
+
 	if changed {
 		s.listener.Enable(s.enabledLocked())
 	}
 }
 
+// update обрабатывает запросы SDK для SID личных слотов.
+// false оставляет обработку обычному SubscriptionManager.
 func (s *slotSession) update(id livekit.TrackID, subscribe bool, settings *livekit.UpdateTrackSettings) bool {
 	if s == nil {
 		return false
@@ -206,6 +232,7 @@ func (s *slotSession) update(id livekit.TrackID, subscribe bool, settings *livek
 		}
 		s.mu.Lock()
 		defer s.mu.Unlock()
+
 		if settings != nil {
 			if s.disabled[i] == settings.Disabled {
 				return true
@@ -222,6 +249,7 @@ func (s *slotSession) update(id livekit.TrackID, subscribe bool, settings *livek
 			}
 			s.subscribed[i] = subscribe
 		}
+
 		s.listener.Enable(s.enabledLocked())
 		return true
 	}
@@ -261,13 +289,17 @@ type slotTrack struct {
 	at     int64
 }
 
+// Bind вызывается Pion при привязке локального трека к RTP-транспорту.
+// Здесь появляются фактический SSRC и состояние отправителя RTCP.
 func (t *slotTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
 	codec, err := t.TrackLocalStaticRTP.Bind(ctx)
 	if err != nil {
 		return codec, err
 	}
+
 	t.mu.Lock()
 	defer t.mu.Unlock()
+
 	ssrc := uint32(ctx.SSRC())
 	t.ssrc = ssrc
 	stats := rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, 512)
@@ -275,6 +307,8 @@ func (t *slotTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameter
 	stats.SetClockRate(codec.ClockRate)
 	t.stats = stats
 	t.stamp, t.at = 0, 0
+
+	// RR этого SSRC обновляет оценку media RTT участника.
 	if rr, ok := t.owner.GetBufferFactory().GetOrNew(packetio.RTCPBufferPacket, ssrc).(*buffer.RTCPReader); ok {
 		t.reader = rr
 		rr.OnPacket(func(data []byte) {
@@ -298,6 +332,7 @@ func (t *slotTrack) Bind(ctx webrtc.TrackLocalContext) (webrtc.RTPCodecParameter
 	return codec, nil
 }
 
+// Unbind отсоединяет обработчик RTCP и убирает статистику старого binding.
 func (t *slotTrack) Unbind(ctx webrtc.TrackLocalContext) error {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -309,30 +344,38 @@ func (t *slotTrack) Unbind(ctx webrtc.TrackLocalContext) error {
 	return t.TrackLocalStaticRTP.Unbind(ctx)
 }
 
+// write отправляет уже переписанный RTP и учитывает успешную запись в статистике.
 func (t *slotTrack) write(pkt *rtp.Packet, sequence, timestamp uint64) {
 	t.mu.Lock()
 	stats := t.stats
 	t.mu.Unlock()
+
+	// Не держим mutex во время вызова Pion.
 	if stats == nil || t.WriteRTP(pkt) != nil {
 		return
 	}
+
+	// Пакет учитываем только в том binding, в котором начинали запись.
 	t.mu.Lock()
 	if t.stats == stats {
 		t.at, t.stamp = mono.UnixNano(), timestamp
 		stats.Update(t.at, sequence, timestamp, pkt.Marker, pkt.Header.MarshalSize(), len(pkt.Payload), 0, false)
 	}
 	t.mu.Unlock()
+
 	country := t.owner.GetCountry()
 	prometheus.IncrementPackets(country, prometheus.Outgoing, 1, false)
 	prometheus.IncrementBytes(country, prometheus.Outgoing, uint64(pkt.MarshalSize()), false)
 }
 
+// report формирует SR на основе выходных часов слота, а не часов микрофона.
 func (t *slotTrack) report() *rtcp.SenderReport {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.stats == nil || t.at == 0 {
 		return nil
 	}
+
 	ref := &livekit.RTCPSenderReportState{
 		At: t.at, AtAdjusted: t.at, NtpTimestamp: uint64(util.ToNtpTime(time.Unix(0, t.at))),
 		RtpTimestamp: uint32(t.stamp), RtpTimestampExt: t.stamp,
@@ -340,6 +383,7 @@ func (t *slotTrack) report() *rtcp.SenderReport {
 	return t.stats.GetRtcpSenderReport(t.ssrc, ref, 0, false)
 }
 
+// reports добавляет SR и SDES слотов к штатной RTCP рассылке LiveKit.
 func (s *slotSession) reports() (packets []rtcp.Packet, chunks []rtcp.SourceDescriptionChunk) {
 	for _, t := range s.tracks {
 		if sr := t.report(); sr != nil {

@@ -26,6 +26,7 @@ type assignment struct {
 
 type listenerView [SlotCount]*assignment
 
+// Listener представляет один исходящий транспорт и пять его стабильных слотов.
 type Listener struct {
 	room    *Room
 	self    string
@@ -38,6 +39,7 @@ type Listener struct {
 	maps                chan struct{}
 	mapsReady, forceMap bool
 
+	// Очередь RTP защищена отдельно: callback записи вызывает её worker.
 	mu          sync.Mutex
 	pending     sync.Cond
 	queue       [packetQueue]queuedPacket
@@ -59,6 +61,7 @@ func (l *Listener) Close() {
 	r := l.room
 	r.mu.Lock()
 	defer r.mu.Unlock()
+
 	if view := l.view.Load(); view != nil {
 		l.closeLocked()
 		delete(r.listeners, l)
@@ -74,6 +77,8 @@ func (l *Listener) Close() {
 func (l *Listener) closeLocked() {
 	l.mu.Lock()
 	l.view.Store(nil)
+
+	// Освобождаем все ожидающие пакеты, не ожидая уже начатой записи.
 	for l.count != 0 {
 		l.popLocked().buffer.release()
 	}
@@ -91,13 +96,17 @@ func (l *Listener) Enable(enabled [SlotCount]bool) {
 	if view == nil || l.enabled == enabled {
 		return
 	}
+
 	l.enabled = enabled
+
+	// Меняем assignment, чтобы пакеты старой настройки стали неактуальны.
 	next := *view
 	for i, slot := range view {
 		if slot != nil && slot.enabled != enabled[i] {
 			next[i] = &assignment{source: slot.source, listener: l, index: i, enabled: enabled[i]}
 		}
 	}
+
 	if next != *view {
 		l.view.Store(&next)
 		r.routesLocked()
@@ -124,6 +133,8 @@ func (l *Listener) signalMapLocked() {
 	}
 }
 
+// runMaps отправляет актуальный снимок, объединяя накопившиеся уведомления.
+// Callback вызывается после освобождения Room.mu.
 func (l *Listener) runMaps() {
 	var last [SlotCount]string
 	for range l.maps {
@@ -132,15 +143,18 @@ func (l *Listener) runMaps() {
 		l.forceMap = false
 		view := l.view.Load()
 		l.room.mu.Unlock()
+
 		if view == nil {
 			return
 		}
+
 		var users [SlotCount]string
 		for i, slot := range view {
 			if slot != nil && slot.source.permits(l.self) {
 				users[i] = slot.source.user
 			}
 		}
+
 		if force || users != last {
 			last = users
 			l.sendMap(users)
@@ -151,19 +165,24 @@ func (l *Listener) runMaps() {
 // Dropped возвращает число пакетов, вытесненных из полной очереди.
 func (l *Listener) Dropped() uint64 { return l.dropped.Load() }
 
+// enqueue не ждёт медленный транспорт. При переполнении сохраняет свежий RTP.
 func (l *Listener) enqueue(q queuedPacket) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+
 	view := l.view.Load()
 	if view == nil || view[q.slot.index] != q.slot {
 		q.buffer.release()
 		return
 	}
+
+	// Вытесняем старейший пакет; очередь остаётся ограниченной по памяти.
 	if l.count == len(l.queue) {
 		l.popLocked().buffer.release()
 		l.dropped.Add(1)
 		queueDrops.Inc()
 	}
+
 	l.queue[(l.head+l.count)%len(l.queue)] = q
 	l.count++
 	if l.count == 1 {
@@ -179,10 +198,13 @@ func (l *Listener) popLocked() queuedPacket {
 	return q
 }
 
+// runPackets — единственный worker записи RTP для этого слушателя.
+// У каждого слота своя выходная timeline, не зависящая от входного SSRC.
 func (l *Listener) runPackets() {
 	var clocks [SlotCount]timeline
 	var output rtp.Packet
 	for {
+		// Ждём пакет или закрытие; сеть не вызывается под mutex очереди.
 		l.mu.Lock()
 		for l.count == 0 && l.view.Load() != nil {
 			l.pending.Wait()
@@ -194,6 +216,7 @@ func (l *Listener) runPackets() {
 		q := l.popLocked()
 		l.mu.Unlock()
 
+		// Повторно проверяем назначение, срок жизни пакета, поток и права.
 		slot, b := q.slot, q.buffer
 		i := slot.index
 		if view := l.view.Load(); view != nil && view[i] == slot && time.Since(b.at) < packetTTL &&
@@ -204,6 +227,7 @@ func (l *Listener) runPackets() {
 				output = rtp.Packet{}
 			}
 		}
+
 		b.release()
 	}
 }
@@ -218,12 +242,15 @@ type timeline struct {
 	last                                  time.Time
 }
 
+// rewrite склеивает входные потоки в непрерывную выходную timeline слота.
 func (t *timeline) rewrite(slot *assignment, b *packetBuffer, out *rtp.Packet) bool {
 	switching := t.slot.Value() != slot || t.stream != b.stream
 	if !t.last.IsZero() {
 		if b.at.Before(t.last) {
 			return false
 		}
+
+		// При смене источника используем выходные часы, а не его seq/timestamp.
 		if switching {
 			t.sequence++
 			gap := b.at.Sub(t.last)
@@ -237,12 +264,15 @@ func (t *timeline) rewrite(slot *assignment, b *packetBuffer, out *rtp.Packet) b
 			t.timestamp += b.timestamp - t.inputTimestamp
 		}
 	}
+
 	if switching {
 		t.slot = weak.Make(slot)
 		t.stream = b.stream
 	}
 	t.inputSequence, t.inputTimestamp = b.sequence, b.timestamp
 	t.duration, t.last = b.duration, b.at
+
+	// Заголовок создаётся заново; payload заимствуется до возврата из write.
 	*out = rtp.Packet{
 		Header: rtp.Header{
 			Version: 2, PayloadType: b.payloadType, Marker: switching || b.marker,
