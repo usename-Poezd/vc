@@ -1,0 +1,5 @@
+**
+!services/livekit/livekit-go.sh
+!services/livekit/*/build.sh
+!services/livekit/*/*.patch
+!services/livekit/**/*.go
