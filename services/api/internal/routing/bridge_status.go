@@ -51,7 +51,7 @@ func (r *Router) applyStatus(ctx context.Context, s bridgeStatus, epoch uint64) 
 			return errUnavailable
 		}
 
-		v, err := parseRoute(entry.Value(), s.Meeting, r.roles)
+		v, err := parseRoute(entry.Value(), s.Meeting, r.resources)
 		if err != nil {
 			return errUnavailable
 		}
@@ -165,7 +165,7 @@ func (r *Router) confirmStatus(s *bridgeStatus, epoch uint64, observed time.Time
 
 func (r *Router) handleStatus(msg *nats.Msg) {
 	epoch := r.reconnects()
-	s, err := parseStatus(msg.Data, msg.Subject, r.roles, r.now())
+	s, err := parseStatus(msg.Data, msg.Subject, r.resources, r.now())
 	if err != nil || r.ctx.Err() != nil || !r.connected() {
 		return
 	}

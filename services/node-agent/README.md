@@ -6,38 +6,39 @@
 
 ## Запуск
 
-Выполните `make up` **из корня репозитория**. Локально запустятся два экземпляра одного Go-модуля:
+Выполните `make up` **из корня репозитория**. Локально запустятся три экземпляра одного Go-модуля:
 
 | Контейнер Compose | Ключ в KV `nodes` | HTTP LiveKit с хоста | Метрики с хоста |
 |---|---|---|---|
-| `node-agent-origin` | `nodes.origin-1` | `127.0.0.1:7880` | `127.0.0.1:6789/metrics` |
-| `node-agent-edge` | `nodes.edge-1` | `127.0.0.1:7980` | `127.0.0.1:6790/metrics` |
+| `node-agent-mr1` | `nodes.mr-1` | Внутренний 7880 | Внутренний 6789/metrics |
+| `node-agent-mr2` | `nodes.mr-2` | Внутренний 7980 | Внутренний 6790/metrics |
+| `node-agent-mr3` | `nodes.mr-3` | Внутренний 8080 | Внутренний 6791/metrics |
 
-Внутри локальной сети Docker агенты обращаются к `livekit-origin` и `livekit-edge`, а не к `127.0.0.1`. Для пересборки только агентов на работающем стенде используйте `docker compose up --build --wait node-agent-origin node-agent-edge`.
+Внутри локальной сети Docker агенты обращаются к `livekit-mr1`, `livekit-mr2` и `livekit-mr3`, а не к `127.0.0.1`. Для пересборки только агентов на работающем стенде используйте `docker compose up --build --wait node-agent-mr1 node-agent-mr2 node-agent-mr3`.
 
 ## Конфигурация
 
 | Переменные контейнера | Что определяют |
 |---|---|
-| `NODE_ID`, `NODE_ROLE`, `PUBLIC_WS_URL` | Постоянный ID, роль `origin` или `edge` и адрес сигналинга **для клиента** |
+| `NODE_ID` | Постоянный ID ресурса; роли и публичных адресов в телеметрии нет |
 | `LIVEKIT_HEALTH_URL`, `LIVEKIT_METRICS_URL` | Внутренние адреса `/` и `/metrics` своего LiveKit |
 | `UPLINK_CAP_MBPS`, `WINDOW_SECONDS` | Лимит в Мбит/с и окно измерения от 5 до 10 секунд, по умолчанию 6 |
 | `NIC_SOURCE`, `NIC_INTERFACE` | Источник трафика и имя интерфейса для режима `host` |
 | `NATS_URL`, `NATS_PASSWORD`, `NATS_CA_FILE` | Адрес брокера, пароль пользователя `node-<NODE_ID>` и файл CA для `tls://` |
 
-**Две SFU на одном ПК:** [локальный Compose](../../compose.yaml) использует `NIC_SOURCE=livekit_metrics`. Считаются исходящие байты отдельного LiveKit, а не общий трафик машины. В `.env` меняйте `ORIGIN_UPLINK_CAP_MBPS`, `EDGE_UPLINK_CAP_MBPS` и соответствующие `*_PUBLIC_WS_URL`.
+**Три SFU на одном ПК:** [локальный Compose](../../compose.yaml) использует `NIC_SOURCE=livekit_metrics`. Считаются исходящие байты отдельного LiveKit, а не общий трафик машины. В `.env` меняйте `MR1_UPLINK_CAP_MBPS`, `MR2_UPLINK_CAP_MBPS` ; публичный origin задаётся только API_PUBLIC_URL.
 
-**Выделенный Linux-хост:** [Origin](../../compose.origin-host.yaml) или [Edge](../../compose.edge-host.yaml) запускает агент в сети хоста с `NIC_SOURCE=host`. Укажите `NIC_INTERFACE` внешнего канала. Учитывается трафик всех процессов на этом интерфейсе. Настройте VPN, адрес брокера `AGENT_NATS_HOST`, отдельный пароль агента и CA по [инструкции развёртывания](../../infrastructure.md#4-развёртывание-на-разных-хостах).
+**Выделенный Linux-хост:** [MR1](../../compose.mr1-host.yaml), [MR2](../../compose.mr2-host.yaml) или [MR3](../../compose.mr3-host.yaml) запускает агент в сети хоста с `NIC_SOURCE=host`. Укажите `NIC_INTERFACE` внешнего канала. Учитывается трафик всех процессов на этом интерфейсе. Настройте VPN, адрес брокера `AGENT_NATS_HOST`, отдельный пароль агента и CA по [инструкции развёртывания](../../infrastructure.md#4-развёртывание-на-разных-хостах).
 
 ## Диагностика
 
 Из корня репозитория на локальном стенде:
 
 ```sh
-docker compose ps node-agent-origin node-agent-edge
-docker compose logs --tail 30 node-agent-origin node-agent-edge
-curl -fsS http://127.0.0.1:7880/
-curl -fsS http://127.0.0.1:6789/metrics | grep -E '^livekit_(room_total|participant_total|node_packet_total|packet_bytes)\b'
+docker compose ps node-agent-mr1 node-agent-mr2 node-agent-mr3
+docker compose logs --tail 30 node-agent-mr1 node-agent-mr2 node-agent-mr3
+docker compose exec -T livekit-mr1 wget -qO- http://127.0.0.1:7880/
+docker compose exec -T livekit-mr1 wget -qO- http://127.0.0.1:6789/metrics | grep -E '^livekit_(room_total|participant_total|node_packet_total|packet_bytes)\b'
 ```
 
 Это проверка процессов и источника данных. Чтобы проверить, что API получил снимок и может выдать JWT, выполните [пример входа во встречу](../../api.md#пример-на-локальном-стенде).
@@ -46,7 +47,7 @@ curl -fsS http://127.0.0.1:6789/metrics | grep -E '^livekit_(room_total|particip
 - **`unhealthy`:** проверьте HTTP-порт LiveKit. Опрос идёт раз в секунду, статус меняется после двух последовательных ошибок. Сбой `/metrics` сам по себе не означает недоступность SFU.
 - **Нет свежего снимка:** проверьте NATS, имя ноды, её пароль, ACL и CA. Снимок публикуется раз в 2 секунды и сразу при смене статуса. Через 10 секунд без обновлений API перестаёт назначать участников на ноду.
 
-При обслуживании сначала остановите **только агент** командой `docker compose stop node-agent-origin`. По `SIGTERM` он пытается подтвердить запись `draining`. До остановки LiveKit убедитесь, что новые подключения не назначаются и текущие звонки закончились. После обслуживания выполните `docker compose start node-agent-origin`.
+При обслуживании сначала остановите **только агент** командой `docker compose stop node-agent-mr1`. По `SIGTERM` он пытается подтвердить запись `draining`. До остановки LiveKit убедитесь, что новые подключения не назначаются и текущие звонки закончились. После обслуживания выполните `docker compose start node-agent-mr1`.
 
 ## Разработка
 
@@ -65,3 +66,5 @@ curl -fsS http://127.0.0.1:6789/metrics | grep -E '^livekit_(room_total|particip
 go vet ./...
 go test -race ./...
 ```
+
+Роль Root/Child назначается маршрутом каждой встречи; NODE_ROLE и PUBLIC_WS_URL не используются. Телеметрия не выбирает upstream signaling/control. Поле `sfu_started_at` — положительное Unix-время `process_start_time_seconds` процесса SFU, либо null при неизвестном значении; перезапуск Agent его не меняет. API связывает маршрут с `root_started_at`: неизвестный старт или смена процесса Root запрещает новые назначения и Bridge до явного восстановления. Общая загрузка ресурса включает все его комнаты и трафик Bridge. Локальные signaling/metrics не опубликованы на хосте.

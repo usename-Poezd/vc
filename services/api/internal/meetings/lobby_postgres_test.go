@@ -27,7 +27,8 @@ func (p *lobbyPlacement) Start(context.Context, string) (string, error) {
 	}
 	return "origin", nil
 }
-func (*lobbyPlacement) Join(context.Context, string, string, string) (Connection, error) {
+func (*lobbyPlacement) RecorderNode(root string) string { return root }
+func (*lobbyPlacement) Join(context.Context, string, string, string, JoinIdentity) (Connection, error) {
 	return Connection{}, errors.New("unexpected join")
 }
 

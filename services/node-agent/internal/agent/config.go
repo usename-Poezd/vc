@@ -12,7 +12,7 @@ import (
 
 // Config загружается один раз; учётные данные не должны попадать в журналы и телеметрию.
 type Config struct {
-	NodeID, Role, PublicWSURL         string
+	NodeID                            string
 	NICSource, NICInterface           string
 	MetricsURL, HealthURL             string
 	NATSURL, NATSPassword, NATSCAFile string
@@ -26,7 +26,7 @@ var nodeIDPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 // Ошибки не содержат исходных значений, среди которых могут быть секреты.
 func LoadConfig(getenv func(string) string) (Config, error) {
 	c := Config{
-		NodeID: getenv("NODE_ID"), Role: getenv("NODE_ROLE"), PublicWSURL: getenv("PUBLIC_WS_URL"),
+		NodeID:    getenv("NODE_ID"),
 		NICSource: getenv("NIC_SOURCE"), NICInterface: getenv("NIC_INTERFACE"),
 		MetricsURL: getenv("LIVEKIT_METRICS_URL"), HealthURL: getenv("LIVEKIT_HEALTH_URL"),
 		NATSURL: getenv("NATS_URL"), NATSPassword: getenv("NATS_PASSWORD"), NATSCAFile: getenv("NATS_CA_FILE"),
@@ -35,12 +35,6 @@ func LoadConfig(getenv func(string) string) (Config, error) {
 
 	if !nodeIDPattern.MatchString(c.NodeID) {
 		return Config{}, errors.New("NODE_ID must be one safe NATS token of 1–128 characters")
-	}
-	if c.Role != "origin" && c.Role != "edge" {
-		return Config{}, errors.New("NODE_ROLE must be origin or edge")
-	}
-	if !validURL(c.PublicWSURL, "ws", "wss") {
-		return Config{}, errors.New("PUBLIC_WS_URL must be a ws or wss URL without credentials")
 	}
 
 	var err error

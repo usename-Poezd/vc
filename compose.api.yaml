@@ -20,13 +20,26 @@ services:
       NATS_URL: nats://nats:4222
       NATS_PASSWORD: ${NATS_API_PASSWORD:?run make init}
       API_JWT_SECRET: ${API_JWT_SECRET:?run make init}
-      LIVEKIT_NODES: origin-1:origin:ORIGIN,edge-1:edge:EDGE
-      ORIGIN_BRIDGE_WS_URL: ws://livekit-origin:7880
-      EDGE_BRIDGE_WS_URL: ws://livekit-edge:7980
-      ORIGIN_LIVEKIT_API_KEY: ${ORIGIN_LIVEKIT_API_KEY:?run make init}
-      ORIGIN_LIVEKIT_API_SECRET: ${ORIGIN_LIVEKIT_API_SECRET:?run make init}
-      EDGE_LIVEKIT_API_KEY: ${EDGE_LIVEKIT_API_KEY:?run make init}
-      EDGE_LIVEKIT_API_SECRET: ${EDGE_LIVEKIT_API_SECRET:?run make init}
+      API_PUBLIC_URL: ${API_PUBLIC_URL:-http://127.0.0.1:${WEB_PORT:-18082}}
+      LIVEKIT_NODES: mr-1:MR1,mr-2:MR2,mr-3:MR3
+      MR1_SIGNALING_URL: ws://livekit-mr1:7880
+      MR1_CONTROL_URL: http://livekit-mr1:7880
+      MR1_CONTROL_TOKEN: ${MR1_CONTROL_TOKEN:?run make init}
+      MR1_RECORDER_ENABLED: "true"
+      MR1_LIVEKIT_API_KEY: ${MR1_LIVEKIT_API_KEY:?run make init}
+      MR1_LIVEKIT_API_SECRET: ${MR1_LIVEKIT_API_SECRET:?run make init}
+      MR2_SIGNALING_URL: ws://livekit-mr2:7980
+      MR2_CONTROL_URL: http://livekit-mr2:7980
+      MR2_CONTROL_TOKEN: ${MR2_CONTROL_TOKEN:?run make init}
+      MR2_RECORDER_ENABLED: "false"
+      MR2_LIVEKIT_API_KEY: ${MR2_LIVEKIT_API_KEY:?run make init}
+      MR2_LIVEKIT_API_SECRET: ${MR2_LIVEKIT_API_SECRET:?run make init}
+      MR3_SIGNALING_URL: ws://livekit-mr3:8080
+      MR3_CONTROL_URL: http://livekit-mr3:8080
+      MR3_CONTROL_TOKEN: ${MR3_CONTROL_TOKEN:?run make init}
+      MR3_RECORDER_ENABLED: "false"
+      MR3_LIVEKIT_API_KEY: ${MR3_LIVEKIT_API_KEY:?run make init}
+      MR3_LIVEKIT_API_SECRET: ${MR3_LIVEKIT_API_SECRET:?run make init}
     healthcheck:
       test: [CMD, wget, -q, -T, "2", -O, /dev/null, http://127.0.0.1:8080/healthz]
       interval: 5s

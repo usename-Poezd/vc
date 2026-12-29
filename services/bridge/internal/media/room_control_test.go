@@ -192,6 +192,25 @@ func TestRoomControlOrderedGreetingsAndReadyAfterForwarding(t *testing.T) {
 	}
 }
 
+func TestRoomControlDecodesReadyEnvelope(t *testing.T) {
+	for _, ready := range [][]byte{
+		{0x0a, 0x00},
+		{0x0a, 0x80, 0x00}, // Valid protobuf, non-minimal length encoding.
+	} {
+		p, channels, sent := newControlTest(t)
+		openControlTest(t, channels, sent)
+		channels[0].receive(ready)
+		got := awaitControl(t, sent)
+		if got.to != 1 || !bytes.Equal(got.data, []byte{0x0a, 0x00}) {
+			t.Fatalf("Ready was not normalized for Root: %+v", got)
+		}
+		awaitControl(t, p.s.changed)
+		if !p.ready.Load() {
+			t.Fatal("decoded and forwarded Ready did not authorize the pair")
+		}
+	}
+}
+
 func TestRoomControlRejectsInvalidFrames(t *testing.T) {
 	for _, tc := range []struct {
 		name string

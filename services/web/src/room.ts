@@ -247,6 +247,6 @@ export async function enterRoom(
     connected = true;
     update();
   } catch {
-    await close('Не удалось подключиться к медиасерверу. Проверьте адрес LiveKit и доступность сети.');
+    await close('Не удалось подключиться. Повторите вход во встречу; прежняя сессия могла быть отозвана.');
   }
 }

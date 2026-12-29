@@ -34,7 +34,7 @@ func (r *Router) Start(ctx context.Context, meetingID string) (string, error) {
 
 		var existing route
 		if !missing {
-			existing, err = parseRoute(entry.Value(), meetingID, r.roles)
+			existing, err = parseRoute(entry.Value(), meetingID, r.resources)
 			if err != nil {
 				return "", errUnavailable
 			}
@@ -48,8 +48,8 @@ func (r *Router) Start(ctx context.Context, meetingID string) (string, error) {
 		}
 
 		if !missing {
-			origin, ok := r.nodes[existing.Origin]
-			if ok && r.usable(origin, now) {
+			origin, ok := r.nodes[existing.Root]
+			if ok && sameRootProcess(existing, origin) && r.usable(origin, now) {
 				r.mu.RUnlock()
 				return origin.ID, nil
 			}
@@ -61,13 +61,14 @@ func (r *Router) Start(ctx context.Context, meetingID string) (string, error) {
 			}
 		}
 
-		origin, ok := r.bestOrigin(now)
+		origin, ok := r.bestRoot(now)
 		r.mu.RUnlock()
 		if !ok {
 			return "", errUnavailable
 		}
 
-		next := route{Version: 1, Meeting: meetingID, Origin: origin.ID, Edges: []edge{}, Updated: now.UTC().Format(time.RFC3339Nano)}
+		next := route{Version: 1, Meeting: meetingID, Root: origin.ID, RootStarted: *origin.Started,
+			Edges: []edge{}, Updated: now.UTC().Format(time.RFC3339Nano)}
 		data, err := json.Marshal(next)
 		if err != nil {
 			return "", errUnavailable
@@ -102,7 +103,7 @@ func (r *Router) Select(ctx context.Context, meetingID string) (Node, error) {
 		return Node{}, errUnavailable
 	}
 
-	v, err := parseRoute(entry.Value(), meetingID, r.roles)
+	v, err := parseRoute(entry.Value(), meetingID, r.resources)
 	if err != nil {
 		return Node{}, errUnavailable
 	}
@@ -115,8 +116,16 @@ func (r *Router) Select(ctx context.Context, meetingID string) (Node, error) {
 	node, err := r.selectRoute(v, false, r.now())
 	probe := r.probe
 	r.mu.RUnlock()
-	if err != nil || node.ID == v.Origin || probe == nil {
+	if err != nil || node.ID == v.Root {
 		return node, err
+	}
+	if probe == nil {
+		r.mu.RLock()
+		defer r.mu.RUnlock()
+		if ctx.Err() != nil || !r.available() {
+			return Node{}, errUnavailable
+		}
+		return r.selectRoute(v, true, r.now())
 	}
 
 	var selected edge
@@ -136,8 +145,8 @@ func (r *Router) Select(ctx context.Context, meetingID string) (Node, error) {
 	if err != nil {
 		return Node{}, errUnavailable
 	}
-	latest, err := parseRoute(entry.Value(), meetingID, r.roles)
-	if err != nil || latest.Origin != v.Origin {
+	latest, err := parseRoute(entry.Value(), meetingID, r.resources)
+	if err != nil || latest.Root != v.Root || latest.RootStarted != v.RootStarted {
 		return Node{}, errUnavailable
 	}
 	r.mu.RLock()
@@ -162,6 +171,83 @@ func (r *Router) Select(ctx context.Context, meetingID string) (Node, error) {
 	// Недоступность sidecar не переносит действующие соединения,
 	// но новый участник может безопасно войти на всё ещё доступный Origin.
 	return r.selectRoute(latest, true, now)
+}
+
+// Validate проверяет конкретное назначение без смены маршрута или выбора другого MR.
+// Проверка не требует свободной ёмкости: resume не занимает дополнительного места.
+func (r *Router) Validate(ctx context.Context, meetingID string, expected Node) error {
+	if !identifier.Valid(meetingID) || !identifier.Valid(expected.ID) || ctx.Err() != nil {
+		return errUnavailable
+	}
+	entry, err := r.routes.Get(ctx, "rooms."+meetingID)
+	if err != nil {
+		return errUnavailable
+	}
+	v, err := parseRoute(entry.Value(), meetingID, r.resources)
+	if err != nil || v.Root != expected.RootID || v.RootStarted != expected.RootStartedAt {
+		return errUnavailable
+	}
+	r.mu.RLock()
+	now := r.now()
+	root, rootExists := r.nodes[v.Root]
+	node, nodeExists := r.nodes[expected.ID]
+	valid := r.available() && rootExists && nodeExists && sameRootProcess(v, root) &&
+		r.cascadeHealthy(root, now) && r.cascadeHealthy(node, now)
+	probe := r.probe
+	var selected edge
+	if expected.ID == v.Root {
+		valid = valid && expected.BridgeSession == ""
+	} else {
+		valid = false
+		for _, e := range v.Edges {
+			if e.Node == expected.ID && e.Command+":"+e.Instance == expected.BridgeSession {
+				selected = e
+				valid = r.available() && rootExists && nodeExists && sameRootProcess(v, root) &&
+					r.cascadeHealthy(root, now) && r.cascadeHealthy(node, now) && r.edgeReady(meetingID, e, now)
+				break
+			}
+		}
+	}
+	r.mu.RUnlock()
+	if !valid || ctx.Err() != nil {
+		return errUnavailable
+	}
+	if expected.ID == v.Root {
+		return nil
+	}
+	if probe == nil {
+		return errUnavailable
+	}
+	call, cancel := context.WithTimeout(ctx, 250*time.Millisecond)
+	status, err := probe(call, v, selected)
+	cancel()
+	if err != nil {
+		return errUnavailable
+	}
+	entry, err = r.routes.Get(ctx, "rooms."+meetingID)
+	if err != nil {
+		return errUnavailable
+	}
+	latest, err := parseRoute(entry.Value(), meetingID, r.resources)
+	if err != nil || latest.Root != v.Root || latest.RootStarted != v.RootStarted {
+		return errUnavailable
+	}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	now = r.now()
+	root, rootExists = r.nodes[v.Root]
+	node, nodeExists = r.nodes[expected.ID]
+	if ctx.Err() != nil || !r.available() || !rootExists || !nodeExists || !sameRootProcess(latest, root) ||
+		!r.cascadeHealthy(root, now) || !r.cascadeHealthy(node, now) || !probeMatches(&status, &v, &selected, now) {
+		return errUnavailable
+	}
+	for _, e := range latest.Edges {
+		if e.Node == selected.Node && e.Upstream == selected.Upstream && e.Generation == selected.Generation &&
+			e.Command == selected.Command && e.Instance == selected.Instance && r.edgeReady(meetingID, e, now) {
+			return nil
+		}
+	}
+	return errUnavailable
 }
 
 func probeMatches(s *bridgeStatus, v *route, e *edge, now time.Time) bool {

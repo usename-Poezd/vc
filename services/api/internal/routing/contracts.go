@@ -13,19 +13,23 @@ var errorCodePattern = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 const freshness = 10 * time.Second
 const assignmentMbps = 2.0
 
-// Node содержит публичную точку сигнализации, но не учётные данные узла.
+// Resource содержит только доверенную конфигурацию медиаресурса.
+type Resource struct {
+	ID, SignalingURL, ManagementURL, ManagementToken string
+	Recorder                                         bool
+}
+
+// Node связывает вход с маршрутом конкретной встречи без внутренних адресов.
 type Node struct {
-	ID, URL string
-	// Только для Edge после проверки живой пары перед выдачей JWT.
-	BridgeSession string
+	ID, RootID, BridgeSession string
+	RootStartedAt             float64
 }
 
 type snapshot struct {
-	ID      string `json:"node_id"`
-	Role    string `json:"role"`
-	URL     string `json:"public_ws_url"`
-	Status  string `json:"status"`
-	Healthy bool   `json:"sfu_healthy"`
+	ID      string   `json:"node_id"`
+	Status  string   `json:"status"`
+	Healthy bool     `json:"sfu_healthy"`
+	Started *float64 `json:"sfu_started_at"`
 
 	Source    string   `json:"nic_source"`
 	Capacity  float64  `json:"uplink_cap_mbps"`
@@ -41,16 +45,17 @@ type snapshot struct {
 }
 
 type route struct {
-	Version int    `json:"version"`
-	Meeting string `json:"meeting_id"`
-	Origin  string `json:"origin_node_id"`
-	Edges   []edge `json:"edges"`
-	Updated string `json:"updated_at"`
+	Version     int     `json:"version"`
+	Meeting     string  `json:"meeting_id"`
+	Root        string  `json:"root_node_id"`
+	RootStarted float64 `json:"root_started_at"`
+	Edges       []edge  `json:"edges"`
+	Updated     string  `json:"updated_at"`
 }
 
 type edge struct {
 	Node       string `json:"node_id"`
-	Upstream   string `json:"upstream_node_id"`
+	Upstream   string `json:"parent_id"`
 	Generation uint64 `json:"generation"`
 	Command    string `json:"command_id"`
 

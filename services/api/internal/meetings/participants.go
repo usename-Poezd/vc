@@ -25,7 +25,10 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request, p Principal) erro
 		joinID := rand.Text()
 		var err error
 		// Placement and admission commit share the meeting lock with end.
-		connection, err = h.placement.Join(r.Context(), m.ID, p.UserID, joinID)
+		identity := JoinIdentity{IsHost: m.host(p), Name: p.DisplayName,
+			DefaultMicrophone: m.DefaultPermissions.Microphone,
+			DefaultCamera:     m.DefaultPermissions.Camera, DefaultScreen: m.DefaultPermissions.Screen}
+		connection, err = h.placement.Join(r.Context(), m.ID, p.UserID, joinID, identity)
 		if err != nil {
 			return noCapacity
 		}
@@ -42,12 +45,16 @@ func (h *handler) join(w http.ResponseWriter, r *http.Request, p Principal) erro
 		}
 
 		connection.ExpiresAt = connection.ExpiresAt.UTC()
-		return insertParticipant(r.Context(), tx, m.ID, p.UserID, connection.NodeID, joinID, m.host(p), p.DisplayName)
+		if err := insertParticipant(r.Context(), tx, m.ID, p.UserID, connection.NodeID, joinID, m.host(p), p.DisplayName); err != nil {
+			return err
+		}
+		return insertCandidate(r.Context(), tx, m.ID, p.UserID, joinID, connection, identity)
 	})
 	if err != nil {
 		return err
 	}
 
+	w.Header().Set("Cache-Control", "no-store")
 	writeJSON(w, http.StatusOK, connection)
 	return nil
 }

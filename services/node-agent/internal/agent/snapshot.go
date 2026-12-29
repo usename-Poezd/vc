@@ -8,11 +8,10 @@ import (
 // Snapshot описывает состояние узла для публикации; nil означает неизвестное значение,
 // а не нулевую нагрузку. Неизвестные поля сохраняются в JSON как null.
 type Snapshot struct {
-	NodeID      string `json:"node_id"`
-	Role        string `json:"role"`
-	PublicWSURL string `json:"public_ws_url"`
-	Status      string `json:"status"`
-	SFUHealthy  bool   `json:"sfu_healthy"`
+	NodeID       string   `json:"node_id"`
+	Status       string   `json:"status"`
+	SFUHealthy   bool     `json:"sfu_healthy"`
+	SFUStartedAt *float64 `json:"sfu_started_at"`
 
 	NICSource       string   `json:"nic_source"`
 	UplinkCapMbps   float64  `json:"uplink_cap_mbps"`
@@ -29,7 +28,7 @@ type Snapshot struct {
 }
 
 func initialSnapshot(c Config) Snapshot {
-	return Snapshot{NodeID: c.NodeID, Role: c.Role, PublicWSURL: c.PublicWSURL, Status: "unhealthy", NICSource: c.NICSource, UplinkCapMbps: c.UplinkCapMbps}
+	return Snapshot{NodeID: c.NodeID, Status: "unhealthy", NICSource: c.NICSource, UplinkCapMbps: c.UplinkCapMbps}
 }
 
 // Хранилище связывает планировщик с публикацией без очереди устаревших снимков.

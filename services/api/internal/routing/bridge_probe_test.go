@@ -10,8 +10,8 @@ import (
 func probeTestRouter(t *testing.T) (*Router, *memoryStore, route) {
 	t.Helper()
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
 	v := initialRoute()
 	v.Edges = []edge{readyEdge("edge-a", "origin-a")}
 	install(t, r, store, v)
@@ -101,6 +101,11 @@ func TestViewerProbeRechecksCASAndNodeAvailability(t *testing.T) {
 		}},
 		{name: "failed during probe", want: "origin-a", act: func(r *Router, _ *memoryStore, v route) {
 			ackBridge(t, r, v.Edges[0], "failed")
+		}},
+		{name: "Root process restarted during probe", act: func(r *Router, _ *memoryStore, v route) {
+			n := r.nodes[v.Root]
+			n.Started = ptr(testSFUStarted + 1)
+			r.nodes[v.Root] = n
 		}},
 		{name: "origin unavailable", act: func(r *Router, _ *memoryStore, _ route) {
 			n := r.nodes["origin-a"]

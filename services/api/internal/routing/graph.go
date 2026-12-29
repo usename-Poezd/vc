@@ -6,16 +6,16 @@ import (
 	"dipl/api/internal/identifier"
 )
 
-func parseRoute(data []byte, meeting string, roles map[string]string) (route, error) {
+func parseRoute(data []byte, meeting string, resources map[string]Resource) (route, error) {
 	var v route
-	if decode(data, &v, "version", "meeting_id", "origin_node_id", "edges", "updated_at") != nil {
+	if decode(data, &v, "version", "meeting_id", "root_node_id", "root_started_at", "edges", "updated_at") != nil {
 		return v, errUnavailable
 	}
 
-	if v.Version != 1 || v.Meeting != meeting || !identifier.Valid(meeting) || roles[v.Origin] != "origin" || v.Edges == nil {
+	if v.Version != 1 || v.Meeting != meeting || !identifier.Valid(meeting) || resources[v.Root].ID != v.Root || v.Root == "" || v.Edges == nil {
 		return v, errUnavailable
 	}
-	if _, ok := timestamp(v.Updated); !ok {
+	if _, ok := timestamp(v.Updated); !ok || !finite(v.RootStarted) || v.RootStarted <= 0 {
 		return v, errUnavailable
 	}
 
@@ -25,25 +25,21 @@ func parseRoute(data []byte, meeting string, roles map[string]string) (route, er
 	}
 	_ = json.Unmarshal(data, &raw)
 
-	byID := make(map[string]int, len(v.Edges))
+	seen := make(map[string]bool, len(v.Edges))
 	for i := range v.Edges {
 		e := &v.Edges[i]
-		if decode(raw.Edges[i], e, "node_id", "upstream_node_id", "generation", "command_id", "state") != nil || roles[e.Node] != "edge" || !identifier.Valid(e.Upstream) || e.Generation == 0 || !uuidPattern.MatchString(e.Command) {
+		if decode(raw.Edges[i], e, "node_id", "parent_id", "generation", "command_id", "state") != nil || resources[e.Node].ID != e.Node || e.Node == "" || e.Generation == 0 || !uuidPattern.MatchString(e.Command) {
 			return v, errUnavailable
 		}
 
-		if _, exists := byID[e.Node]; exists {
+		if seen[e.Node] || e.Node == v.Root || e.Upstream != v.Root {
 			return v, errUnavailable
 		}
-		byID[e.Node] = i
+		seen[e.Node] = true
 
 		if validateEdgeState(raw.Edges[i], e) != nil {
 			return v, errUnavailable
 		}
-	}
-
-	if validateRouteGraph(&v, byID) != nil {
-		return v, errUnavailable
 	}
 
 	return v, nil
@@ -79,33 +75,6 @@ func validateEdgeState(data []byte, e *edge) error {
 		}
 	} else if e.Until != "" {
 		return errUnavailable
-	}
-
-	return nil
-}
-
-func validateRouteGraph(v *route, byID map[string]int) error {
-	// Трёхцветный обход обнаруживает циклы за линейное время, в том числе в глубоких каскадах.
-	colors := make(map[string]uint8, len(v.Edges))
-
-	for _, e := range v.Edges {
-		current := e.Node
-		var path []string
-
-		for current != v.Origin && colors[current] != 2 {
-			i, exists := byID[current]
-			if !exists || colors[current] == 1 {
-				return errUnavailable
-			}
-
-			colors[current] = 1
-			path = append(path, current)
-			current = v.Edges[i].Upstream
-		}
-
-		for _, id := range path {
-			colors[id] = 2
-		}
 	}
 
 	return nil

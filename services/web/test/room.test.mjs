@@ -11,7 +11,7 @@ const hostState = () => ({ is_host: true, count: 2, roster: ['student', 'teacher
     { user_id: 'student', participant_sid: 'PA_student', permissions: { microphone: false, camera: true, screen: false } },
   ] });
 
-async function setup({ state = ownState(), command } = {}) {
+async function setup({ state = ownState(), command, connectError } = {}) {
   const dom = browser();
   const calls = [], events = [], messages = [], exits = [];
   class Call {
@@ -27,7 +27,10 @@ async function setup({ state = ownState(), command } = {}) {
     get count() { return this.control.participation.count; }
     enabled() { return false; }
     allowed(source) { return this.permissions[source]; }
-    async connect(url, token) { events.push(['connect', url, token]); }
+    async connect(url, token) {
+      events.push(['connect', url, token]);
+      if (connectError) throw connectError;
+    }
     async disconnect() { this.disconnects++; events.push(['disconnect']); }
     async toggle() { this.toggles++; }
     async startAudio() {}
@@ -47,6 +50,15 @@ async function setup({ state = ownState(), command } = {}) {
   return { ...dom, calls, events, messages, exits, state,
     async close() { dom.get('#leave').onclick?.(); await flush(); } };
 }
+
+test('a rejected signaling session closes locally and asks for a fresh manual join without retrying its token', async () => {
+  const app = await setup({ connectError: new Error('unauthorized') });
+  assert.equal(app.get('#room').hidden, true);
+  assert.equal(app.calls[0].disconnects, 1);
+  assert.deepEqual(app.events, [['connect', edge.ws_url, edge.token], ['disconnect']]);
+  assert.match(app.exits[0], /Повторите вход во встречу/);
+  assert.equal(app.timers.size, 0);
+});
 
 for (const state of [ownState(), hostState()]) {
   test(`everyone can raise and withdraw their own hand (host=${state.is_host}) without device capture`, async () => {

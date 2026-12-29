@@ -16,12 +16,10 @@ cp -R "$(go env GOMODCACHE)/$module" server
 chmod -R u+w server
 cd server
 for patch in audio-slots room-control vp9-relay dd-padding; do
-    git apply --no-index "$root/patches/$patch.patch"
+    git apply --no-index --unidiff-zero "$root/patches/$patch.patch"
 done
-# These versions already have checksums in upstream go.sum.
-go mod edit -require=github.com/nats-io/nats.go@v1.53.1 -require=github.com/nats-io/nkeys@v0.4.16 -require=github.com/nats-io/nuid@v1.0.1
-mkdir pkg/audio pkg/roomcontrol
-for pkg in audio roomcontrol rtc service sfu sfu/videolayerselector; do
+for pkg in audio roomcontrol rtc service sfu sfu/videolayerselector sfu/datachannel; do
+    mkdir -p "pkg/$pkg"
     cp "$root/$pkg/"*.go "pkg/$pkg/"
 done
 export GOFLAGS="${GOFLAGS:-} -mod=readonly"

@@ -104,6 +104,56 @@ func snapshot(members []*Member, user string) ControlEvent {
 	return ControlEvent{Event: "snapshot", Participation: p}
 }
 
+// Snapshot chunks are enqueued atomically with respect to subsequent deltas.
+// Self and role are stable across chunks; Count describes this chunk so the
+// browser can assemble a complete roster without exposing internal references.
+func snapshots(members []*Member, user string) []ControlEvent {
+	full := snapshot(members, user)
+	if full.Participation == nil {
+		return []ControlEvent{full}
+	}
+	p := full.Participation
+	events := make([]ControlEvent, 0, (len(p.Roster)+31)/32)
+	for start := 0; start < len(p.Roster); {
+		end := min(start+32, len(p.Roster))
+		for {
+			part := *p
+			part.Roster = p.Roster[start:end]
+			part.Count = len(part.Roster)
+			first, last := part.Roster[0], part.Roster[len(part.Roster)-1]
+			lo := sort.Search(len(p.Hands), func(i int) bool { return p.Hands[i].User >= first })
+			hi := sort.Search(len(p.Hands), func(i int) bool { return p.Hands[i].User > last })
+			part.Hands = p.Hands[lo:hi]
+			if p.Participants != nil {
+				all := *p.Participants
+				lo := sort.Search(len(all), func(i int) bool { return all[i].User >= first })
+				hi := sort.Search(len(all), func(i int) bool { return all[i].User > last })
+				items := all[lo:hi]
+				part.Participants = &items
+			}
+			if len(p.DisplayNames) != 0 {
+				part.DisplayNames = make(map[string]string, len(part.Roster))
+				for _, id := range part.Roster {
+					if name := p.DisplayNames[id]; name != "" {
+						part.DisplayNames[id] = name
+					}
+				}
+			}
+			event := ControlEvent{Event: "snapshot", Participation: &part, More: end < len(p.Roster)}
+			data, _ := json.Marshal(event)
+			if len(data) <= 65536 {
+				event.encoded = data
+				events = append(events, event)
+				start = end
+				break
+			}
+			// The validated field limits guarantee that a single member fits.
+			end = start + (end-start)/2
+		}
+	}
+	return events
+}
+
 var errInvalidControl = errors.New("invalid_request")
 
 func parseControl(data []byte) (ControlRequest, error) {

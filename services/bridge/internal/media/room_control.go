@@ -1,17 +1,17 @@
 package media
 
 import (
-	"bytes"
 	"errors"
 	"sync"
 	"sync/atomic"
 
 	"github.com/google/uuid"
 	"github.com/pion/webrtc/v4"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 const (
-	roomControlLabel   = "vks.roomcontrol.v1"
+	roomControlLabel   = "vks.roomcontrol.v2"
 	controlQueueSize   = 128
 	controlFrameLimit  = 16384
 	controlBufferLimit = 1 << 20
@@ -115,6 +115,18 @@ func (p *roomControl) onOpen(i int) {
 	p.mu.Unlock()
 }
 
+// Ready is the empty message in EdgeMessage field 1. Decode its protobuf
+// envelope instead of depending on a particular canonical byte encoding.
+func isReady(data []byte) bool {
+	field, kind, n := protowire.ConsumeTag(data)
+	if n < 0 || field != 1 || kind != protowire.BytesType {
+		return false
+	}
+	data = data[n:]
+	value, n := protowire.ConsumeBytes(data)
+	return n >= 0 && n == len(data) && len(value) == 0
+}
+
 func (p *roomControl) receive(from int, msg webrtc.DataChannelMessage) {
 	if p.s.ctx.Err() != nil {
 		return
@@ -127,13 +139,17 @@ func (p *roomControl) receive(from int, msg webrtc.DataChannelMessage) {
 	if from == 0 {
 		p.mu.Lock()
 		if !p.edgeStarted {
-			if !bytes.Equal(msg.Data, []byte{0x0a, 0x00}) {
+			if !isReady(msg.Data) {
 				p.mu.Unlock()
 				p.s.fail(errRoomControl)
 				return
 			}
 			p.edgeStarted = true
 			frame.ready = true
+			// Root deliberately rejects ambiguous/noncanonical control
+			// frames. Normalize the validated empty Ready envelope before
+			// forwarding, so both sides agree on the readiness gate.
+			frame.data = []byte{0x0a, 0x00}
 		}
 		p.mu.Unlock()
 	}

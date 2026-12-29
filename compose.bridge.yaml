@@ -9,8 +9,3 @@ x-media: &media
 services:
   bridge:
     <<: *media
-    depends_on:
-      livekit-edge: {condition: service_healthy}
-    environment:
-      NODE_ID: edge-1
-      NATS_PASSWORD: ${NATS_BRIDGE_EDGE_PASSWORD:?set bridge NATS password}

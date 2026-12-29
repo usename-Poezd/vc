@@ -2,9 +2,9 @@ global:
   scrape_interval: 5s
   scrape_timeout: 2s
   external_labels:
-    media_host: edge
+    media_host: mr-1
 scrape_configs:
-  - job_name: livekit-edge
+  - job_name: livekit-mr1
     metrics_path: /metrics
     static_configs:
-      - targets: [127.0.0.1:6790]
+      - targets: [livekit-mr1:6789]

@@ -1,15 +1,12 @@
 package rtc
 
 import (
-	"bufio"
 	"context"
-	"encoding/json"
-	"os/exec"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
-	"github.com/nats-io/nats.go"
 	"github.com/pion/webrtc/v4"
 
 	"github.com/livekit/livekit-server/pkg/roomcontrol"
@@ -19,42 +16,11 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func bridgeControlTestRoom(t *testing.T) (*Room, string) {
+func bridgeControlTestRoom(t *testing.T) *Room {
 	t.Helper()
-	binary, err := exec.LookPath("nats-server")
-	if err != nil {
-		t.Skip("NATS integration requires nats-server on PATH")
-	}
-	cmd := exec.Command(binary, "-a", "127.0.0.1", "-p", "-1", "--user", "audio-origin-1", "--pass", "secret")
-	stderr, err := cmd.StderrPipe()
-	require.NoError(t, err)
-	require.NoError(t, cmd.Start())
-	exited, ready := make(chan struct{}), make(chan string, 1)
-	go func() { _ = cmd.Wait(); close(exited) }()
-	t.Cleanup(func() { _ = cmd.Process.Kill(); <-exited })
-	go func() {
-		scanner := bufio.NewScanner(stderr)
-		for scanner.Scan() {
-			if _, address, found := strings.Cut(scanner.Text(), "Listening for client connections on "); found {
-				select {
-				case ready <- "nats://" + strings.TrimSpace(address):
-				default:
-				}
-			}
-		}
-	}()
-	var endpoint string
-	select {
-	case endpoint = <-ready:
-	case <-exited:
-		t.Fatal("NATS exited before listening")
-	case <-time.After(4 * time.Second):
-		t.Fatal("NATS did not begin listening")
-	}
-	bus, err := roomcontrol.Connect("origin-1", endpoint, "secret", "")
-	require.NoError(t, err)
-	t.Cleanup(bus.Close)
-	return &Room{protoRoom: &livekit.Room{Name: "meeting"}, control: bus.BindRoom("meeting"), closed: make(chan struct{})}, endpoint
+	control := roomcontrol.NewRoom("origin-1", "meeting")
+	t.Cleanup(control.Close)
+	return &Room{protoRoom: &livekit.Room{Name: "meeting"}, control: control, closed: make(chan struct{})}
 }
 
 func bridgeControlTestParticipant(t *testing.T) *ParticipantImpl {
@@ -66,14 +32,14 @@ func bridgeControlTestParticipant(t *testing.T) *ParticipantImpl {
 	grants.Video.RoomJoin = true
 	grants.Video.Room = "meeting"
 	grants.Video.SetCanUpdateOwnMetadata(false)
-	grants.Attributes = map[string]string{"vks_origin_id": "origin-1", "vks_bridge_command": "11111111-2222-4333-8444-abcdefabcdef"}
+	grants.Attributes = map[string]string{"vks_root_id": "origin-1", "vks_root_started_at": strconv.FormatFloat(controlProcessStartedAt(), 'g', -1, 64), "vks_bridge_command": "11111111-2222-4333-8444-abcdefabcdef"}
 	p.grants.Store(grants)
 	t.Cleanup(func() { _ = p.Close(true, types.ParticipantCloseReasonClientRequestLeave, false); <-p.CloseDone() })
 	return p
 }
 
 func TestBridgeControlSignedCoordinates(t *testing.T) {
-	r, _ := bridgeControlTestRoom(t)
+	r := bridgeControlTestRoom(t)
 	p := bridgeControlTestParticipant(t)
 	original := p.ClaimGrants()
 	origin, edge, command, valid := r.bridgeCoordinates(p)
@@ -82,13 +48,13 @@ func TestBridgeControlSignedCoordinates(t *testing.T) {
 	require.Equal(t, "edge-1", edge)
 	require.Equal(t, original.Attributes["vks_bridge_command"], command)
 	cases := map[string]func(*auth.ClaimGrants){
-		"missing origin":       func(g *auth.ClaimGrants) { delete(g.Attributes, "vks_origin_id") },
-		"wrong endpoint":       func(g *auth.ClaimGrants) { g.Attributes["vks_origin_id"] = "other-origin" },
-		"same endpoints":       func(g *auth.ClaimGrants) { g.Attributes["vks_origin_id"] = "edge-1" },
+		"missing origin":       func(g *auth.ClaimGrants) { delete(g.Attributes, "vks_root_id") },
+		"wrong endpoint":       func(g *auth.ClaimGrants) { g.Attributes["vks_root_id"] = "other-origin" },
+		"same endpoints":       func(g *auth.ClaimGrants) { g.Attributes["vks_root_id"] = "edge-1" },
 		"missing command":      func(g *auth.ClaimGrants) { delete(g.Attributes, "vks_bridge_command") },
 		"noncanonical command": func(g *auth.ClaimGrants) { g.Attributes["vks_bridge_command"] = strings.ToUpper(command) },
-		"human claim":          func(g *auth.ClaimGrants) { g.Attributes["vks_join_id"] = "join" },
-		"empty human claim":    func(g *auth.ClaimGrants) { g.Attributes["vks_join_id"] = "" },
+		"human claim":          func(g *auth.ClaimGrants) { g.Attributes["vks_session_id"] = "join" },
+		"empty human claim":    func(g *auth.ClaimGrants) { g.Attributes["vks_session_id"] = "" },
 		"edge admission claim": func(g *auth.ClaimGrants) { g.Attributes["vks_bridge_session"] = "command:instance" },
 		"another room":         func(g *auth.ClaimGrants) { g.Video.Room = "another" },
 		"no room join":         func(g *auth.ClaimGrants) { g.Video.RoomJoin = false },
@@ -119,26 +85,11 @@ func TestBridgeControlSignedCoordinates(t *testing.T) {
 }
 
 func TestPermissionManagedTransportWithoutAudioSlots(t *testing.T) {
-	r, endpoint := bridgeControlTestRoom(t)
-	api, err := nats.Connect(endpoint, nats.UserInfo("audio-origin-1", "secret"))
-	require.NoError(t, err)
-	defer api.Close()
-	_, err = api.Subscribe("roomctl.api.admit.origin-1", func(msg *nats.Msg) {
-		admission := roomcontrol.Admission{
-			Version: 1, Meeting: "meeting", User: "alice", Join: "join",
-			Node: "origin-1", Origin: "origin-1", Generation: 1,
-		}
-		data, err := json.Marshal(admission)
-		if err == nil {
-			_ = msg.Respond(data)
-		}
-	})
-	require.NoError(t, err)
-	require.NoError(t, api.Flush())
+	r := bridgeControlTestRoom(t)
 	p := permissionParticipant(t)
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	session, err := r.AdmitControl(ctx, string(p.Identity()), "join", string(p.ID()), "")
+	session, err := r.RegisterControl(ctx, roomcontrol.Claims{User: string(p.Identity()), Session: "11111111-2222-4333-8444-abcdefabcdef", Root: "origin-1"}, string(p.ID()), "")
 	require.NoError(t, err)
 	defer session.Close()
 	require.True(t, r.BindControlParticipant(p, session))
@@ -152,7 +103,7 @@ func TestPermissionManagedTransportWithoutAudioSlots(t *testing.T) {
 }
 
 func TestBridgeControlStaleOpenCannotReplaceRegistration(t *testing.T) {
-	r, _ := bridgeControlTestRoom(t)
+	r := bridgeControlTestRoom(t)
 	previous, current := bridgeControlTestParticipant(t), bridgeControlTestParticipant(t)
 	require.True(t, r.BindControlParticipant(previous, nil))
 	require.True(t, r.BindControlParticipant(current, nil))

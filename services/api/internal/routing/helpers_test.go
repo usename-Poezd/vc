@@ -15,6 +15,7 @@ var testNow = time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
 const commandID = "12345678-1234-1234-1234-123456789abc"
 const instanceID = "abcdef01-1234-1234-1234-123456789abc"
 const otherInstance = "abcdef02-1234-1234-1234-123456789abc"
+const testSFUStarted = 1_798_000_000.0
 
 func ptr[T any](v T) *T        { return &v }
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
@@ -30,18 +31,32 @@ func marshal(t *testing.T, v any) []byte {
 	return b
 }
 
-func healthy(id, role string, used float64) nodeRecord {
-	return nodeRecord{snapshot: snapshot{ID: id, Role: role, URL: "wss://" + id + ".example.test", Status: "online", Healthy: true, Source: "host", Capacity: 100, Used: ptr(used), Available: ptr(math.Max(0, 100-used)), Updated: stamp(testNow)}, created: testNow}
+func healthy(id string, used float64) nodeRecord {
+	return nodeRecord{snapshot: snapshot{ID: id, Status: "online", Healthy: true, Started: ptr(testSFUStarted), Source: "host", Capacity: 100, Used: ptr(used), Available: ptr(math.Max(0, 100-used)), Updated: stamp(testNow)}, created: testNow}
+}
+
+func testResources() map[string]Resource {
+	resources := make(map[string]Resource)
+	for _, id := range []string{"origin-a", "origin-b", "edge-a", "edge-b", "edge-c"} {
+		resources[id] = Resource{ID: id, SignalingURL: "ws://" + id + ":7880", ManagementURL: "http://" + id + ":7980",
+			ManagementToken: "test-control-token-at-least-32-bytes", Recorder: id == "origin-a"}
+	}
+	return resources
 }
 
 func newTestRouter() (*Router, *memoryStore) {
 	store := &memoryStore{}
-	r := &Router{ctx: context.Background(), roles: map[string]string{"origin-a": "origin", "origin-b": "origin", "edge-a": "edge", "edge-b": "edge", "edge-c": "edge"}, routes: store, now: func() time.Time { return testNow }, connected: func() bool { return true }, reconnects: func() uint64 { return 0 }, synced: true, nodes: map[string]nodeRecord{}, revisions: map[string]uint64{}, statuses: map[string]statusRecord{}}
+	r := &Router{ctx: context.Background(), resources: testResources(), routes: store, now: func() time.Time { return testNow }, connected: func() bool { return true }, reconnects: func() uint64 { return 0 }, synced: true, nodes: map[string]nodeRecord{}, revisions: map[string]uint64{}, statuses: map[string]statusRecord{}}
+	r.probe = func(_ context.Context, v route, e edge) (bridgeStatus, error) {
+		s := confirmation(e)
+		s.Meeting = v.Meeting
+		return s, nil
+	}
 	return r, store
 }
 
 func initialRoute() route {
-	return route{Version: 1, Meeting: "meeting", Origin: "origin-a", Edges: []edge{}, Updated: stamp(testNow)}
+	return route{Version: 1, Meeting: "meeting", Root: "origin-a", RootStarted: testSFUStarted, Edges: []edge{}, Updated: stamp(testNow)}
 }
 
 func readyEdge(id, upstream string) edge {
@@ -59,7 +74,9 @@ func install(t *testing.T, r *Router, store *memoryStore, v route) {
 	store.revision++
 
 	for _, e := range v.Edges {
-		r.statuses[statusKey(v.Meeting, e.Node)] = statusRecord{bridgeStatus: confirmation(e)}
+		s := confirmation(e)
+		s.Meeting = v.Meeting
+		r.statuses[statusKey(v.Meeting, e.Node)] = statusRecord{bridgeStatus: s}
 	}
 }
 

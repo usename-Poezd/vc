@@ -2,22 +2,15 @@ package meetings
 
 import (
 	"context"
-	"crypto/rand"
-	"encoding/json"
 	"errors"
-	"net/http"
-	"net/http/httptest"
-	"os"
-	"strings"
 	"testing"
 	"time"
 
+	"dipl/api/internal/mediaresource"
 	"github.com/jackc/pgx/v5"
-	"github.com/nats-io/nats.go"
 )
 
-// The explicitly supplied database must be disposable and migrated. All changes,
-// including HTTP commits, remain inside an outer transaction that is rolled back.
+// Nested transactions keep HTTP fixture changes inside their caller's rollback.
 type admissionPostgresDB struct{ pgx.Tx }
 
 func (db admissionPostgresDB) BeginTx(ctx context.Context, _ pgx.TxOptions) (pgx.Tx, error) {
@@ -33,193 +26,238 @@ func (p *admissionPlacement) Start(context.Context, string) (string, error) {
 	p.starts++
 	return "origin", nil
 }
-func (p *admissionPlacement) Join(_ context.Context, meeting, user, join string) (Connection, error) {
+func (*admissionPlacement) RecorderNode(root string) string { return root }
+func (p *admissionPlacement) Join(_ context.Context, meeting, user, join string, _ JoinIdentity) (Connection, error) {
 	p.joins++
-	return Connection{MeetingID: meeting, NodeID: p.node, Token: "test-token", AudioMode: "native"}, nil
+	return Connection{MeetingID: meeting, NodeID: p.node, RootID: "origin", RootStartedAt: 1, BridgeSession: "command:instance", Token: "test-token", AudioMode: "native", ExpiresAt: time.Now().Add(time.Minute)}, nil
 }
 
-type lifecycleBroker struct {
-	reply    string
-	err      error
-	requests map[string][]byte
-}
-
-func (b *lifecycleBroker) RequestWithContext(_ context.Context, subject string, data []byte) (*nats.Msg, error) {
-	if b.requests == nil {
-		b.requests = map[string][]byte{}
+func (f *expiryFixture) candidate(meeting, user, session, node string) SessionRequest {
+	f.t.Helper()
+	expires := time.Now().Add(time.Minute)
+	bridge := "command:instance"
+	if node == "origin" {
+		bridge = ""
 	}
-	b.requests[subject] = data
-	return &nats.Msg{Data: []byte(b.reply)}, b.err
-}
-
-func TestAdmissionPostgresLifecycleAndGenerations(t *testing.T) {
-	url := os.Getenv("TEST_PERMISSION_DATABASE_URL")
-	if url == "" {
-		t.Skip("requires explicitly supplied disposable migrated PostgreSQL")
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	conn, err := pgx.Connect(ctx, url)
+	tx, err := f.runtime.Begin(f.ctx)
 	if err != nil {
-		t.Fatal(err)
-	}
-	defer conn.Close(context.Background())
-	tx, err := conn.Begin(ctx)
-	if err != nil {
-		t.Fatal(err)
+		f.t.Fatal(err)
 	}
 	defer tx.Rollback(context.Background())
-	id := "admission_" + rand.Text()
-	if _, err = tx.Exec(ctx, `INSERT INTO meetings(meeting_id,title,owner_user_id,default_camera) VALUES ($1,'Admission test','host',true)`, id); err != nil {
-		t.Fatal(err)
+	if _, err = tx.Exec(f.ctx, `SELECT meeting_id FROM meetings WHERE meeting_id=$1 FOR UPDATE`, meeting); err != nil {
+		f.t.Fatal(err)
 	}
-	if _, err = tx.Exec(ctx, `SET LOCAL ROLE api`); err != nil {
-		t.Fatal(err)
+	identity := JoinIdentity{Name: "Test person", DefaultCamera: true}
+	if err = insertParticipant(f.ctx, tx, meeting, user, node, session, false, identity.Name); err != nil {
+		f.t.Fatal(err)
 	}
-	placement := &admissionPlacement{node: "edge"}
-	h := &handler{db: admissionPostgresDB{tx}, placement: placement}
-	request := func(op operation, p Principal) *httptest.ResponseRecorder {
-		t.Helper()
-		h.authenticate = func(*http.Request) (Principal, error) { return p, nil }
-		r := httptest.NewRequest("POST", "/", strings.NewReader(`{}`)).WithContext(ctx)
-		r.SetPathValue("meeting_id", id)
-		w := httptest.NewRecorder()
-		h.wrap(op)(w, r)
-		return w
+	if err = insertCandidate(f.ctx, tx, meeting, user, session, Connection{NodeID: node, RootID: "origin", RootStartedAt: 1, BridgeSession: bridge, ExpiresAt: expires}, identity); err != nil {
+		f.t.Fatal(err)
 	}
-	host := Principal{UserID: "host", Organizer: true}
-	for range 2 {
-		if w := request(h.changeState("start"), host); w.Code != 200 {
-			t.Fatalf("start=%d %s", w.Code, w.Body)
-		}
+	if err = tx.Commit(f.ctx); err != nil {
+		f.t.Fatal(err)
 	}
-	if placement.starts != 1 {
-		t.Fatal("repeated start reassigned Origin/recording")
-	}
-	roles := map[string]string{"origin": "origin", "edge": "edge", "edge2": "edge"}
-	req := admissionRequest{Version: 1, MeetingID: id, UserID: "student", JoinID: "unjoined", NodeID: "edge"}
-	if _, err := readAdmission(ctx, tx, roles, req); !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatalf("unjoined=%v", err)
-	}
-	student := Principal{UserID: "student", MeetingID: id}
-	if w := request(h.join, student); w.Code != 200 {
-		t.Fatalf("join=%d %s", w.Code, w.Body)
-	}
-	if err := tx.QueryRow(ctx, `SELECT join_id FROM meeting_participants WHERE meeting_id=$1 AND user_id='student'`, id).Scan(&req.JoinID); err != nil {
-		t.Fatal(err)
-	}
-	first, err := readAdmission(ctx, tx, roles, req)
-	if err != nil || first.Generation != 1 || first.IsHost || first.OriginID != "origin" || first.DefaultPermissions != (MediaPermissions{Camera: true}) {
-		t.Fatalf("first admission=%+v %v", first, err)
-	}
-	old := req
-	placement.node = "edge2"
-	if w := request(h.join, student); w.Code != 200 {
-		t.Fatalf("rejoin=%d %s", w.Code, w.Body)
-	}
-	if _, err := readAdmission(ctx, tx, roles, old); !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatal("stale admission survived manual join")
-	}
-	req.NodeID = "edge2"
-	if err := tx.QueryRow(ctx, `SELECT join_id FROM meeting_participants WHERE meeting_id=$1 AND user_id='student'`, id).Scan(&req.JoinID); err != nil {
-		t.Fatal(err)
-	}
-	second, err := readAdmission(ctx, tx, roles, req)
-	if err != nil || second.Generation != 2 || second.IsHost {
-		t.Fatalf("second admission=%+v %v", second, err)
-	}
-	for _, p := range []Principal{host, {UserID: "host", MeetingID: id}} {
-		if w := request(h.join, p); w.Code != 200 {
-			t.Fatalf("owner join=%d %s", w.Code, w.Body)
-		}
-		ownerReq := admissionRequest{Version: 1, MeetingID: id, UserID: "host", NodeID: "edge2"}
-		if err := tx.QueryRow(ctx, `SELECT join_id FROM meeting_participants WHERE meeting_id=$1 AND user_id='host'`, id).Scan(&ownerReq.JoinID); err != nil {
+	return SessionRequest{MeetingID: meeting, UserID: user, SessionID: session, NodeID: node, RootID: "origin", RootStartedAt: 1, BridgeSession: bridge, TokenExpiresAt: expires}
+}
+
+func TestMediaSessionsPostgresRootWithoutRecorder(t *testing.T) {
+	f := newExpiryFixture(t)
+	for _, recorder := range []string{"", "recording_resource"} {
+		id := f.add("account", "scheduled", time.Now(), time.Time{}, 0)
+		tx, err := f.runtime.Begin(f.ctx)
+		if err != nil {
 			t.Fatal(err)
 		}
-		owner, err := readAdmission(ctx, tx, roles, ownerReq)
-		if err != nil || owner.IsHost != p.Organizer {
-			t.Fatalf("stored host verification=%+v %v", owner, err)
+		if _, err = updateMeetingState(f.ctx, tx, id, "live", "root_resource", recorder); err != nil {
+			_ = tx.Rollback(f.ctx)
+			t.Fatal(err)
+		}
+		if err = tx.Commit(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+		var root, target string
+		var assigned bool
+		err = f.admin.QueryRow(f.ctx, `SELECT root_node_id, COALESCE(recording_node_id,''), recording_id IS NOT NULL FROM meetings WHERE meeting_id=$1`, id).Scan(&root, &target, &assigned)
+		if err != nil || root != "root_resource" || target != recorder || assigned != (recorder != "") {
+			t.Fatalf("root=%q target=%q recording assigned=%v error=%v", root, target, assigned, err)
 		}
 	}
-	// Rollback must undo both meeting end and delivery activation.
-	rolled, err := tx.Begin(ctx)
+}
+
+func TestMediaSessionsPostgresCandidateDoesNotReplaceCurrent(t *testing.T) {
+	f := newExpiryFixture(t)
+	now := time.Now()
+	id := f.add("account", "live", now, now, 0)
+	media := &testMedia{rooms: map[string]mediaresource.Room{"origin": {}, "edge": {}}}
+	store := NewSessionStore(f.runtime, media)
+	first := f.candidate(id, "person", "first", "edge")
+	a, err := store.Claim(f.ctx, first)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := updateMeetingState(ctx, rolled, id, "ended", ""); err != nil {
+	if err = a.Bind(f.ctx, "PA_original"); err != nil {
 		t.Fatal(err)
 	}
-	if err := rolled.Rollback(ctx); err != nil {
+	if err = a.Finish(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := readAdmission(ctx, tx, roles, req); err != nil {
-		t.Fatalf("rolled back end blocked admission: %v", err)
+	second := f.candidate(id, "person", "second", "edge")
+	if _, err = store.Check(f.ctx, first); err != nil {
+		t.Fatalf("candidate displaced current: %v", err)
 	}
-	var pending int
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM meeting_lifecycle_deliveries WHERE meeting_id=$1 AND pending`, id).Scan(&pending); err != nil || pending != 0 {
-		t.Fatalf("rollback left close intents %d %v", pending, err)
+	third := f.candidate(id, "person", "third", "edge")
+	if _, err = store.Check(f.ctx, second); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("superseded candidate valid: %v", err)
 	}
-	for range 2 {
-		if w := request(h.changeState("end"), host); w.Code != 200 {
-			t.Fatalf("end=%d %s", w.Code, w.Body)
-		}
-	}
-	if _, err := readAdmission(ctx, tx, roles, req); !errors.Is(err, pgx.ErrNoRows) {
-		t.Fatal("ended meeting admitted participant")
-	}
-	joins := placement.joins
-	if w := request(h.join, student); w.Code != 409 || placement.joins != joins {
-		t.Fatal("ended meeting issued new connection")
-	}
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM meeting_lifecycle_deliveries WHERE meeting_id=$1 AND pending`, id).Scan(&pending); err != nil || pending != 3 {
-		t.Fatalf("missing old/new node or Origin intent: %d %v", pending, err)
-	}
-	// A malformed ACK is retried, as is a lost reply. No other historical rows
-	// are queried: delivery reads only due durable intents.
-	broker := &lifecycleBroker{reply: "ok\n"}
-	nodes := []string{"origin", "edge", "edge2"}
-	deliverLifecycle(ctx, tx, broker, nodes)
-	if len(broker.requests) != 3 {
-		t.Fatalf("destinations=%v", broker.requests)
-	}
-	for subject, data := range broker.requests {
-		var payload map[string]any
-		if err := json.Unmarshal(data, &payload); err != nil || len(payload) != 3 || payload["version"] != float64(1) || payload["meeting_id"] != id || payload["state"] != "ended" {
-			t.Fatalf("invalid lifecycle %s %s", subject, data)
-		}
-	}
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM meeting_lifecycle_deliveries WHERE meeting_id=$1`, id).Scan(&pending); err != nil || pending != 3 {
-		t.Fatal("unconfirmed delivery was lost")
-	}
-	broker.requests = nil
-	broker.err = context.DeadlineExceeded
-	if _, err := tx.Exec(ctx, `UPDATE meeting_lifecycle_deliveries SET next_attempt_at=statement_timestamp() WHERE meeting_id=$1`, id); err != nil {
+	if _, err = store.Check(f.ctx, third); err != nil {
 		t.Fatal(err)
 	}
-	deliverLifecycle(ctx, tx, broker, nodes)
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM meeting_lifecycle_deliveries WHERE meeting_id=$1`, id).Scan(&pending); err != nil || pending != 3 {
-		t.Fatal("lost reply removed close intent")
+	if len(media.closes) != 0 {
+		t.Fatal("issuance closed RTC")
 	}
-	broker.err = nil
-	broker.reply = "ok"
-	broker.requests = nil
-	if _, err := tx.Exec(ctx, `UPDATE meeting_lifecycle_deliveries SET next_attempt_at=statement_timestamp() WHERE meeting_id=$1`, id); err != nil {
+	var slots int
+	if err = f.admin.QueryRow(f.ctx, `SELECT count(*) FROM meeting_media_assignments WHERE meeting_id=$1`, id).Scan(&slots); err != nil || slots != 1 {
+		t.Fatalf("slots=%d err=%v", slots, err)
+	}
+}
+
+func TestMediaSessionsPostgresEndCancelsOpeningAndRetriesDelivery(t *testing.T) {
+	f := newExpiryFixture(t)
+	now := time.Now()
+	id := f.add("account", "live", now, now, 0)
+	media := &testMedia{rooms: map[string]mediaresource.Room{"origin": {}, "edge": {}, "edge2": {}}}
+	store := NewSessionStore(f.runtime, media)
+	req := f.candidate(id, "person", "opening", "edge")
+	_ = f.candidate(id, "other", "other_session", "edge2")
+	a, err := store.Claim(f.ctx, req)
+	if err != nil {
 		t.Fatal(err)
 	}
-	deliverLifecycle(ctx, tx, broker, nodes)
-	if len(broker.requests) != 3 {
-		t.Fatal("close intents were not retried")
+	defer a.Abort(context.Background())
+	tx, err := f.runtime.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := tx.QueryRow(ctx, `SELECT count(*) FROM meeting_lifecycle_deliveries WHERE meeting_id=$1`, id).Scan(&pending); err != nil || pending != 0 {
-		t.Fatalf("acknowledged intents survived: %d %v", pending, err)
+	if _, err = updateMeetingState(f.ctx, tx, id, "ended", "", ""); err != nil {
+		t.Fatal(err)
 	}
-	// Repeated end after successful delivery must not recreate historical work.
-	if w := request(h.changeState("end"), host); w.Code != 200 {
-		t.Fatal(w.Body)
+	if err = tx.Rollback(f.ctx); err != nil {
+		t.Fatal(err)
 	}
-	broker.requests = nil
-	deliverLifecycle(ctx, tx, broker, nodes)
-	if len(broker.requests) != 0 {
-		t.Fatal("repeated end recreated historical fanout")
+	if err = a.Check(f.ctx); err != nil {
+		t.Fatalf("rollback canceled attempt: %v", err)
+	}
+	tx, err = f.runtime.Begin(f.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = updateMeetingState(f.ctx, tx, id, "ended", "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err = tx.Commit(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-a.Context().Done():
+	case <-f.ctx.Done():
+		t.Fatal(f.ctx.Err())
+	}
+	if err = a.Bind(f.ctx, "PA_late"); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("late bind=%v", err)
+	}
+	if _, err = store.Check(f.ctx, req); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("ended token valid: %v", err)
+	}
+	if _, err = store.Claim(f.ctx, req); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("ended upgrade=%v", err)
+	}
+	media.endHook = func(context.Context, mediaCall) error { return context.DeadlineExceeded }
+	deliverLifecycle(f.ctx, f.runtime, media)
+	var count int
+	if err = f.admin.QueryRow(f.ctx, `SELECT count(*) FROM meeting_lifecycle_deliveries WHERE meeting_id=$1 AND pending`, id).Scan(&count); err != nil || count != 3 {
+		t.Fatalf("lost end intents: %d %v", count, err)
+	}
+	media.endHook = nil
+	if err = a.Abort(f.ctx); err != nil {
+		t.Fatalf("terminal fence failed to settle opener: %v", err)
+	}
+	f.exec(`UPDATE meeting_lifecycle_deliveries SET next_attempt_at=statement_timestamp() WHERE meeting_id=$1`, id)
+	deliverLifecycle(f.ctx, f.runtime, media)
+	if err = f.admin.QueryRow(f.ctx, `SELECT count(*) FROM meeting_lifecycle_deliveries WHERE meeting_id=$1`, id).Scan(&count); err != nil || count != 0 {
+		t.Fatalf("acked delivery remains: %d %v", count, err)
+	}
+	before := len(media.ends)
+	deliverLifecycle(f.ctx, f.runtime, media)
+	if len(media.ends) != before {
+		t.Fatal("delivered end recreated historical fanout")
+	}
+}
+
+func TestMediaSessionsPostgresBoundProxyCrashHasOneRecoveryWindow(t *testing.T) {
+	f := newExpiryFixture(t)
+	now := time.Now()
+	meeting := f.add("account", "live", now, now, 0)
+	media := &testMedia{rooms: map[string]mediaresource.Room{"origin": {}}}
+	store := NewSessionStore(f.runtime, media)
+	request := f.candidate(meeting, "person", "bound_proxy_crash", "origin")
+	attempt, err := store.Claim(f.ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = attempt.Bind(f.ctx, "PA_bound"); err != nil {
+		t.Fatal(err)
+	}
+	attempt.cancel()
+	<-attempt.done
+	f.exec(`UPDATE meeting_media_sessions SET attempt_until=clock_timestamp()-interval '1 second' WHERE session_id=$1`, request.SessionID)
+	if err = store.Reconcile(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	request.Reconnect, request.SID = true, "PA_bound"
+	if _, err = store.Check(f.ctx, request); err != nil {
+		t.Fatalf("bound session lost recovery window after proxy crash: %v", err)
+	}
+	if len(media.closes) != 0 {
+		t.Fatal("proxy crash immediately closed live RTC")
+	}
+	f.exec(`UPDATE meeting_media_sessions SET recovery_until=clock_timestamp()-interval '1 second' WHERE session_id=$1`, request.SessionID)
+	if err = store.Reconcile(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = store.Check(f.ctx, request); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("expired recovery was extended: %v", err)
+	}
+	if len(media.closes) != 1 || media.closes[0].sid != "PA_bound" {
+		t.Fatalf("expired transport was not exactly closed: %v", media.closes)
+	}
+}
+
+func TestMediaSessionsPostgresTokenExpiryDoesNotEndRunningTransport(t *testing.T) {
+	f := newExpiryFixture(t)
+	now := time.Now()
+	id := f.add("account", "live", now, now, 0)
+	media := &testMedia{rooms: map[string]mediaresource.Room{"edge": {}}}
+	store := NewSessionStore(f.runtime, media)
+	req := f.candidate(id, "person", "running", "edge")
+	a, err := store.Claim(f.ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Abort(context.Background())
+	if err = a.Bind(f.ctx, "PA_running"); err != nil {
+		t.Fatal(err)
+	}
+	f.exec(`UPDATE meeting_media_sessions SET expires_at=clock_timestamp()-interval '1 second' WHERE session_id=$1`, req.SessionID)
+	if err = a.Check(f.ctx); err != nil {
+		t.Fatalf("JWT expiry revoked active worker: %v", err)
+	}
+	if _, err = store.Check(f.ctx, req); err != nil {
+		t.Fatalf("running assignment expired with JWT: %v", err)
+	}
+	if err = a.Finish(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(media.closes) != 0 {
+		t.Fatal("ordinary WSS loss closed bound RTC")
 	}
 }

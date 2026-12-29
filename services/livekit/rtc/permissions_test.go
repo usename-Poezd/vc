@@ -18,7 +18,7 @@ func permissionParticipant(t *testing.T) *ParticipantImpl {
 	t.Helper()
 	p := newParticipantForTestWithOpts("alice", &participantOpts{permissions: &livekit.ParticipantPermission{CanSubscribe: true}, protocolVersion: types.CurrentProtocol})
 	grants := p.ClaimGrants().Clone()
-	grants.Attributes = map[string]string{"vks_join_id": "join"}
+	grants.Attributes = map[string]string{"vks_session_id": "session"}
 	p.grants.Store(grants)
 	t.Cleanup(func() { _ = p.Close(true, types.ParticipantCloseReasonClientRequestLeave, false); <-p.CloseDone() })
 	return p
@@ -39,25 +39,22 @@ func TestControlDisplayNameSize(t *testing.T) {
 		p.Count = len(p.Roster)
 		return roomcontrol.ControlEvent{Event: "snapshot", Participation: p}
 	}
-	check := func(t *testing.T, snapshot roomcontrol.ControlEvent, dropNames bool) {
+	check := func(t *testing.T, snapshot roomcontrol.ControlEvent, oversized bool) {
 		t.Helper()
 		before, err := json.Marshal(snapshot)
 		require.NoError(t, err)
-		data, err := marshalControl(snapshot)
-		require.NoError(t, err)
-		require.LessOrEqual(t, len(data), 65536)
-		var got roomcontrol.ControlEvent
-		require.NoError(t, json.Unmarshal(data, &got))
-		expected := snapshot
-		participation := *snapshot.Participation
-		expected.Participation = &participation
-		if dropNames {
-			expected.Participation.DisplayNames = nil
-			require.NotContains(t, string(data), `"display_names"`)
+		err = sendControlEvent(snapshot, func(data []byte) error {
+			require.LessOrEqual(t, len(data), 65536)
+			var got roomcontrol.ControlEvent
+			require.NoError(t, json.Unmarshal(data, &got))
+			require.Equal(t, snapshot, got, "names, roster, rights and SIDs must survive serialization")
+			return nil
+		})
+		if oversized {
+			require.Error(t, err, "oversized frames must not silently lose names; room FIFO partitions beforehand")
 		} else {
-			require.Equal(t, before, data)
+			require.NoError(t, err)
 		}
-		require.Equal(t, expected, got, "roster, rights and SIDs must survive serialization")
 		after, err := json.Marshal(snapshot)
 		require.NoError(t, err)
 		require.Equal(t, before, after, "serialization must not mutate the cached snapshot")
@@ -102,7 +99,7 @@ func TestControlDisplayNameSize(t *testing.T) {
 	}
 }
 
-func TestPermissionPublicationSourcesAndNoTokenRefresh(t *testing.T) {
+func TestPermissionPublicationSourcesAndClaimsUpdates(t *testing.T) {
 	p := permissionParticipant(t)
 	var refresh atomic.Int32
 	p.OnClaimsChanged(func(types.LocalParticipant) { refresh.Add(1) })
@@ -121,11 +118,12 @@ func TestPermissionPublicationSourcesAndNoTokenRefresh(t *testing.T) {
 		require.False(t, grants.GetCanUpdateOwnMetadata())
 		require.False(t, p.SetPermission(permission), "identical grants are successful no-op")
 	}
-	require.Zero(t, refresh.Load(), "managed permission changes must not mint JWTs")
+	require.Positive(t, refresh.Load(), "claims changes still reach the closed-grant refresh path")
 	require.Positive(t, p.listener().(*typesfakes.FakeLocalParticipantListener).OnParticipantUpdateCallCount())
 	// The default LiveKit callback remains intact for unmanaged participants.
 	grants := p.ClaimGrants().Clone()
-	delete(grants.Attributes, "vks_join_id")
+	delete(grants.Attributes, "vks_session_id")
+	refresh.Store(0)
 	p.grants.Store(grants)
 	p.SetPermission(publicationPermission(p, roomcontrol.MediaPermissions{}))
 	require.EqualValues(t, 1, refresh.Load())
@@ -152,11 +150,10 @@ func TestPermissionRevokeOnlyDisallowedTrackAndRejectPublish(t *testing.T) {
 	p.pendingTracksLock.Unlock()
 }
 
-func TestPermissionUnmanagedProbeDoesNotRegister(t *testing.T) {
+func TestPermissionUnsignedProbeRejected(t *testing.T) {
 	p := newParticipantForTest("probe")
 	t.Cleanup(func() { _ = p.Close(true, types.ParticipantCloseReasonClientRequestLeave, false); <-p.CloseDone() })
 	r := &Room{}
-	require.True(t, r.BindControlParticipant(p, nil))
-	require.True(t, r.BindControlParticipant(p, nil))
+	require.False(t, r.BindControlParticipant(p, nil))
 	require.Nil(t, p.controlSession())
 }

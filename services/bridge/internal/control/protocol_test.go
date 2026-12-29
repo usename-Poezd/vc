@@ -18,7 +18,7 @@ func startCommand(t *testing.T, now time.Time) command {
 		grants := jwt.MapClaims{"roomJoin": true, "room": c.Meeting, "canPublish": true, "canSubscribe": true, "canPublishData": false, "hidden": false}
 		grants["canUpdateOwnMetadata"] = false
 		claims := jwt.MapClaims{"sub": "bridge:edge-1", "video": grants, "nbf": now.Unix(), "exp": c.Expires.Unix(),
-			"attributes": jwt.MapClaims{"vks_origin_id": c.Parent, "vks_bridge_command": c.ID}}
+			"attributes": jwt.MapClaims{"vks_root_id": c.Parent, "vks_root_started_at": "1767268800", "vks_bridge_command": c.ID}}
 		token, err := jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte("test key"))
 		if err != nil {
 			t.Fatal(err)
@@ -47,6 +47,24 @@ func TestBothConnectionsRequireVisibleBidirectionalMediaGrants(t *testing.T) {
 				{"data publisher", func(_ jwt.MapClaims, grants map[string]any) { grants["canPublishData"] = true }, false},
 				{"mutable binding", func(_ jwt.MapClaims, grants map[string]any) { grants["canUpdateOwnMetadata"] = true }, false},
 				{"missing binding", func(claims jwt.MapClaims, _ map[string]any) { delete(claims, "attributes") }, false},
+				{"wrong root", func(claims jwt.MapClaims, _ map[string]any) {
+					claims["attributes"].(map[string]any)["vks_root_id"] = "other"
+				}, false},
+				{"mismatched Root process", func(claims jwt.MapClaims, _ map[string]any) {
+					claims["attributes"].(map[string]any)["vks_root_started_at"] = "1767268800.125"
+				}, false},
+				{"obsolete origin claim", func(claims jwt.MapClaims, _ map[string]any) {
+					attrs := claims["attributes"].(map[string]any)
+					attrs["vks_origin_id"] = attrs["vks_root_id"]
+					delete(attrs, "vks_root_id")
+				}, false},
+				{"user session binding", func(claims jwt.MapClaims, _ map[string]any) {
+					claims["attributes"].(map[string]any)["vks_session_id"] = "user-session"
+				}, false},
+				{"user bridge binding", func(claims jwt.MapClaims, _ map[string]any) {
+					claims["attributes"].(map[string]any)["vks_bridge_session"] = "user-pair"
+				}, false},
+				{"restricted media sources", func(_ jwt.MapClaims, grants map[string]any) { grants["canPublishSources"] = []string{"microphone"} }, false},
 				{"wrong bridge", func(claims jwt.MapClaims, _ map[string]any) { claims["sub"] = "bridge:edge-2" }, false},
 				{"user identity", func(claims jwt.MapClaims, _ map[string]any) { claims["sub"] = "speaker" }, false},
 			} {
@@ -76,6 +94,54 @@ func TestBothConnectionsRequireVisibleBidirectionalMediaGrants(t *testing.T) {
 				})
 			}
 		})
+	}
+}
+
+func TestBothConnectionsRequireCanonicalRootProcessEpoch(t *testing.T) {
+	now := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	for _, side := range []string{"origin", "edge"} {
+		for _, tc := range []struct {
+			name  string
+			epoch any
+			valid bool
+		}{
+			{"integer", "1767268800", true},
+			{"fractional", "1767268800.125", true},
+			{"missing", nil, false},
+			{"numeric", 1767268800, false},
+			{"zero", "0", false},
+			{"negative", "-1", false},
+			{"nan", "NaN", false},
+			{"infinity", "+Inf", false},
+			{"exponent", "1e9", false},
+			{"redundant zeros", "1767268800.0", false},
+		} {
+			t.Run(side+"/"+tc.name, func(t *testing.T) {
+				c := startCommand(t, now)
+				conn := c.Upstream
+				if side == "edge" {
+					conn = c.Edge
+				}
+				claims := jwt.MapClaims{}
+				if _, _, err := jwt.NewParser().ParseUnverified(conn.Token, claims); err != nil {
+					t.Fatal(err)
+				}
+				attrs := claims["attributes"].(map[string]any)
+				if tc.epoch == nil {
+					delete(attrs, "vks_root_started_at")
+				} else {
+					attrs["vks_root_started_at"] = tc.epoch
+				}
+				var err error
+				conn.Token, err = jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString([]byte("test key"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := c.permits(conn, now); got != tc.valid {
+					t.Fatalf("root process epoch accepted = %v, want %v", got, tc.valid)
+				}
+			})
+		}
 	}
 }
 

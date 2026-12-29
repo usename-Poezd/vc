@@ -22,7 +22,7 @@ type bridgeAttempt struct {
 
 // BridgeSigner выпускает двунаправленный медиатокен для одной стороны каскада.
 // Обе стороны видимы в комнате; edgeID задаёт служебную identity.
-type BridgeSigner func(nodeID, meetingID, edgeID, originID, commandID string, now time.Time) (string, error)
+type BridgeSigner func(nodeID, meetingID, edgeID, originID, commandID string, rootStartedAt float64, now time.Time) (string, error)
 
 type bridgeConnection struct {
 	URL   string `json:"ws_url"`
@@ -69,6 +69,12 @@ func nextEdge(e edge, state string) (edge, error) {
 // planCascade вызывается под Lock реестра. Действующие мосты не сворачиваются
 // при падении нагрузки: уже подключённые зрители должны продолжать получать медиа.
 func (r *Router) planCascade(v *route, live bool, now time.Time) (bool, error) {
+	if live {
+		root, exists := r.nodes[v.Root]
+		if !exists || !sameRootProcess(*v, root) {
+			return false, errUnavailable
+		}
+	}
 	changed := false
 	var recovering map[string]bool
 	for i, e := range v.Edges {
@@ -98,13 +104,14 @@ func (r *Router) planCascade(v *route, live bool, now time.Time) (bool, error) {
 		return changed, nil
 	}
 
-	origin, ok := r.nodes[v.Origin]
+	origin, ok := r.nodes[v.Root]
 	if !ok || !r.cascadeHealthy(origin, now) || origin.Used == nil || origin.Available == nil ||
 		*origin.Available < bridgeMbps || *origin.Used/origin.Capacity < cascadeThreshold {
 		return changed, nil
 	}
 
-	assigned := make(map[string]bool, len(v.Edges))
+	assigned := make(map[string]bool, len(v.Edges)+1)
+	assigned[v.Root] = true
 	for _, e := range v.Edges {
 		assigned[e.Node] = true
 		// После явного failed пробуем также свободный Edge; повторяющийся сбой
@@ -116,14 +123,15 @@ func (r *Router) planCascade(v *route, live bool, now time.Time) (bool, error) {
 
 	var best nodeRecord
 	for id, n := range r.nodes {
-		if !assigned[id] && n.Role == "edge" && r.usable(n, now) && *n.Used/n.Capacity < cascadeThreshold && better(n, best) {
+		if !assigned[id] && r.usable(n, now) && *n.Available >= bridgeMbps &&
+			*n.Used/n.Capacity < cascadeThreshold && better(n, best) {
 			best = n
 		}
 	}
 	if best.ID == "" {
 		return changed, nil
 	}
-	e, err := nextEdge(edge{Node: best.ID, Upstream: v.Origin}, "pending")
+	e, err := nextEdge(edge{Node: best.ID, Upstream: v.Root}, "pending")
 	if err != nil {
 		return false, err
 	}
@@ -176,7 +184,7 @@ func (r *Router) reconcileCascade(ctx context.Context, meeting string, live bool
 		if err != nil {
 			return route{}, errUnavailable
 		}
-		v, err := parseRoute(entry.Value(), meeting, r.roles)
+		v, err := parseRoute(entry.Value(), meeting, r.resources)
 		if err != nil {
 			return route{}, err
 		}
@@ -232,7 +240,7 @@ func (c *BridgeController) command(v route, e edge, live bool, now time.Time) (b
 	if !live {
 		return cmd, nil
 	}
-	if e.Upstream != v.Origin || e.State == "stopped" || e.State == "failed" {
+	if e.Upstream != v.Root || e.State == "stopped" || e.State == "failed" {
 		return bridgeCommand{}, errUnavailable
 	}
 
@@ -240,23 +248,21 @@ func (c *BridgeController) command(v route, e edge, live bool, now time.Time) (b
 	r.mu.RLock()
 	upstream, upOK := r.nodes[e.Upstream]
 	edgeNode, edgeOK := r.nodes[e.Node]
-	available := r.available() && upOK && edgeOK && r.cascadeHealthy(upstream, observedNow) && r.cascadeHealthy(edgeNode, observedNow)
+	available := r.available() && upOK && edgeOK && sameRootProcess(v, upstream) &&
+		r.cascadeHealthy(upstream, observedNow) && r.cascadeHealthy(edgeNode, observedNow)
 	r.mu.RUnlock()
 	if !available {
 		return bridgeCommand{}, errUnavailable
 	}
-	upURL, edgeURL := c.urls[e.Upstream], c.urls[e.Node]
-	if upURL == "" {
-		upURL = upstream.URL
+	upURL, edgeURL := r.resources[e.Upstream].SignalingURL, r.resources[e.Node].SignalingURL
+	if upURL == "" || edgeURL == "" {
+		return bridgeCommand{}, errUnavailable
 	}
-	if edgeURL == "" {
-		edgeURL = edgeNode.URL
-	}
-	upToken, err := c.sign(e.Upstream, v.Meeting, e.Node, v.Origin, e.Command, now)
+	upToken, err := c.sign(e.Upstream, v.Meeting, e.Node, v.Root, e.Command, v.RootStarted, now)
 	if err != nil {
 		return bridgeCommand{}, err
 	}
-	edgeToken, err := c.sign(e.Node, v.Meeting, e.Node, v.Origin, e.Command, now)
+	edgeToken, err := c.sign(e.Node, v.Meeting, e.Node, v.Root, e.Command, v.RootStarted, now)
 	if err != nil {
 		return bridgeCommand{}, err
 	}

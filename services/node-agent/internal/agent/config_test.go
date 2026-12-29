@@ -12,7 +12,7 @@ import (
 
 func validEnvironment() map[string]string {
 	return map[string]string{
-		"NODE_ID": "edge-1", "NODE_ROLE": "edge", "PUBLIC_WS_URL": "wss://edge.example",
+		"NODE_ID":         "edge-1",
 		"UPLINK_CAP_MBPS": "100", "NIC_SOURCE": "livekit_metrics",
 		"LIVEKIT_METRICS_URL": "http://livekit-edge:6790/metrics", "LIVEKIT_HEALTH_URL": "http://livekit-edge:7980/",
 		"NATS_URL": "nats://nats:4222", "NATS_PASSWORD": "test-only-password",
@@ -48,7 +48,6 @@ func TestConfigurationDefaultsAndBoundedWindow(t *testing.T) {
 func TestConfigurationRejectsUnsafeOrUnknownValuesWithoutEcho(t *testing.T) {
 	for _, tc := range []struct{ key, value string }{
 		{"NODE_ID", "edge.1"}, {"NODE_ID", "*"}, {"NODE_ID", strings.Repeat("x", 129)}, {"NODE_ID", ""},
-		{"NODE_ROLE", "bridge"}, {"PUBLIC_WS_URL", "https://edge.example"}, {"PUBLIC_WS_URL", "wss://user:test-only-password@edge.example"},
 		{"UPLINK_CAP_MBPS", "0"}, {"UPLINK_CAP_MBPS", "-1"}, {"UPLINK_CAP_MBPS", "NaN"}, {"UPLINK_CAP_MBPS", "+Inf"},
 		{"NIC_SOURCE", "docker"}, {"NIC_SOURCE", "host"},
 		{"LIVEKIT_METRICS_URL", ""}, {"LIVEKIT_HEALTH_URL", "file:///proc/stat"},

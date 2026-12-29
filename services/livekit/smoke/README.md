@@ -1,10 +1,11 @@
 # Проверка SFU в настоящем Chromium
 
 Проверяются собственные SFU, настоящий Bridge, надёжные DataChannel браузера,
-WebRTC и декодированный Opus. Только API-допуск заменён небольшой фикстурой
-NATS Core. Команды, состояние комнаты, права, поднятые руки и интерфейс берутся
-из настоящих SFU и web. Нельзя запускать на общем или пользовательском стенде:
-фикстура подписывается на `roomctl.api.admit.*` своего NATS.
+WebRTC и декодированный Opus. Нативные режимы audio/control/all используют
+доверенные JWT непосредственно на закрытом тестовом SFU и не проверяют API
+admission/proxy/SQL. Отдельный режим api проверяет настоящий Go API.
+SFU не требует NATS; в нативных каскадных режимах брокер нужен только Bridge.
+Не запускайте destructive smoke на общем или пользовательском стенде.
 
 ## Отдельное окружение
 
@@ -29,29 +30,33 @@ services/livekit/livekit-go.sh build -o "$D/sfu" ./cmd/server
 (cd services/bridge && sh sdk-go.sh build -o "$D/bridge" ./cmd/bridge)
 ```
 
-Запустите отдельный NATS на свободном loopback-порту:
+Для control/all запустите отдельный NATS на свободном loopback-порту;
+audio не требует брокера:
 
 ```sh
 nats-server -a 127.0.0.1 -p 14222
 ```
 
 Две SFU запускаются в разных терминалах, с отдельными сигналингом, RTC TCP и
-диапазонами ICE UDP. Даже для этого NATS без аутентификации требуется непустой
-`NATS_PASSWORD`. Короткие таймауты нужны для проверки реального удаления комнаты.
+диапазонами ICE UDP. Обе SFU получают только NODE_ID и свой контрольный секрет
+RESOURCE_CONTROL_TOKEN (не менее 32 байт), без NATS_URL/NATS_PASSWORD/CA.
+Короткие таймауты нужны для проверки реального удаления комнаты.
 
 ```sh
-NODE_ID=origin-1 NATS_URL=nats://127.0.0.1:14222 NATS_PASSWORD=smoke \
+NODE_ID=origin-1 RESOURCE_CONTROL_TOKEN=smoke-root-control-token-at-least-32-bytes \
   "$D/sfu" --dev --config-body 'port: 17880
 bind_addresses: [127.0.0.1]
+prometheus: {port: 17890}
 rtc: {node_ip: 127.0.0.1, enable_loopback_candidate: true, tcp_port: 17881, port_range_start: 20000, port_range_end: 20255}
 audio: {update_interval: 100}
 room: {empty_timeout: 1, departure_timeout: 1, enabled_codecs: [{mime: audio/opus}, {mime: video/vp9}]}'
 ```
 
 ```sh
-NODE_ID=edge-1 NATS_URL=nats://127.0.0.1:14222 NATS_PASSWORD=smoke \
+NODE_ID=edge-1 RESOURCE_CONTROL_TOKEN=smoke-edge-control-token-at-least-32-bytes \
   "$D/sfu" --dev --config-body 'port: 18880
 bind_addresses: [127.0.0.1]
+prometheus: {port: 18890}
 rtc: {node_ip: 127.0.0.1, enable_loopback_candidate: true, tcp_port: 18881, port_range_start: 21000, port_range_end: 21255}
 audio: {update_interval: 100}
 room: {empty_timeout: 1, departure_timeout: 1, enabled_codecs: [{mime: audio/opus}, {mime: video/vp9}]}'
@@ -65,7 +70,7 @@ NODE_ID=edge-1 LIVEKIT_URL=ws://127.0.0.1:18880 \
   NATS_URL=nats://127.0.0.1:14222 NATS_PASSWORD=smoke "$D/bridge"
 ```
 
-API, БД и Redis не нужны. Runner сам публикует start/stop только своей случайной
+Для нативных режимов API, БД и Redis не нужны. Runner сам публикует start/stop только своей случайной
 комнаты и ждёт matching ready/stopped. Оба служебных JWT подписаны с origin и
 command, каждый новый start имеет новый UUID и generation. Человеческий токен
 Edge выдаётся только после ready с подписанной текущей парой command/instance.
@@ -91,7 +96,14 @@ SMOKE_SCREENSHOT="$D/room-control.png" \
 
 Переменные окружения:
 
-* `SMOKE_MODE`: `all`, `audio`, `control`.
+* `SMOKE_MODE`: `all`, `audio`, `control`, `api`, `metrics`, `mesh`.
+* `RESOURCE_CONTROL_TOKEN`: тот же секрет Root, ≥32 байт.
+* `EDGE_RESOURCE_CONTROL_TOKEN`: секрет дочерней SFU; по умолчанию Root token.
+* `LIVEKIT_CONTROL_URL`, `LIVEKIT_EDGE_CONTROL_URL`: внутренние HTTP базы;
+  по умолчанию соответствующий signaling URL с HTTP-схемой.
+* `LIVEKIT_METRICS_URL`: Root metrics, по умолчанию
+  `http://127.0.0.1:17890/metrics`; обязателен реальный process_start_time_seconds
+  для подписанного vks_root_started_at на human и Bridge JWT.
 * `LIVEKIT_URL`: `ws://127.0.0.1:17880`; `LIVEKIT_EDGE_URL`: `ws://127.0.0.1:18880`.
 * `NATS_URL`: `nats://127.0.0.1:14222`, только отдельный Core без аутентификации.
 * `LIVEKIT_NODE_ID`: `origin-1`; `LIVEKIT_EDGE_NODE_ID`: `edge-1`.
@@ -101,6 +113,65 @@ SMOKE_SCREENSHOT="$D/room-control.png" \
 * `SMOKE_SCREENSHOT`: абсолютный путь к PNG.
 * `CHROMIUM`: абсолютный путь к исполняемому Chromium.
 * `AGENT_BROWSER_BIN`: путь к CLI, не команда с аргументами.
+
+## Три ресурса и смена роли между встречами
+
+`SMOKE_MODE=mesh` использует три тестовые SFU, по одному настоящему Bridge
+на каждом MR и отдельный Core NATS без аутентификации. Это закрытый стенд
+с доверенными JWT, не проверка публичного proxy или Recorder. Нужны разные
+`LIVEKIT_NODE_ID`, `LIVEKIT_EDGE_NODE_ID`, `LIVEKIT_THIRD_NODE_ID` (третий
+по умолчанию `mr-3`). Укажите `LIVEKIT_THIRD_URL` (по умолчанию
+`ws://127.0.0.1:19880`), при разных ключах `LIVEKIT_THIRD_API_KEY` и
+`LIVEKIT_THIRD_API_SECRET` (иначе берутся ключи первого MR).
+`LIVEKIT_EDGE_METRICS_URL` по умолчанию `http://127.0.0.1:18890/metrics`.
+Для каждой SFU выберите непересекающиеся RTC-порты и задайте собственный
+контрольный секрет. Самому runner в режиме mesh этот секрет не нужен.
+
+```sh
+SMOKE_MODE=mesh node services/livekit/smoke/run.mjs
+```
+
+В A первый MR — Root, второй — дочерний; в B роли меняются одновременно.
+Bridge третьего MR подключается к обеим работающим встречам. Проверяются
+сохранение исходного SID и независимость состояния рук между встречами.
+
+## Проверка настоящего API и измерения
+
+Режим api запускается против отдельного готового стека с настоящими SQL,
+API proxy и SFU. Native smoke не заменяет эту проверку. Выпускайте организаторский
+API JWT штатной CLI и храните его только в окружении, не в аргументах/журнале:
+
+~~~sh
+API_ORGANIZER_TOKEN=$(docker compose exec -T api /api issue-token -user smoke-host -organizer)
+export API_ORGANIZER_TOKEN
+SMOKE_MODE=api API_URL=http://127.0.0.1:18081/v1 node services/livekit/smoke/run.mjs
+unset API_ORGANIZER_TOKEN
+~~~
+
+Runner создаёт собственную встречу и гостя, вызывает start/join, проверяет
+отзыв, ручную замену, старый токен, resume, полный reconnect и end.
+Режим api не требует SFU signing keys, NATS или control variables.
+Необязательный SMOKE_RESOURCES_JSON имеет форму
+`{"mr-1":{"url":"http://<private-sfu>","token":"<control-secret>"}}`:
+он добавляет exact ACTIVE inspect, но не подменяет публичный signaling путь.
+Не публикуйте эту переменную или control tokens.
+
+api_join_http_ms — HTTP join. join_to_sdk_connected_ms и
+join_to_control_ready_and_effective_microphone_ms начинаются непосредственно
+перед настоящим POST join, без гостевой выдачи. SDK connected/control ready —
+наблюдаемые прокси, не точный серверный ACTIVE. Необязательный
+join_to_inspected_active_ms — верхняя граница по времени наблюдения Inspect.
+Отзыв измеряется от set_permission до SDK grants=false и исчезновения
+публикации; end — от запроса до grants=false. Для каждой метрики выводятся
+число отсчётов и p50/p95/p99 nearest-rank. Две попытки join — smoke, не
+репрезентативная нагрузка или критерий performance acceptance. Для сравнения
+запускайте `SMOKE_MODE=metrics` на изолированных baseline и текущем стеке
+с одинаковой нагрузкой и сетью. Переменные `API_URL` и `API_ORGANIZER_TOKEN`
+такие же, как в режиме api. Режим metrics выполняет пять реальных входов
+(организатор и четыре гостя) и четыре отзыва разрешения на микрофон через SDK,
+без проверок отклонения старого JWT, которых нет в базовой версии.
+Публикуйте только фактически полученные результаты. Наличие инструкции
+не означает, что эти проверки или замеры уже запускались.
 
 ## Что проверяется
 

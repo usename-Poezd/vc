@@ -44,40 +44,61 @@ func TestIssueTokenIgnoresServerFlag(t *testing.T) {
 
 func configureTestNodes(t *testing.T) {
 	t.Helper()
-	t.Setenv("LIVEKIT_NODES", "origin-1:origin:ORIGIN,edge-1:edge:EDGE")
+	t.Setenv("LIVEKIT_NODES", "mr-1:MR1,mr-2:MR2")
 	t.Setenv("API_JWT_SECRET", strings.Repeat("a", 32))
-	t.Setenv("ORIGIN_LIVEKIT_API_KEY", "origin-key")
-	t.Setenv("ORIGIN_LIVEKIT_API_SECRET", strings.Repeat("o", 32))
-	t.Setenv("EDGE_LIVEKIT_API_KEY", "edge-key")
-	t.Setenv("EDGE_LIVEKIT_API_SECRET", strings.Repeat("e", 32))
-	t.Setenv("ORIGIN_BRIDGE_WS_URL", "")
-	t.Setenv("EDGE_BRIDGE_WS_URL", "")
+	for i, prefix := range []string{"MR1", "MR2"} {
+		t.Setenv(prefix+"_LIVEKIT_API_KEY", prefix+"-key")
+		t.Setenv(prefix+"_LIVEKIT_API_SECRET", strings.Repeat(string(rune('b'+i)), 32))
+		t.Setenv(prefix+"_CONTROL_TOKEN", strings.Repeat(string(rune('d'+i)), 32))
+		t.Setenv(prefix+"_SIGNALING_URL", "ws://"+prefix+":7880")
+		t.Setenv(prefix+"_CONTROL_URL", "http://"+prefix+":7980")
+		t.Setenv(prefix+"_RECORDER_ENABLED", "false")
+	}
+	t.Setenv("MR1_RECORDER_ENABLED", "true")
 }
 
-func TestBridgeURLOverridesAreOptionalAndPerNode(t *testing.T) {
+func TestResourcesUseTrustedPerResourceConfiguration(t *testing.T) {
 	configureTestNodes(t)
-	_, _, urls, err := nodes()
-	if err != nil || len(urls) != 0 {
-		t.Fatal("optional overrides are required")
+	resources, keys, err := nodes()
+	if err != nil {
+		t.Fatal(err)
 	}
-	t.Setenv("EDGE_BRIDGE_WS_URL", "ws://livekit-edge:7880")
-	t.Setenv("ORIGIN_BRIDGE_WS_URL", "wss://origin.example.test")
-	roles, keys, urls, err := nodes()
-	if err != nil || urls["edge-1"] != "ws://livekit-edge:7880" || urls["origin-1"] != "wss://origin.example.test" || roles["edge-1"] != "edge" || keys["origin-1"].APIKey != "origin-key" {
-		t.Fatal("per-node bridge URLs changed node roles or keys")
+	first, second := resources["mr-1"], resources["mr-2"]
+	if first.ID != "mr-1" || !first.Recorder || second.Recorder ||
+		second.SignalingURL != "ws://MR2:7880" || first.ManagementURL != "http://MR1:7980" ||
+		first.ManagementToken != strings.Repeat("d", 32) || keys["mr-1"].APIKey != "MR1-key" {
+		t.Fatal("resource configuration lost addresses, keys or independent recorder capability")
 	}
 }
 
-func TestBridgeURLOverrideRejectsCredentialsQueryAndInvalidProtocol(t *testing.T) {
-	for _, address := range []string{
-		"https://edge.example.test", "ws:///missing-host", "ws://user:password@edge.example.test",
-		"wss://edge.example.test/#fragment", "wss://edge.example.test/?token=secret", "ws://edge.example.test?",
+func TestResourcesRejectUnsafeDestinationsAndCredentials(t *testing.T) {
+	for _, tc := range []struct{ key, value string }{
+		{"MR2_SIGNALING_URL", "https://mr.example.test"},
+		{"MR2_SIGNALING_URL", "ws:///missing-host"},
+		{"MR2_SIGNALING_URL", "ws://user:password@mr.example.test"},
+		{"MR2_SIGNALING_URL", "wss://mr.example.test/#fragment"},
+		{"MR2_SIGNALING_URL", "wss://mr.example.test/?token=secret"},
+		{"MR2_SIGNALING_URL", "ws://mr.example.test?"},
+		{"MR2_CONTROL_URL", "ws://mr.example.test"},
+		{"MR2_CONTROL_URL", "http://user:secret@mr.example.test"},
+		{"MR2_CONTROL_URL", "http://mr.example.test/?secret=1"},
+		{"MR2_CONTROL_TOKEN", ""},
+		{"MR2_CONTROL_TOKEN", strings.Repeat("d", 32)},
+		{"MR2_CONTROL_TOKEN", strings.Repeat("c", 32)},
+		{"MR2_LIVEKIT_API_SECRET", strings.Repeat("a", 32)},
+		{"MR2_LIVEKIT_API_SECRET", strings.Repeat("b", 32)},
+		{"MR2_RECORDER_ENABLED", ""},
+		{"MR2_RECORDER_ENABLED", "TRUE"},
+		{"LIVEKIT_NODES", "mr-1:origin:MR1"},
+		{"LIVEKIT_NODES", "mr-1:MR1,mr-1:MR2"},
+		{"LIVEKIT_NODES", "mr.1:MR1"},
+		{"LIVEKIT_NODES", ""},
 	} {
-		t.Run(address, func(t *testing.T) {
+		t.Run(tc.key+"/"+tc.value, func(t *testing.T) {
 			configureTestNodes(t)
-			t.Setenv("EDGE_BRIDGE_WS_URL", address)
-			if _, _, _, err := nodes(); err == nil {
-				t.Fatal("unsafe bridge URL was accepted")
+			t.Setenv(tc.key, tc.value)
+			if _, _, err := nodes(); err == nil {
+				t.Fatal("unsafe resource configuration was accepted")
 			}
 		})
 	}

@@ -1,25 +1,28 @@
-# Только для отдельного Linux-медиа-хоста, поверх compose.edge.yaml.
-# Host network убирает Docker NAT встроенного TURN. Не подключайте к нему
-# общую сеть хранилищ. HTTP/метрики/UI остаются на loopback.
-# ICE TCP слушает wildcard: firewall для 7981/tcp обязателен, UDP-порты:
-# 51000–51999 и 3479. Relay 30500–30999 не открывать снаружи.
-# NODE_IP — доступный клиентам IPv4 SFU, MEDIA_BIND_IP — IP хоста.
-name: dipl-vks-edge
+# Linux media host: docker compose -f compose.mr2.yaml -f compose.mr2-host.yaml up -d
+# MR2_VPN_IP must be a private VPN interface, never a public/wildcard address.
+# Only API/Bridge/Recorder may reach signaling on that interface. No public TLS
+# proxy may forward directly to this listener. Firewall ICE 7981/tcp,
+# 51000-51999/udp and TURN 3479/udp; relay 30500-30999 stays local.
+name: dipl-vks-mr2
 
 services:
-  bridge:
+  bridge-mr2:
     extends:
       file: compose.bridge.yaml
       service: bridge
     network_mode: host
     volumes:
       - ./tls/ca.crt:/tls/ca.crt:ro
+    depends_on:
+      livekit-mr2: {condition: service_healthy}
     environment:
+      NODE_ID: mr-2
       LIVEKIT_URL: ws://127.0.0.1:7980
       NATS_URL: tls://${AGENT_NATS_HOST:?set NATS VPN host}:${NATS_PORT:-4222}
       NATS_CA_FILE: /tls/ca.crt
+      NATS_PASSWORD: ${NATS_BRIDGE_MR2_PASSWORD:?set bridge password}
 
-  node-agent-edge:
+  node-agent-mr2:
     build: ./services/node-agent
     network_mode: host
     restart: unless-stopped
@@ -29,32 +32,27 @@ services:
     volumes:
       - ./tls/ca.crt:/tls/ca.crt:ro
     environment:
-      NODE_ID: edge-1
-      NODE_ROLE: edge
-      PUBLIC_WS_URL: ${EDGE_PUBLIC_WS_URL:?set public wss URL}
-      UPLINK_CAP_MBPS: ${EDGE_UPLINK_CAP_MBPS:?set uplink capacity}
+      NODE_ID: mr-2
+      UPLINK_CAP_MBPS: ${MR2_UPLINK_CAP_MBPS:?set uplink capacity}
       NIC_SOURCE: host
       NIC_INTERFACE: ${NIC_INTERFACE:?set external interface}
       LIVEKIT_HEALTH_URL: http://127.0.0.1:7980/
       LIVEKIT_METRICS_URL: http://127.0.0.1:6790/metrics
       NATS_URL: tls://${AGENT_NATS_HOST:?set NATS VPN host}:${NATS_PORT:-4222}
       NATS_CA_FILE: /tls/ca.crt
-      NATS_PASSWORD: ${NATS_NODE_EDGE_PASSWORD:?set agent password}
+      NATS_PASSWORD: ${NATS_NODE_MR2_PASSWORD:?set agent password}
 
-  livekit-edge:
+  livekit-mr2:
     network_mode: host
     networks: !reset []
     ports: !reset []
-    volumes: !override
-      - ./tls/ca.crt:/tls/ca.crt:ro
+    volumes: !override []
     command: []
     environment:
-      NATS_URL: tls://${AGENT_NATS_HOST:?set NATS VPN host}:${NATS_PORT:-4222}
-      NATS_CA_FILE: /tls/ca.crt
-      NODE_IP: ${EDGE_NODE_IP:?run make init}
+      NODE_IP: ${MR2_NODE_IP:?set public ICE IPv4}
       LIVEKIT_CONFIG: |
         port: 7980
-        bind_addresses: [127.0.0.1]
+        bind_addresses: [127.0.0.1, "${MR2_VPN_IP:?set private VPN IPv4}"]
         prometheus:
           port: 6790
         rtc:
@@ -66,12 +64,14 @@ services:
           advertise_internal_ip: true
         turn:
           enabled: true
-          bind_addresses: ["${EDGE_MEDIA_BIND_IP:-127.0.0.1}"]
+          bind_addresses: ["${MR2_MEDIA_BIND_IP:-127.0.0.1}"]
           udp_port: 3479
           tls_port: 0
           relay_range_start: 30500
           relay_range_end: 30999
-          allow_restricted_peer_cidrs: [127.0.0.1/32, "${EDGE_NODE_IP:?run make init}/32"]
+          allow_restricted_peer_cidrs: [127.0.0.1/32, "${MR2_NODE_IP:?set public ICE IPv4}/32"]
+        audio:
+          update_interval: 100
         room:
           enabled_codecs:
             - mime: audio/opus
@@ -79,7 +79,7 @@ services:
         logging:
           level: info
 
-  prometheus-edge:
+  prometheus-mr2:
     network_mode: host
     networks: !reset []
     command:
@@ -89,4 +89,4 @@ services:
       - --storage.tsdb.retention.size=1GB
       - --web.listen-address=127.0.0.1:19091
     volumes:
-      - ./infra/media/prometheus-edge-host.yaml:/etc/prometheus/prometheus.yaml:ro
+      - ./infra/media/prometheus-mr2-host.yaml:/etc/prometheus/prometheus.yaml:ro

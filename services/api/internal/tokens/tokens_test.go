@@ -105,7 +105,7 @@ func TestAccessGuestRoundTrip(t *testing.T) {
 		}
 	}
 	livekit := LiveKitKey{"livekit", []byte(key)}
-	connection, err := livekit.connection(routing.Node{ID: "origin", URL: "ws://localhost"}, "meeting", "guest_random", "join")
+	connection, err := livekit.connection(routing.Node{ID: "origin", RootID: "origin", RootStartedAt: 1700000000.125}, "meeting", "guest_random", "join", meetings.JoinIdentity{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -142,7 +142,7 @@ func TestBridgeTokensAllowVisibleBidirectionalRelayOnBothNodes(t *testing.T) {
 	now := time.Unix(1700000000, 999999999)
 	for _, node := range []string{"origin-key", "edge-key"} {
 		key := LiveKitKey{node, []byte(node + " livekit secret")}
-		raw, err := key.BridgeToken("meeting", "edge-1", "origin-1", "cmd", now)
+		raw, err := key.BridgeToken("meeting", "edge-1", "origin-1", "cmd", 1700000000.125, now)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -155,7 +155,7 @@ func TestBridgeTokensAllowVisibleBidirectionalRelayOnBothNodes(t *testing.T) {
 		claims := token.Claims.(jwt.MapClaims)
 		video := claims["video"].(map[string]any)
 		attributes := claims["attributes"].(map[string]any)
-		if attributes["vks_origin_id"] != "origin-1" || attributes["vks_bridge_command"] != "cmd" ||
+		if attributes["vks_root_id"] != "origin-1" || attributes["vks_root_started_at"] != "1700000000.125" || attributes["vks_bridge_command"] != "cmd" ||
 			video["canUpdateOwnMetadata"] != false || video["room"] != "meeting" || video["roomJoin"] != true ||
 			video["canPublish"] != true || video["canSubscribe"] != true ||
 			video["hidden"] != false || video["canPublishData"] != false ||
@@ -168,7 +168,7 @@ func TestBridgeTokensAllowVisibleBidirectionalRelayOnBothNodes(t *testing.T) {
 
 func TestViewerGrants(t *testing.T) {
 	k := LiveKitKey{"origin-key", []byte("test livekit secret")}
-	conn, err := k.connection(routing.Node{ID: "origin-1", URL: "ws://localhost"}, "room", "viewer", "join_123")
+	conn, err := k.connection(routing.Node{ID: "origin-1", RootID: "origin-1", RootStartedAt: 1700000000.125}, "room", "viewer", "join_123", meetings.JoinIdentity{})
 	if err != nil {
 		t.Fatal(err)
 	}

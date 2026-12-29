@@ -16,8 +16,8 @@ func TestControlStreamRejectsUnboundOrAmbiguousFrames(t *testing.T) {
 		return data
 	}
 	ready := frame(&EdgeMessage{Payload: &EdgeMessage_Ready{Ready: &Ready{}}})
-	require.Equal(t, []byte{10, 0}, ready, "Bridge opens its readiness gate on exactly this marker")
-	who := &Ref{UserId: "alice", ParticipantSid: "PA_a"}
+	require.Equal(t, []byte{10, 0}, ready, "canonical encoding of the empty Ready envelope")
+	who := &Ref{UserId: "alice", SessionId: "session-alice", ParticipantSid: "PA_a"}
 	member := &Member{Who: who, Permissions: &WireRights{}}
 	snapshot := func(id string, people ...*Member) []byte {
 		return frame(&OriginMessage{Payload: &OriginMessage_Snapshot{Snapshot: &RoomSnapshot{
@@ -25,7 +25,7 @@ func TestControlStreamRejectsUnboundOrAmbiguousFrames(t *testing.T) {
 		}}})
 	}
 	initial := snapshot(command, member)
-	joined := frame(&EdgeMessage{Payload: &EdgeMessage_Joined{Joined: who}})
+	joined := frame(&EdgeMessage{Payload: &EdgeMessage_JoinedMember{JoinedMember: &Joined{Who: who, Defaults: &WireRights{}}}})
 	for _, tc := range []struct {
 		name, node     string
 		first, invalid []byte
@@ -42,13 +42,13 @@ func TestControlStreamRejectsUnboundOrAmbiguousFrames(t *testing.T) {
 		{"duplicate member", "edge", nil, snapshot(command, member, member)},
 		{"missing rights", "edge", nil, snapshot(command, &Member{Who: who})},
 		{"second snapshot", "edge", initial, initial},
-		{"wrong sid", "edge", initial, frame(&OriginMessage{Payload: &OriginMessage_Left{Left: &Ref{UserId: "alice", ParticipantSid: "PA_b"}}})},
+		{"missing session", "edge", nil, snapshot(command, &Member{Who: &Ref{UserId: "alice", ParticipantSid: "PA_a"}, Permissions: &WireRights{}})},
+		{"wrong sid", "edge", initial, frame(&OriginMessage{Payload: &OriginMessage_HandChanged{HandChanged: &SetHand{Actor: &Ref{UserId: "alice", SessionId: "session-alice", ParticipantSid: "PA_b"}, Raised: true}}})},
+		{"wrong session", "edge", initial, frame(&OriginMessage{Payload: &OriginMessage_HandChanged{HandChanged: &SetHand{Actor: &Ref{UserId: "alice", SessionId: "session-old", ParticipantSid: "PA_a"}, Raised: true}}})},
 		{"bad source", "origin", ready, frame(&EdgeMessage{Payload: &EdgeMessage_SetPermission{SetPermission: &SetPermission{Actor: who, Target: who, Source: "screen_audio"}}})},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &Bus{node: tc.node, rooms: make(map[string]*Room)}
-			r := b.BindRoom("meeting")
-			defer b.UnbindRoom(r)
+			r := controlRoom(t, tc.node)
 			stopped := make(chan struct{})
 			l, err := r.AttachLink("origin", "edge", command, instance, func([]byte) error { return nil }, func() { close(stopped) })
 			require.NoError(t, err)
@@ -56,7 +56,7 @@ func TestControlStreamRejectsUnboundOrAmbiguousFrames(t *testing.T) {
 				require.NoError(t, l.Receive(tc.first))
 			}
 			require.Error(t, l.Receive(tc.invalid))
-			awaitBus(t, stopped)
+			awaitControl(t, stopped)
 			require.Error(t, l.Receive(ready), "failed links may not resume")
 		})
 	}

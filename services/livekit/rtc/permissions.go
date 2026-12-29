@@ -7,7 +7,6 @@ import (
 
 func (p *ParticipantImpl) applyControlPermission(session *roomcontrol.LocalSession, allowed roomcontrol.MediaPermissions) bool {
 	if p.IsClosed() || p.controlSession() != session {
-		session.Close()
 		return false
 	}
 	permission := publicationPermission(p, allowed)
@@ -15,7 +14,6 @@ func (p *ParticipantImpl) applyControlPermission(session *roomcontrol.LocalSessi
 	// A false SetPermission result also means identical grants. Verify the
 	// actual live owner instead of treating that no-op as an application error.
 	if p.IsClosed() || p.controlSession() != session {
-		session.Close()
 		return false
 	}
 	return p.ClaimGrants().Video.MatchesPermission(permission)

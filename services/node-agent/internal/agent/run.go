@@ -7,6 +7,10 @@ import (
 	"time"
 )
 
+func sameProcess(a, b *float64) bool {
+	return a != nil && b != nil && *a == *b
+}
+
 // Run управляет наблюдением и публикацией до отмены контекста.
 // Перед финальным снимком дожидается рабочих циклов; сбои зависимостей их не останавливают.
 func Run(ctx context.Context, c Config, publisher Publisher, logger *slog.Logger) {
@@ -41,6 +45,11 @@ func Run(ctx context.Context, c Config, publisher Publisher, logger *slog.Logger
 
 		case m := <-measurements:
 			snapshot := store.get()
+			if !sameProcess(snapshot.SFUStartedAt, m.metrics.startedAt) {
+				bandwidth.reset()
+				loss.reset()
+			}
+			snapshot.SFUStartedAt = m.metrics.startedAt
 			snapshot.ActiveRooms = m.metrics.rooms
 			snapshot.ActiveParticipants = m.metrics.participants
 			snapshot.PublishedTracks = m.metrics.tracks

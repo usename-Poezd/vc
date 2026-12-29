@@ -12,21 +12,10 @@ import (
 	"testing"
 	"time"
 
-	"dipl/api/internal/recording"
-
+	"dipl/api/internal/mediaresource"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
 )
-
-func expiryNATSURL(t *testing.T) string {
-	t.Helper()
-	url := os.Getenv("TEST_PERMISSION_NATS_URL")
-	if url == "" {
-		t.Skip("requires explicitly supplied disposable Core NATS")
-	}
-	return url
-}
 
 type expiryFixture struct {
 	t              *testing.T
@@ -76,10 +65,10 @@ func (f *expiryFixture) add(kind, state string, created, started time.Time, vers
 	id := "expiry_" + rand.Text()
 	f.ids = append(f.ids, id)
 	_, err := f.admin.Exec(f.ctx, `INSERT INTO meetings(meeting_id,title,owner_user_id,owner_kind,meeting_state,
-		created_at,started_at,recording_id,recording_node_id,entry_version)
+		created_at,started_at,root_node_id,entry_version)
 		VALUES($1,'Expiry test',$2,$3,$4,$5,CASE WHEN $4='live' THEN $6::timestamptz ELSE NULL END,
-		CASE WHEN $4='live' THEN $7::uuid ELSE NULL END,CASE WHEN $4='live' THEN 'origin' ELSE NULL END,$8)`,
-		id, "owner_"+rand.Text(), kind, state, created, started, recording.NewID(), version)
+		CASE WHEN $4='live' THEN 'origin' ELSE NULL END,$7)`,
+		id, "owner_"+rand.Text(), kind, state, created, started, version)
 	if err != nil {
 		f.t.Fatal(err)
 	}
@@ -176,9 +165,8 @@ func TestExpiryPostgresExpiredAdmissionAndHTTPGuards(t *testing.T) {
 	if err = tx.Commit(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	req := admissionRequest{Version: 1, MeetingID: id, NodeID: "edge", UserID: "guest", JoinID: "join"}
-	roles := map[string]string{"origin": "origin", "edge": "edge"}
-	if _, err := confirmAdmission(f.ctx, f.runtime, roles, req); !errors.Is(err, pgx.ErrNoRows) {
+	req := f.candidate(id, "guest", "join", "edge")
+	if _, err := NewSessionStore(f.runtime, &testMedia{}).Claim(f.ctx, req); !errors.Is(err, pgx.ErrNoRows) {
 		t.Fatalf("expired admission=%v", err)
 	}
 	var version int64
@@ -228,14 +216,33 @@ func TestExpiryPostgresConfirmationVersionAndRollback(t *testing.T) {
 	if err = tx.Commit(f.ctx); err != nil {
 		t.Fatal(err)
 	}
-	req := admissionRequest{Version: 1, MeetingID: id, NodeID: "edge", UserID: "guest", JoinID: "join"}
-	roles := map[string]string{"origin": "origin", "edge": "edge"}
-	for _, join := range []string{"stale", "join", "join", "stale"} {
-		req.JoinID = join
-		_, err := confirmAdmission(f.ctx, f.runtime, roles, req)
-		if (join == "stale" && !errors.Is(err, pgx.ErrNoRows)) || (join == "join" && err != nil) {
-			t.Fatalf("join=%s error=%v", join, err)
-		}
+	req := f.candidate(id, "guest", "join", "edge")
+	media := &testMedia{rooms: map[string]mediaresource.Room{"origin": {}, "edge": {}}}
+	store := NewSessionStore(f.runtime, media)
+	stale := req
+	stale.SessionID = "stale"
+	if _, err := store.Claim(f.ctx, stale); !errors.Is(err, pgx.ErrNoRows) {
+		t.Fatalf("stale claim=%v", err)
+	}
+	attempt, err := store.Claim(f.ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = attempt.Bind(f.ctx, "PA_first"); err != nil {
+		t.Fatal(err)
+	}
+	if err = attempt.Finish(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	attempt, err = store.Claim(f.ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = attempt.Bind(f.ctx, "PA_second"); err != nil {
+		t.Fatal(err)
+	}
+	if err = attempt.Finish(f.ctx); err != nil {
+		t.Fatal(err)
 	}
 	var version int64
 	if err = f.admin.QueryRow(f.ctx, `SELECT entry_version FROM meetings WHERE meeting_id=$1`, id).Scan(&version); err != nil || version != 2 {
@@ -251,8 +258,7 @@ func TestExpiryPostgresConfirmationVersionAndRollback(t *testing.T) {
 func TestExpiryPostgresAllKindsThreeMinutes(t *testing.T) {
 	f := newExpiryFixture(t)
 	start := time.Now().UTC()
-	roles := map[string]string{"origin": "origin", "edge": "edge", "old": "edge"}
-	b := &expiryBroker{replies: map[string]string{"roomctl.origin.occupancy": "empty", "roomctl.edge.occupancy": "empty", "roomctl.old.occupancy": "empty"}}
+	b := &testMedia{rooms: map[string]mediaresource.Room{"origin": {}, "edge": {}, "old": {}}}
 	var ids []string
 	for _, kind := range []string{"", "account", "anonymous"} {
 		id := f.add(kind, "live", start, start, 1)
@@ -262,11 +268,11 @@ func TestExpiryPostgresAllKindsThreeMinutes(t *testing.T) {
 	unadmitted := f.add("anonymous", "live", start, start, 0)
 	state := map[string]emptyObservation{}
 	for seconds := 0; seconds <= 175; seconds += 5 {
-		if err := checkEmptyMeetings(f.ctx, f.runtime, b, roles, state, expiryClock(start.Add(time.Duration(seconds)*time.Second))); err != nil {
+		if err := checkEmptyMeetings(f.ctx, f.runtime, b, state, expiryClock(start.Add(time.Duration(seconds)*time.Second))); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := checkEmptyMeetings(f.ctx, f.runtime, b, roles, state, expiryClock(start.Add(179*time.Second))); err != nil {
+	if err := checkEmptyMeetings(f.ctx, f.runtime, b, state, expiryClock(start.Add(179*time.Second))); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range ids {
@@ -274,7 +280,7 @@ func TestExpiryPostgresAllKindsThreeMinutes(t *testing.T) {
 			t.Fatal("closed before 180 seconds")
 		}
 	}
-	if err := checkEmptyMeetings(f.ctx, f.runtime, b, roles, state, expiryClock(start.Add(180*time.Second))); err != nil {
+	if err := checkEmptyMeetings(f.ctx, f.runtime, b, state, expiryClock(start.Add(180*time.Second))); err != nil {
 		t.Fatal(err)
 	}
 	for _, id := range ids {
@@ -301,6 +307,76 @@ func TestExpiryPostgresAllKindsThreeMinutes(t *testing.T) {
 	}
 	if f.state(unadmitted) != "live" {
 		t.Fatal("meeting without first confirmed admission was closed")
+	}
+}
+
+func TestExpiryPostgresPendingAttemptBlocksEmptyEnd(t *testing.T) {
+	f := newExpiryFixture(t)
+	now := time.Now()
+	id := f.add("account", "live", now, now, 0)
+	media := &testMedia{rooms: map[string]mediaresource.Room{"origin": {}, "edge": {}}}
+	store := NewSessionStore(f.runtime, media)
+	req := f.candidate(id, "person", "pending_empty_guard", "edge")
+	a, err := store.Claim(f.ctx, req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer a.Abort(context.Background())
+	f.exec(`UPDATE meetings SET join_until=clock_timestamp()-interval '1 second' WHERE meeting_id=$1`, id)
+	var version int64
+	if err = f.admin.QueryRow(f.ctx, `SELECT entry_version FROM meetings WHERE meeting_id=$1`, id).Scan(&version); err != nil {
+		t.Fatal(err)
+	}
+	if reset, err := endEmptyMeeting(f.ctx, f.runtime, occupancyMeeting{id: id, origin: "origin", version: version}); err != nil || !reset || f.state(id) != "live" {
+		t.Fatalf("pending opener not protected: reset=%v err=%v", reset, err)
+	}
+	state := map[string]emptyObservation{id: {emptySince: now.Add(-180 * time.Second), lastProbe: now.Add(-5 * time.Second), entryVersion: version}}
+	if err = checkEmptyMeetings(f.ctx, f.runtime, media, state, expiryClock(now)); err != nil {
+		t.Fatal(err)
+	}
+	if len(state) != 0 || len(media.calls) != 0 {
+		t.Fatal("unsettled API attempt was probed as empty")
+	}
+	if err = a.Bind(f.ctx, "PA_pending_guard"); err != nil {
+		t.Fatal(err)
+	}
+	if err = a.Finish(f.ctx); err != nil {
+		t.Fatal(err)
+	}
+	if reset, err := endEmptyMeeting(f.ctx, f.runtime, occupancyMeeting{id: id, origin: "origin", version: version}); err != nil || !reset || f.state(id) != "ended" {
+		t.Fatalf("settled absent opener retained meeting: reset=%v err=%v", reset, err)
+	}
+}
+
+func TestExpiryPostgresTracklessAndUnavailableResetCountdown(t *testing.T) {
+	f := newExpiryFixture(t)
+	now := time.Now()
+	id := f.add("account", "live", now, now, 1)
+	f.exec(`INSERT INTO meeting_lifecycle_deliveries(meeting_id,node_id) VALUES($1,'origin'),($1,'edge')`, id)
+	media := &testMedia{rooms: map[string]mediaresource.Room{"origin": {}, "edge": {Exists: true, Participants: []mediaresource.Participant{{UserID: "person", SessionID: "session", SID: "PA_trackless", State: "active"}}}}}
+	old := emptyObservation{emptySince: now.Add(-180 * time.Second), lastProbe: now.Add(-5 * time.Second), entryVersion: 1}
+	state := map[string]emptyObservation{id: old}
+	if err := checkEmptyMeetings(f.ctx, f.runtime, media, state, expiryClock(now)); err != nil {
+		t.Fatal(err)
+	}
+	if len(state) != 0 || f.state(id) != "live" {
+		t.Fatal("trackless Edge person did not reset empty observation")
+	}
+	media.rooms["edge"] = mediaresource.Room{}
+	media.errors = map[string]error{"edge": context.DeadlineExceeded}
+	state[id] = old
+	if err := checkEmptyMeetings(f.ctx, f.runtime, media, state, expiryClock(now)); err != nil {
+		t.Fatal(err)
+	}
+	if len(state) != 0 || f.state(id) != "live" {
+		t.Fatal("unavailable Edge counted as empty")
+	}
+	media.errors = nil
+	if err := checkEmptyMeetings(f.ctx, f.runtime, media, state, expiryClock(now)); err != nil {
+		t.Fatal(err)
+	}
+	if state[id].emptySince != now || f.state(id) != "live" {
+		t.Fatal("recovered observation reused stale evidence")
 	}
 }
 
@@ -337,119 +413,6 @@ func TestExpiryPostgresJoinLeaseAndCompetingWorkers(t *testing.T) {
 	var repeated time.Time
 	if err := f.admin.QueryRow(f.ctx, `SELECT ended_at FROM meetings WHERE meeting_id=$1`, id).Scan(&repeated); err != nil || !ended.Equal(repeated) {
 		t.Fatal("repeated end changed timestamp")
-	}
-}
-
-func TestExpiryPostgresCoreNATSPresenceAndRecovery(t *testing.T) {
-	url := expiryNATSURL(t)
-	f := newExpiryFixture(t)
-	api, err := nats.Connect(url, nats.NoReconnect(), nats.CustomInboxPrefix("_INBOX.api"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer api.Close()
-	sfu, err := nats.Connect(url, nats.NoReconnect())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sfu.Close()
-	origin, edge := "expiry_origin_"+rand.Text(), "expiry_edge_"+rand.Text()
-	roles := map[string]string{origin: "origin", edge: "edge"}
-	var mu sync.Mutex
-	edgeReply := "occupied"
-	for _, node := range []string{origin, edge} {
-		_, err = sfu.Subscribe("roomctl."+node+".occupancy", func(msg *nats.Msg) {
-			if !strings.HasPrefix(msg.Reply, "_INBOX.api.") {
-				return
-			}
-			var req struct {
-				Version   int    `json:"version"`
-				MeetingID string `json:"meeting_id"`
-			}
-			if !permissionObject(msg.Data, map[string]any{"version": &req.Version, "meeting_id": &req.MeetingID}) || req.Version != 1 {
-				return
-			}
-			reply := "empty"
-			if node == edge {
-				mu.Lock()
-				reply = edgeReply
-				mu.Unlock()
-			}
-			if reply != "silent" {
-				_ = msg.Respond([]byte(reply))
-			}
-		})
-		if err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err = sfu.FlushTimeout(time.Second); err != nil {
-		t.Fatal(err)
-	}
-	start := time.Now().UTC()
-	id := f.add("anonymous", "live", start, start, 1)
-	f.exec(`UPDATE meetings SET recording_node_id=$2 WHERE meeting_id=$1`, id, origin)
-	f.exec(`INSERT INTO meeting_lifecycle_deliveries(meeting_id,node_id) VALUES($1,$2),($1,$3)`, id, origin, edge)
-	state := map[string]emptyObservation{}
-	probe := func(seconds int) {
-		t.Helper()
-		if err := checkEmptyMeetings(f.ctx, f.runtime, api, roles, state, expiryClock(start.Add(time.Duration(seconds)*time.Second))); err != nil {
-			t.Fatal(err)
-		}
-	}
-	for seconds := 0; seconds <= 180; seconds += 5 {
-		probe(seconds)
-	}
-	if f.state(id) != "live" || len(state) != 0 {
-		t.Fatal("Origin empty overrode occupied Edge")
-	}
-	mu.Lock()
-	edgeReply = "empty"
-	mu.Unlock()
-	for seconds := 185; seconds <= 360; seconds += 5 {
-		probe(seconds)
-	}
-	// Return at 179 seconds invalidates the countdown even without tracks.
-	mu.Lock()
-	edgeReply = "occupied"
-	mu.Unlock()
-	probe(364)
-	mu.Lock()
-	edgeReply = "empty"
-	mu.Unlock()
-	probe(365)
-	if f.state(id) != "live" {
-		t.Fatal("returning person failed to reset countdown")
-	}
-	mu.Lock()
-	edgeReply = "invalid"
-	mu.Unlock()
-	probe(370)
-	if len(state) != 0 {
-		t.Fatal("unknown reply retained countdown")
-	}
-	mu.Lock()
-	edgeReply = "empty"
-	mu.Unlock()
-	probe(375)
-	// A process restart starts again rather than persisting the old evidence.
-	state = map[string]emptyObservation{}
-	probe(550)
-	if f.state(id) != "live" {
-		t.Fatal("restart ended room from old evidence")
-	}
-	api.Close()
-	probe(555)
-	if len(state) != 0 {
-		t.Fatal("NATS disconnect retained countdown")
-	}
-	// A hard anonymous deadline is independent of the unavailable broker.
-	f.exec(`UPDATE meetings SET started_at=statement_timestamp()-interval '3 hours' WHERE meeting_id=$1`, id)
-	if _, err = expireDeadlines(f.ctx, f.runtime, nil); err != nil {
-		t.Fatal(err)
-	}
-	if f.state(id) != "ended" {
-		t.Fatal("unreachable Edge blocked hard deadline")
 	}
 }
 
@@ -562,7 +525,7 @@ func TestExpiryPostgresEndNotificationAfterCommit(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer tx.Rollback(context.Background())
-	if _, err = updateMeetingState(f.ctx, tx, id, "ended", ""); err != nil {
+	if _, err = updateMeetingState(f.ctx, tx, id, "ended", "", ""); err != nil {
 		t.Fatal(err)
 	}
 	f.exec(`SELECT pg_notify('vks_lobby',$1)`, barrier)
@@ -671,36 +634,12 @@ func TestExpiryPostgresAnonymousStartWindowAndRepeat(t *testing.T) {
 	}
 }
 
-func TestExpiryPostgresWorkerIndependentOfNATS(t *testing.T) {
-	url := expiryNATSURL(t)
+func TestExpiryPostgresWorkerIndependentOfMedia(t *testing.T) {
 	f := newExpiryFixture(t)
-	api, err := nats.Connect(url, nats.NoReconnect(), nats.CustomInboxPrefix("_INBOX.api"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer api.Close()
-	sfu, err := nats.Connect(url, nats.NoReconnect())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sfu.Close()
-	origin, edge := "expiry_origin_"+rand.Text(), "expiry_edge_"+rand.Text()
-	_, err = sfu.Subscribe("roomctl."+origin+".occupancy", func(msg *nats.Msg) { _ = msg.Respond([]byte("occupied")) })
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, err = sfu.Subscribe("roomctl."+edge+".occupancy", func(*nats.Msg) {})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = sfu.FlushTimeout(time.Second); err != nil {
-		t.Fatal(err)
-	}
 	now := time.Now().UTC()
 	scheduled := f.add("anonymous", "scheduled", now.Add(-24*time.Hour), time.Time{}, 0)
 	live := f.add("anonymous", "live", now.Add(-26*time.Hour), now.Add(-3*time.Hour), 1)
-	f.exec(`UPDATE meetings SET recording_node_id=$2,join_until=statement_timestamp()+interval '1 minute' WHERE meeting_id=$1`, live, origin)
-	f.exec(`INSERT INTO meeting_lifecycle_deliveries(meeting_id,node_id) VALUES($1,$2),($1,$3)`, live, origin, edge)
+	f.exec(`INSERT INTO meeting_lifecycle_deliveries(meeting_id,node_id) VALUES($1,'origin'),($1,'edge')`, live)
 	listener, err := f.admin.Acquire(f.ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -709,7 +648,10 @@ func TestExpiryPostgresWorkerIndependentOfNATS(t *testing.T) {
 	if _, err = listener.Exec(f.ctx, `LISTEN vks_lobby`); err != nil {
 		t.Fatal(err)
 	}
-	stop := StartMeetingExpiry(f.ctx, f.runtime, api, map[string]string{origin: "origin", edge: "edge"})
+	media := &testMedia{inspectHook: func(context.Context, string, string) (mediaresource.Room, error) {
+		return mediaresource.Room{}, context.DeadlineExceeded
+	}}
+	stop := StartMeetingExpiry(f.ctx, f.runtime, media)
 	defer stop()
 	seen := map[string]bool{}
 	for len(seen) < 2 {
@@ -723,11 +665,11 @@ func TestExpiryPostgresWorkerIndependentOfNATS(t *testing.T) {
 	}
 	stop()
 	if f.state(scheduled) != "cancelled" || f.state(live) != "ended" {
-		t.Fatal("worker waited on occupancy or a join lease")
+		t.Fatal("worker waited on media")
 	}
 	var pending int
 	if err = f.admin.QueryRow(f.ctx, `SELECT count(*) FROM meeting_lifecycle_deliveries WHERE meeting_id=$1 AND pending`, live).Scan(&pending); err != nil || pending != 2 {
-		t.Fatalf("deadline lost durable revocation intents: %d %v", pending, err)
+		t.Fatalf("lost deliveries: %d %v", pending, err)
 	}
 }
 
@@ -767,7 +709,7 @@ func TestExpiryPostgresDeadlineBatchSkipsLockedRows(t *testing.T) {
 }
 
 type expiryLockDB struct {
-	meetingDB
+	sessionDB
 	beforeLock chan struct{}
 }
 type expiryLockTx struct {
@@ -776,7 +718,7 @@ type expiryLockTx struct {
 }
 
 func (db expiryLockDB) BeginTx(ctx context.Context, opts pgx.TxOptions) (pgx.Tx, error) {
-	tx, err := db.meetingDB.BeginTx(ctx, opts)
+	tx, err := db.sessionDB.BeginTx(ctx, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -816,7 +758,8 @@ func TestExpiryPostgresConfirmationRechecksLockedDeadline(t *testing.T) {
 	ready := make(chan struct{})
 	done := make(chan error, 1)
 	go func() {
-		_, err := confirmAdmission(f.ctx, expiryLockDB{f.runtime, ready}, map[string]string{"origin": "origin", "edge": "edge"}, admissionRequest{Version: 1, MeetingID: id, NodeID: "edge", UserID: "guest", JoinID: "join"})
+		store := &SessionStore{db: expiryLockDB{f.runtime, ready}, media: &testMedia{}}
+		_, err := store.Claim(f.ctx, SessionRequest{MeetingID: id, NodeID: "edge", RootID: "origin", RootStartedAt: 1, UserID: "guest", SessionID: "join", TokenExpiresAt: time.Now().Add(time.Minute)})
 		done <- err
 	}()
 	select {

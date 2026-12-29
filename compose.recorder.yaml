@@ -8,10 +8,8 @@ services:
     security_opt: [no-new-privileges:true]
     volumes:
       - recorder-data:/spool
-    depends_on:
-      livekit-origin: {condition: service_healthy}
     environment:
-      NODE_ID: origin-1
+      NODE_ID: mr-1
       SPOOL_MIB: ${RECORDER_SPOOL_MIB:-8192}
       NATS_PASSWORD: ${NATS_RECORDER_PASSWORD:?set recorder NATS password}
       S3_SECRET_ACCESS_KEY: ${S3_RECORDER_SECRET_ACCESS_KEY:?set recorder S3 secret}

@@ -3,85 +3,60 @@ package rtc
 import (
 	"encoding/json"
 	"errors"
-	"fmt"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/livekit/livekit-server/pkg/roomcontrol"
+	"github.com/livekit/protocol/auth"
 	"github.com/stretchr/testify/require"
 )
 
-func TestControlSnapshotParts(t *testing.T) {
-	participation := &roomcontrol.Participation{Host: true}
-	participation.Self.User = "host"
-	participation.Self.Hand = true
-	participants := make([]roomcontrol.ControlParticipant, 0, 511)
-	for i := range 511 {
-		user := fmt.Sprintf("guest_%070d", i)
-		participation.Roster = append(participation.Roster, user)
-		participants = append(participants, roomcontrol.ControlParticipant{
-			User: user, SID: fmt.Sprintf("PA_%070d", i),
-			Permissions: roomcontrol.MediaPermissions{Microphone: i%2 == 0, Camera: i%3 == 0, Screen: i%5 == 0},
-		})
-		if i%3 == 0 {
-			participation.Hands = append(participation.Hands, roomcontrol.Hand{User: user})
-		}
+func TestControlReceiverIncarnation(t *testing.T) {
+	t.Setenv("NODE_ID", "root-test")
+	epoch := controlProcessStartedAt()
+	require.Positive(t, epoch)
+	for _, format := range []byte{'g', 'f'} {
+		require.NoError(t, ControlIncarnation("root-test", strconv.FormatFloat(epoch, format, -1, 64)))
 	}
-	participation.Roster = append(participation.Roster, "host")
-	participation.Hands = append(participation.Hands, roomcontrol.Hand{User: "host"})
-	participation.Count = len(participation.Roster)
-	participation.Participants = &participants
-	event := roomcontrol.ControlEvent{Event: "snapshot", Participation: participation}
-	before, err := json.Marshal(event)
-	require.NoError(t, err)
-	require.Greater(t, len(before), 65536)
-	var roster []string
-	var hands []roomcontrol.Hand
-	var controls []roomcontrol.ControlParticipant
-	parts := 0
-	err = sendControlEvent(event, func(frame []byte) error {
-		require.LessOrEqual(t, len(frame), 65536)
-		var part roomcontrol.ControlEvent
-		require.NoError(t, json.Unmarshal(frame, &part))
-		require.Equal(t, "snapshot", part.Event)
-		require.Equal(t, participation.Self, part.Participation.Self)
-		require.True(t, part.Participation.Host)
-		require.Equal(t, 32, part.Participation.Count)
-		require.Len(t, part.Participation.Roster, 32)
-		require.Empty(t, part.Participation.DisplayNames)
-		require.Equal(t, parts != 15, part.More)
-		for _, hand := range part.Participation.Hands {
-			require.Contains(t, part.Participation.Roster, hand.User)
-		}
-		require.NotNil(t, part.Participation.Participants)
-		for _, participant := range *part.Participation.Participants {
-			require.Contains(t, part.Participation.Roster, participant.User)
-		}
-		roster = append(roster, part.Participation.Roster...)
-		hands = append(hands, part.Participation.Hands...)
-		controls = append(controls, (*part.Participation.Participants)...)
-		parts++
-		return nil
-	})
-	require.NoError(t, err)
-	require.Equal(t, 16, parts)
-	require.Equal(t, participation.Roster, roster)
-	require.Equal(t, participation.Hands, hands)
-	require.Equal(t, participants, controls)
-	after, err := json.Marshal(event)
-	require.NoError(t, err)
-	require.Equal(t, before, after)
+	for _, invalid := range []string{"NaN", "Inf", "-1", "0", "", strconv.FormatFloat(epoch-1, 'f', -1, 64)} {
+		require.Error(t, ControlIncarnation("root-test", invalid))
+	}
+}
+func TestControlDeliveryBoundsAndFailure(t *testing.T) {
+	failure := errors.New("closed browser transport")
+	calls := 0
+	event := roomcontrol.ControlEvent{Event: "room_ended"}
+	require.ErrorIs(t, sendControlEvent(event, func(frame []byte) error {
+		calls++
+		var decoded roomcontrol.ControlEvent
+		require.NoError(t, json.Unmarshal(frame, &decoded))
+		require.Equal(t, event.Event, decoded.Event)
+		return failure
+	}), failure)
+	require.Equal(t, 1, calls)
+	event = roomcontrol.ControlEvent{Event: "snapshot", Participation: &roomcontrol.Participation{Roster: []string{strings.Repeat("a", 65536)}}}
+	require.Error(t, sendControlEvent(event, func([]byte) error { t.Fatal("oversized frame was sent"); return nil }))
+}
 
-	t.Run("delivery failure stops the stream", func(t *testing.T) {
-		failure := errors.New("closed browser transport")
-		calls := 0
-		err := sendControlEvent(event, func([]byte) error {
-			calls++
-			if calls == 2 {
-				return failure
-			}
-			return nil
-		})
-		require.ErrorIs(t, err, failure)
-		require.Equal(t, 2, calls)
-	})
+func TestControlPrivateAttributesAndClosedClaims(t *testing.T) {
+	t.Setenv("NODE_ID", "edge-test")
+	attrs := map[string]string{
+		"vks_session_id": "11111111-2222-4333-8444-abcdefabcdef", "vks_root_id": "mr-1", "vks_root_started_at": "1",
+		"vks_is_host": "false", "vks_default_microphone": "true", "vks_default_camera": "false", "vks_default_screen": "false", "label": "public",
+	}
+	grants := &auth.ClaimGrants{Name: "Guest", Attributes: attrs, Video: &auth.VideoGrant{RoomJoin: true, Room: "meeting"}}
+	grants.Video.SetCanSubscribe(true)
+	grants.Video.SetCanPublish(false)
+	grants.Video.SetCanPublishData(false)
+	grants.Video.SetCanUpdateOwnMetadata(false)
+	claims, err := ControlClaims("guest", "meeting", grants)
+	require.NoError(t, err)
+	require.Equal(t, "Guest", claims.DisplayName)
+	require.True(t, claims.Defaults.Microphone)
+	require.Equal(t, map[string]string{"label": "public"}, publicControlAttributes(attrs))
+	require.Equal(t, "mr-1", attrs["vks_root_id"], "public serialization must preserve immutable signed attributes")
+	grants.Video.SetCanPublish(true)
+	_, err = ControlClaims("guest", "meeting", grants)
+	require.Error(t, err, "a previously permissive JWT must not open a publication window")
 }

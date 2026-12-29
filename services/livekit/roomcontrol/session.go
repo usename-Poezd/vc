@@ -1,8 +1,10 @@
 package roomcontrol
 
 import (
+	"context"
 	"encoding/json"
 	"sync"
+	"time"
 )
 
 const queueDepth = 128
@@ -10,25 +12,33 @@ const queueDepth = 128
 // mu orders registrations, the initial snapshot and every subsequent event.
 // The only work performed for a transport under mu is a nonblocking enqueue.
 type Room struct {
-	bus           *Bus
+	node          string
 	meeting       string
 	mu            sync.Mutex
 	origin        string
 	closed, ended bool
 	revocations   sync.WaitGroup
+	recovery      *time.Timer
 	locals        map[string]*LocalSession
+	closing       map[string]*LocalSession
 
-	// Origin owns history; an Edge only materializes the active roster.
-	authority *Authority
-	links     map[string]*Link
-	upstream  *Link
-	members   map[string]*Member
+	// Root owns current and recoverable decisions; an Edge holds active state.
+	root     *rootState
+	links    map[string]*Link
+	upstream *Link
+	members  map[string]*Member
 
 	failedLinks  []*Link
 	failedLocals []*LocalSession
 }
 
-func (r *Room) Node() string { return r.bus.node }
+func NewRoom(node, meeting string) *Room {
+	if !ValidID(node) || !ValidID(meeting) {
+		return nil
+	}
+	return &Room{node: node, meeting: meeting, locals: make(map[string]*LocalSession), closing: make(map[string]*LocalSession)}
+}
+func (r *Room) Node() string { return r.node }
 
 func (r *Room) bindOrigin(origin string) bool {
 	if r.closed || r.ended {
@@ -37,7 +47,7 @@ func (r *Room) bindOrigin(origin string) bool {
 	if r.origin == "" {
 		r.origin = origin
 		if origin == r.Node() {
-			r.authority = NewAuthority(r.meeting)
+			r.root = &rootState{sessions: make(map[string]*sessionState), bans: make(map[string]MediaPermissions)}
 			r.links = make(map[string]*Link)
 		}
 	}
@@ -60,10 +70,14 @@ func (r *Room) unlock() {
 	r.mu.Unlock()
 }
 
-func (r *Room) close() {
+func (r *Room) Close() {
 	r.mu.Lock()
 	defer r.unlock()
 	r.closed = true
+	if r.recovery != nil {
+		r.recovery.Stop()
+		r.recovery = nil
+	}
 	for _, s := range r.locals {
 		s.close(true, false)
 	}
@@ -73,16 +87,38 @@ func (r *Room) close() {
 	for _, l := range r.links {
 		l.close()
 	}
-	if r.authority != nil {
-		r.authority.Close()
+	if r.root != nil {
+		clear(r.root.sessions)
+		clear(r.root.bans)
 	}
 }
 
-func (r *Room) end() *sync.WaitGroup {
+func (r *Room) End(ctx context.Context) error {
 	r.mu.Lock()
-	defer r.unlock()
 	r.endLocked()
-	return &r.revocations
+	// A concurrent exact close removes the transport from locals before its
+	// worker actually revokes and disconnects it. End must include those local
+	// shutdowns, but does not wait for their remote roster-cleanup echoes.
+	shutdowns := make([]<-chan struct{}, 0, len(r.closing))
+	for _, s := range r.closing {
+		shutdowns = append(shutdowns, s.stopped)
+	}
+	r.unlock()
+	for _, stopped := range shutdowns {
+		select {
+		case <-stopped:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	done := make(chan struct{})
+	go func() { r.revocations.Wait(); close(done) }()
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 func (r *Room) endLocked() {
@@ -90,15 +126,15 @@ func (r *Room) endLocked() {
 		return
 	}
 	r.ended = true
-	if r.authority != nil {
-		r.authority.End()
+	if r.root != nil {
+		for _, s := range r.root.sessions {
+			s.permissions = MediaPermissions{}
+		}
 		r.publish(&OriginMessage{Payload: &OriginMessage_Ended{Ended: &RoomEnded{}}})
-	} else if r.upstream != nil {
-		r.upstream.cancelReservations(errEnded)
 	}
 	for _, s := range r.locals {
-		if s.jobs == nil {
-			s.close(false, false)
+		if !s.active || s.jobs == nil {
+			s.close(true, true)
 			continue
 		}
 		r.revocations.Add(1)
@@ -116,8 +152,10 @@ type delivery struct {
 type LocalSession struct {
 	room                                *Room
 	who                                 *Ref
-	join                                string
-	generation                          uint64
+	claims                              Claims
+	barrier, stopped                    chan struct{}
+	leftSent, barrierDone               bool
+	link                                *Link
 	host                                bool
 	active, writable, joined            bool
 	syncRequested, synced, terminalSent bool
@@ -126,15 +164,9 @@ type LocalSession struct {
 	done                                chan struct{}
 }
 
-func (r *Room) register(ad Admission, who *Ref) *LocalSession {
-	s := &LocalSession{room: r, who: who, join: ad.Join, generation: ad.Generation, host: ad.Host}
-	r.locals[ad.User] = s
-	return s
-}
-
 func (r *Room) local(who *Ref) *LocalSession {
 	s := r.locals[who.UserId]
-	if s == nil || s.who.ParticipantSid != who.ParticipantSid {
+	if s == nil || !sameRef(s.who, who) {
 		return nil
 	}
 	return s
@@ -171,6 +203,7 @@ func (s *LocalSession) enqueue(d delivery) {
 // queued grants. The lifecycle barrier waits for application, not browser I/O.
 func (s *LocalSession) run(apply func(MediaPermissions) bool, send func(ControlEvent) error, disconnect func()) {
 	r := s.room
+	defer close(s.stopped)
 	for {
 		var d delivery
 		select {
@@ -239,23 +272,28 @@ func (s *LocalSession) close(disconnect, notify bool) {
 	}
 	r := s.room
 	s.closed, s.disconnect = true, disconnect
-	delete(r.locals, s.who.UserId)
+	if r.locals[s.who.UserId] == s {
+		delete(r.locals, s.who.UserId)
+	}
+	r.closing[s.who.ParticipantSid] = s
 	if s.done != nil {
 		close(s.done)
 	}
-	if !notify || r.ended {
+	if s.done == nil {
+		close(s.stopped)
+	}
+	if !s.active || !s.leftSent {
+		s.finishBarrier()
 		return
 	}
-	if r.authority != nil {
-		r.leave(r.Node(), s.who)
-	} else {
-		r.upstream.sendLeft(s.who)
-	}
-}
-
-func (r *Room) retire(who *Ref) {
-	if s := r.local(who); s != nil {
-		s.close(true, false)
+	if r.root != nil {
+		if notify {
+			r.leave(r.Node(), s.who)
+		}
+		s.finishBarrier()
+	} else if notify && s.link != nil && s.link.current() {
+		// Even after End, Left must follow any pending Joined in this FIFO.
+		s.link.sendLeft(s.who)
 	}
 }
 
@@ -273,46 +311,51 @@ func (s *LocalSession) Activate() {
 	if s.closed || s.active {
 		return
 	}
-	s.active = true
-	if r.ended {
-		s.syncLocked()
+	if r.ended || r.closed {
+		s.close(true, true)
 		return
 	}
-	if r.authority != nil {
-		r.join(r.Node(), s.who)
+	s.active = true
+	v := &Joined{Who: s.who, DisplayName: s.claims.DisplayName, IsHost: s.claims.Host, Defaults: s.claims.Defaults.wire()}
+	s.leftSent = true
+	if r.root != nil {
+		if code := r.accept(r.Node(), nil, v); code != "" {
+			s.close(true, false)
+		}
+	} else if s.link != nil && s.link.current() && s.link.ready {
+		s.link.send(&EdgeMessage{Payload: &EdgeMessage_JoinedMember{JoinedMember: v}})
 	} else {
-		r.upstream.send(&EdgeMessage{Payload: &EdgeMessage_Joined{Joined: s.who}})
+		s.close(true, false)
 	}
 }
 
-func (r *Room) current(node string, who *Ref) *SessionState {
-	s := r.authority.sessions[who.UserId]
-	if s == nil || s.SID != who.ParticipantSid || s.Admission.Node != node || s.retired[s.SID] {
+func (r *Room) current(node string, who *Ref) *sessionState {
+	s := r.root.sessions[who.UserId]
+	if s == nil || !sameRef(s.who, who) || s.node != node {
+		return nil
+	}
+	if s.link != nil && !s.link.current() {
 		return nil
 	}
 	return s
 }
 
-func (r *Room) join(node string, who *Ref) {
-	s := r.current(node, who)
-	if s == nil || s.Active || r.ended {
-		return
-	}
-	s.Active = true
-	m := s.member()
-	r.publish(&OriginMessage{Payload: &OriginMessage_Joined{Joined: m}})
-	r.joined(m)
-}
-
 func (r *Room) leave(node string, who *Ref) {
-	s := r.current(node, who)
-	if s == nil {
+	s := r.root.sessions[who.UserId]
+	if s == nil || !sameRef(s.who, who) || s.node != node {
 		return
 	}
-	active := s.Active
-	r.authority.leave(who.UserId, who.ParticipantSid)
-	if active && !r.ended {
-		r.broadcastLeft(who)
+	active := s.active
+	s.active = false
+	s.departed = time.Now()
+	r.scheduleRecovery()
+	if active {
+		if !r.ended {
+			r.broadcastLeft(who)
+		} else if s.link != nil && s.link.current() {
+			// End suppresses roster deltas, not exact transport cleanup.
+			s.link.send(&OriginMessage{Payload: &OriginMessage_Left{Left: who}})
+		}
 	}
 }
 
@@ -337,15 +380,17 @@ func (s *LocalSession) syncLocked() {
 		return
 	}
 	var members []*Member
-	if r.authority != nil {
-		members = r.authority.statesLocked()
+	if r.root != nil {
+		members = r.root.statesLocked()
 	} else {
 		members = make([]*Member, 0, len(r.members))
 		for _, m := range r.members {
 			members = append(members, m)
 		}
 	}
-	s.enqueue(delivery{event: snapshot(members, s.who.UserId)})
+	for _, event := range snapshots(members, s.who.UserId) {
+		s.enqueue(delivery{event: event})
+	}
 	s.syncRequested, s.synced = false, true
 }
 
@@ -374,15 +419,19 @@ func (s *LocalSession) SubmitControl(data []byte) {
 		s.reject("stale_session")
 		return
 	}
-	if r.authority != nil {
+	if r.root != nil {
 		r.command(r.Node(), s.who, q)
 		return
 	}
 	if q.Action == "set_hand" {
 		r.upstream.send(&EdgeMessage{Payload: &EdgeMessage_SetHand{SetHand: &SetHand{Actor: s.who, Raised: *q.Raised}}})
 	} else {
-		target := &Ref{UserId: q.User, ParticipantSid: q.SID}
-		r.upstream.send(&EdgeMessage{Payload: &EdgeMessage_SetPermission{SetPermission: &SetPermission{Actor: s.who, Target: target, Source: q.Source, Allowed: *q.Allowed}}})
+		target := r.members[q.User]
+		if target == nil || target.Who.ParticipantSid != q.SID {
+			s.reject("stale_session")
+			return
+		}
+		r.upstream.send(&EdgeMessage{Payload: &EdgeMessage_SetPermission{SetPermission: &SetPermission{Actor: s.who, Target: target.Who, Source: q.Source, Allowed: *q.Allowed}}})
 	}
 }
 
@@ -393,7 +442,7 @@ func (s *LocalSession) reject(code string) {
 }
 
 func (r *Room) command(node string, who *Ref, q ControlRequest) {
-	changed, code := r.authority.command(node, who.UserId, who.ParticipantSid, q)
+	changed, code := r.commandState(node, who, q)
 	if code != "" {
 		if node == r.Node() {
 			if s := r.local(who); s != nil {
@@ -412,7 +461,7 @@ func (r *Room) command(node string, who *Ref, q ControlRequest) {
 		r.publish(&OriginMessage{Payload: &OriginMessage_HandChanged{HandChanged: h}})
 		r.handChanged(h)
 	} else {
-		m := r.authority.sessions[q.User].member()
+		m := r.root.sessions[q.User].member()
 		change := &PermissionsChanged{Target: m.Who, Permissions: m.Permissions}
 		r.publish(&OriginMessage{Payload: &OriginMessage_PermissionsChanged{PermissionsChanged: change}})
 		r.permissionsChanged(m)

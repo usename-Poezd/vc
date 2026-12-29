@@ -54,9 +54,10 @@ func (p *accountsPostgresPlacement) Start(context.Context, string) (string, erro
 	return "origin", nil
 }
 
-func (p *accountsPostgresPlacement) Join(_ context.Context, meeting, _, _ string) (Connection, error) {
+func (*accountsPostgresPlacement) RecorderNode(root string) string { return root }
+func (p *accountsPostgresPlacement) Join(_ context.Context, meeting, _, _ string, _ JoinIdentity) (Connection, error) {
 	p.joins.Add(1)
-	return Connection{MeetingID: meeting, NodeID: "edge", Token: "test-connection", AudioMode: "native"}, nil
+	return Connection{MeetingID: meeting, NodeID: "edge", RootID: "origin", RootStartedAt: 1, BridgeSession: "command:instance", ExpiresAt: time.Now().Add(time.Minute), Token: "test-connection", AudioMode: "native"}, nil
 }
 
 type accountsPostgresSession struct {

@@ -1,17 +1,4 @@
---- a/cmd/server/main.go
-+++ b/cmd/server/main.go
-@@ -266,6 +266,11 @@
- 	}
- 
- 	rtc.EnableAudioSlots()
-+	stopControl, err := rtc.StartRoomControl()
-+	if err != nil {
-+		return err
-+	}
-+	defer stopControl()
- 
- 	if cpuProfile := c.String("cpuprofile"); cpuProfile != "" {
- 		if f, err := os.Create(cpuProfile); err != nil {
+diff --git a/pkg/rtc/participant.go b/pkg/rtc/participant.go
 --- a/pkg/rtc/participant.go
 +++ b/pkg/rtc/participant.go
 @@ -53,6 +53,7 @@
@@ -22,7 +9,7 @@
  	"github.com/livekit/livekit-server/pkg/routing"
  	"github.com/livekit/livekit-server/pkg/rtc/signalling"
  	"github.com/livekit/livekit-server/pkg/rtc/supervisor"
-@@ -326,8 +327,16 @@
+@@ -326,8 +327,17 @@
  	*UpTrackManager
  	*UpDataTrackManager
  	*SubscriptionManager
@@ -30,6 +17,7 @@
 +	slots       atomic.Pointer[slotSession]
 +	controlMu   sync.Mutex
 +	control     *roomcontrol.LocalSession
++	controlTransportDone chan struct{}
 +	controlRoom *Room
  
 +	// Protected by controlRoom.controlBridgeMu.
@@ -40,16 +28,18 @@
  	nextSubscribedDataTrackHandle uint16
  
  	icQueue [2]atomic.Pointer[webrtc.ICECandidate]
-@@ -994,7 +1003,7 @@
- 
- 	p.listener().OnParticipantUpdate(p)
- 
--	if onClaimsChanged != nil {
-+	if onClaimsChanged != nil && grants.Attributes["vks_join_id"] == "" {
- 		onClaimsChanged(p)
- 	}
- 	return true
-@@ -2346,6 +2355,7 @@
+@@ -405,1 +415,2 @@
+ 		closeDone:    make(chan struct{}),
++		controlTransportDone: make(chan struct{}),
+@@ -1048,3 +1059,3 @@
+ 		Metadata:         grants.Metadata,
+-		Attributes:       grants.Attributes,
++		Attributes:       publicControlAttributes(grants.Attributes),
+ 		Region:           p.params.Region,
+@@ -1775,1 +1786,2 @@
+ 		p.TransportManager.Close()
++		close(p.controlTransportDone)
+@@ -2346,6 +2358,7 @@
  		Logger:                            p.params.Logger.WithComponent(sutils.ComponentTransport),
  		PublisherHandler:                  pth,
  		SubscriberHandler:                 sth,
@@ -57,7 +47,7 @@
  		DataChannelStats:                  p.dataChannelStats,
  		UseOneShotSignallingMode:          p.params.UseOneShotSignallingMode,
  		FireOnTrackBySdp:                  p.params.FireOnTrackBySdp,
-@@ -2679,7 +2689,7 @@
+@@ -2679,7 +2692,7 @@
  }
  
  func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, data []byte) {
@@ -66,7 +56,7 @@
  		return
  	}
  
-@@ -2691,6 +2701,9 @@
+@@ -2691,6 +2704,9 @@
  		return
  	}
  
@@ -76,7 +66,7 @@
  	dp.ParticipantSid = string(p.ID())
  	if kind == livekit.DataPacket_RELIABLE && dp.Sequence > 0 {
  		if p.reliableDataInfo.stopReliableByMigrateOut.Load() {
-@@ -2751,6 +2764,10 @@
+@@ -2751,6 +2767,10 @@
  		p.reliableDataInfo.lastPubReliableSeq.Store(dp.Sequence)
  	}
  
@@ -87,7 +77,7 @@
  	// trust the channel that it came in as the source of truth
  	dp.Kind = kind
  
-@@ -2992,6 +3009,9 @@
+@@ -2992,6 +3012,9 @@
  
  func (p *ParticipantImpl) onPrimaryTransportFullyEstablished() {
  	p.replayJoiningReliableMessages()
@@ -97,7 +87,7 @@
  }
  
  func (p *ParticipantImpl) clearDisconnectTimer() {
-@@ -3048,6 +3068,10 @@
+@@ -3048,6 +3071,10 @@
  }
  
  func (p *ParticipantImpl) onAnyTransportFailed() {
@@ -108,6 +98,7 @@
  	if p.params.UseOneShotSignallingMode {
  		// as there is no way to notify participant, close the participant on transport failure
  		_ = p.Close(false, types.ParticipantCloseReasonPeerConnectionDisconnected, false)
+diff --git a/pkg/rtc/room.go b/pkg/rtc/room.go
 --- a/pkg/rtc/room.go
 +++ b/pkg/rtc/room.go
 @@ -41,6 +41,7 @@
@@ -118,20 +109,19 @@
  	"github.com/livekit/livekit-server/pkg/routing"
  	"github.com/livekit/livekit-server/pkg/rtc/types"
  	"github.com/livekit/livekit-server/pkg/sfu"
-@@ -106,7 +107,11 @@
+@@ -106,7 +107,10 @@
  
  	lock sync.RWMutex
  
 -	slots *slotRoom
 +	slots           *slotRoom
 +	control         *roomcontrol.Room
-+	controlJoinMu   sync.Mutex
 +	controlBridgeMu sync.Mutex
 +	controlBridges  map[string]*ParticipantImpl
  
  	protoRoom  *livekit.Room
  	internal   *livekit.RoomInternal
-@@ -314,6 +319,7 @@
+@@ -314,6 +318,7 @@
  	}
  	r.trackManager = NewRoomTrackManager(r.logger)
  	r.slots = newSlotRoom(r)
@@ -139,7 +129,7 @@
  	r.localParticipantListener = &localParticipantListener{room: r}
  	r.participantTelemetryListener = &participantTelemetryListener{room: r}
  
-@@ -867,6 +873,7 @@
+@@ -867,6 +872,7 @@
  	if r.slots != nil {
  		r.slots.close()
  	}
@@ -147,7 +137,7 @@
  	r.protoProxy.Stop()
  
  	if r.onClose != nil {
-@@ -1327,6 +1334,9 @@
+@@ -1327,6 +1333,9 @@
  
  	switch p.State() {
  	case livekit.ParticipantInfo_ACTIVE:
@@ -157,6 +147,7 @@
  		// subscribe participant to existing published tracks
  		r.subscribeToExistingTracks(p, false)
  
+diff --git a/pkg/rtc/transportmanager.go b/pkg/rtc/transportmanager.go
 --- a/pkg/rtc/transportmanager.go
 +++ b/pkg/rtc/transportmanager.go
 @@ -95,6 +95,7 @@
@@ -175,6 +166,7 @@
  		UseOneShotSignallingMode:          params.UseOneShotSignallingMode,
  		DataChannelMaxBufferedAmount:      params.DataChannelMaxBufferedAmount,
  		DatachannelSlowThreshold:          params.DatachannelSlowThreshold,
+diff --git a/pkg/rtc/transport.go b/pkg/rtc/transport.go
 --- a/pkg/rtc/transport.go
 +++ b/pkg/rtc/transport.go
 @@ -319,6 +319,7 @@
@@ -201,54 +193,87 @@
  		var kind livekit.DataPacket_Kind
  		var isDataTrack bool
  		var isUnlabeled bool
+diff --git a/pkg/routing/interfaces.go b/pkg/routing/interfaces.go
+--- a/pkg/routing/interfaces.go
++++ b/pkg/routing/interfaces.go
+@@ -232,2 +232,5 @@
+-	e.AddObject("Grants", pi.Grants)
++	// Signed private attributes and refresh credentials must not reach logs.
++	if pi.Grants != nil && pi.Grants.Video != nil {
++		e.AddString("Room", pi.Grants.Video.Room)
++	}
+ 	if !pi.TokenExpiresAt.IsZero() {
+diff --git a/pkg/service/roommanager.go b/pkg/service/roommanager.go
 --- a/pkg/service/roommanager.go
 +++ b/pkg/service/roommanager.go
-@@ -347,7 +347,13 @@
+@@ -97,1 +97,3 @@
+ 	rooms map[livekit.RoomName]*rtc.Room
++	endedControlRooms map[livekit.RoomName]bool
++	pendingControlJoins map[*pendingControlJoin]struct{}
+@@ -145,1 +147,2 @@
+ 		rooms: make(map[livekit.RoomName]*rtc.Room),
++		endedControlRooms: make(map[livekit.RoomName]bool),
+@@ -322,1 +325,6 @@
+ 	sessionStartTime := time.Now()
++	finishControlJoin, err := r.beginControlJoin(&pi)
++	if err != nil {
++		return err
++	}
++	defer finishControlJoin()
+@@ -347,7 +355,13 @@
  	// since this is used for TURN server credentials, we don't want to fail the request even if there's no TURN for the session
  	apiKey, _, _ := r.getFirstKeyPair()
  
--	participant := room.GetParticipant(pi.Identity)
-+	sid := livekit.ParticipantID(guid.New(utils.ParticipantPrefix))
-+	var admission controlAdmission
-+	participant, err := admission.begin(ctx, room, &pi, sid)
-+	defer admission.finish()
+ 	participant := room.GetParticipant(pi.Identity)
++	r.lock.RLock()
++	err = r.validateControlSession(ctx, room, &pi, participant)
++	r.lock.RUnlock()
 +	if err != nil {
 +		return err
 +	}
  	if participant != nil {
  		// When reconnecting, it means WS has interrupted but underlying peer connection is still ok in this state,
  		// we'll keep the participant SID, and just swap the sink for the underlying connection
-@@ -445,7 +451,6 @@
- 		return errors.New("could not restart participant")
- 	}
- 
--	sid := livekit.ParticipantID(guid.New(utils.ParticipantPrefix))
- 	pLogger := rtc.LoggerWithParticipant(
- 		rtc.LoggerWithRoom(logger.GetLogger(), room.Name(), room.ID()),
- 		pi.Identity,
-@@ -578,6 +583,10 @@
+@@ -578,6 +592,14 @@
  		prometheus.IncrementParticipantRtcCanceled(1, enableWarp, pi.Client.GetSdk())
  		return err
  	}
-+	if !admission.onClose(room, participant) {
++	r.lock.RLock()
++	err = r.registerControlParticipant(ctx, room, participant)
++	r.lock.RUnlock()
++	if err != nil {
 +		_ = participant.Close(true, types.ParticipantCloseReasonJoinFailed, false)
-+		return errors.New("stale_session")
++		return err
 +	}
++
  	iceConfig := r.setIceConfig(room.Name(), participant, pi.CandidateProtocol)
  
  	// join room
-@@ -595,6 +604,10 @@
- 		return err
- 	}
- 
-+	if !admission.transfer(participant) {
-+		_ = participant.Close(true, types.ParticipantCloseReasonJoinFailed, false)
-+		return errors.New("stale_session")
+@@ -677,3 +699,7 @@
+ 	r.lock.RLock()
++	if r.endedControlRooms[roomName] {
++		r.lock.RUnlock()
++		return nil, errors.New("room_ended")
 +	}
- 	var participantServerClosers utils.Closers
- 	participantTopic := rpc.FormatParticipantTopic(room.Name(), participant.Identity())
- 	participantServer := must.Get(rpc.NewTypedParticipantServer(r, r.bus))
-@@ -1199,7 +1212,7 @@
+ 	lastSeenRoom := r.rooms[roomName]
+ 	r.lock.RUnlock()
+@@ -694,3 +720,7 @@
+ 	r.lock.Lock()
++	if r.endedControlRooms[roomName] {
++		r.lock.Unlock()
++		return nil, errors.New("room_ended")
++	}
+ 
+ 	currentRoom := r.rooms[roomName]
+@@ -705,3 +735,7 @@
+ 		r.lock.Lock()
++		if r.endedControlRooms[roomName] {
++			r.lock.Unlock()
++			return nil, errors.New("room_ended")
++		}
+ 		currentRoom = r.rooms[roomName]
+ 	}
+@@ -1199,7 +1233,7 @@
  		return err
  	}
  
@@ -257,3 +282,15 @@
  
  	// Preserve the original token's expiry
  	validFor := tokenDefaultTTL
+diff --git a/pkg/service/server.go b/pkg/service/server.go
+--- a/pkg/service/server.go
++++ b/pkg/service/server.go
+@@ -150,3 +150,7 @@
++	handler, err := newRTCManagementHandler(roomManager, NewHTTPHandler(conf, keyProvider, tokenRevocationStore, mux, agentFront))
++	if err != nil {
++		return nil, err
++	}
+ 	s.httpServer = &http.Server{
+-		Handler: NewHTTPHandler(conf, keyProvider, tokenRevocationStore, mux, agentFront),
++		Handler: handler,
+ 	}

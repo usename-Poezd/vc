@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"dipl/api/internal/identifier"
+	"dipl/api/internal/routing"
 )
 
 const freshness = 10 * time.Second
@@ -130,7 +131,7 @@ func timestamp(value string) (time.Time, bool) {
 	return t, err == nil
 }
 
-func parseStatus(data []byte, subject string, roles map[string]string, now time.Time) (status, error) {
+func parseStatus(data []byte, subject string, resources map[string]routing.Resource, now time.Time) (status, error) {
 	var s status
 	if err := decode(data, &s, "version", "meeting_id", "node_id", "recording_id", "state", "observed_at", "?stream_seq"); err != nil {
 		return s, err
@@ -139,7 +140,7 @@ func parseStatus(data []byte, subject string, roles map[string]string, now time.
 	observed, validTime := timestamp(s.Observed)
 	validTime = validTime && !observed.After(now) && now.Sub(observed) < freshness
 	if s.Version != 1 || !identifier.Valid(s.Meeting) || !identifier.Valid(s.Node) ||
-		roles[s.Node] != "origin" || subject != "recorder."+s.Node+".status" ||
+		!resources[s.Node].Recorder || subject != "recorder."+s.Node+".status" ||
 		!uuidPattern.MatchString(s.Recording) || !validTime {
 		return s, errInvalid
 	}

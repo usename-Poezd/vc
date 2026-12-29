@@ -3,9 +3,13 @@ services:
     environment:
       NATS_URL: tls://nats:4222
       NATS_CA_FILE: /tls/ca.crt
-      # Адреса со стороны Bridge на хосте Edge, не со стороны браузера.
-      ORIGIN_BRIDGE_WS_URL: ${ORIGIN_BRIDGE_WS_URL:-${ORIGIN_PUBLIC_WS_URL:?set Origin wss URL}}
-      EDGE_BRIDGE_WS_URL: ws://127.0.0.1:7980
+      # All resources use private VPN signaling; never point these at browser ingress.
+      MR1_SIGNALING_URL: ws://${MR1_VPN_IP:?set MR1 private VPN IPv4}:7880
+      MR1_CONTROL_URL: http://${MR1_VPN_IP:?set MR1 private VPN IPv4}:7880
+      MR2_SIGNALING_URL: ws://${MR2_VPN_IP:?set MR2 private VPN IPv4}:7980
+      MR2_CONTROL_URL: http://${MR2_VPN_IP:?set MR2 private VPN IPv4}:7980
+      MR3_SIGNALING_URL: ws://${MR3_VPN_IP:?set MR3 private VPN IPv4}:8080
+      MR3_CONTROL_URL: http://${MR3_VPN_IP:?set MR3 private VPN IPv4}:8080
     volumes:
       - ./tls/ca.crt:/tls/ca.crt:ro
   nats:

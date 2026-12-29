@@ -1,107 +1,119 @@
 package roomcontrol
 
-import "sort"
+import (
+	"sort"
+	"time"
+)
 
-// SessionState retains admission history until its actual room is destroyed.
-// A departed session keeps its hand and decisions for an SDK reconnect, but is
-// excluded from the visible roster. All access is serialized by the Room mutex.
-type SessionState struct {
-	Admission   Admission
-	SID         string
-	Permissions MediaPermissions
-	Hand        bool
-	Active      bool
-	Denied      MediaPermissions
-	retired     map[string]bool
+// A departed logical session retains its decisions for bounded SDK recovery.
+// Explicit bans are independent and last until this room is destroyed.
+type sessionState struct {
+	claims      Claims
+	who         *Ref
+	node        string
+	link        *Link
+	permissions MediaPermissions
+	hand        bool
+	active      bool
+	departed    time.Time
 }
 
-func (s *SessionState) member() *Member {
-	return &Member{
-		Who:         &Ref{UserId: s.Admission.User, ParticipantSid: s.SID},
-		DisplayName: s.Admission.DisplayName,
-		IsHost:      s.Admission.Host,
-		HandRaised:  s.Hand,
-		Permissions: s.Permissions.wire(),
-	}
+func (s *sessionState) member() *Member {
+	return &Member{Who: s.who, DisplayName: s.claims.DisplayName, IsHost: s.claims.Host, HandRaised: s.hand, Permissions: s.permissions.wire()}
 }
 
-// Authority exists only at the Origin and shares its Room's serializer.
-type Authority struct {
-	Meeting  string
-	sessions map[string]*SessionState
-	closed   bool
-	ended    bool
+type rootState struct {
+	sessions map[string]*sessionState
+	bans     map[string]MediaPermissions
 }
 
-func NewAuthority(meeting string) *Authority {
-	return &Authority{Meeting: meeting, sessions: make(map[string]*SessionState)}
-}
+const recoveryWindow = 2 * time.Minute
 
-func (a *Authority) Close() {
-	a.closed = true
-	clear(a.sessions)
-}
-
-func (a *Authority) End() {
-	if a.ended {
+// Retain only the latest inactive decision per user, and expire it even when
+// the room receives no further joins. Bans have the separate room lifetime.
+func (r *Room) scheduleRecovery() {
+	if r.recovery != nil || r.closed {
 		return
 	}
-	a.ended = true
-	for _, s := range a.sessions {
-		s.Permissions = MediaPermissions{}
+	delay, found := recoveryWindow, false
+	now := time.Now()
+	for _, s := range r.root.sessions {
+		if !s.active {
+			found = true
+			delay = min(delay, s.departed.Add(recoveryWindow).Sub(now))
+		}
 	}
+	if !found {
+		return
+	}
+	r.recovery = time.AfterFunc(max(delay, 0), func() {
+		r.mu.Lock()
+		defer r.unlock()
+		r.recovery = nil
+		if r.closed {
+			return
+		}
+		now := time.Now()
+		for user, s := range r.root.sessions {
+			if !s.active && !now.Before(s.departed.Add(recoveryWindow)) {
+				delete(r.root.sessions, user)
+			}
+		}
+		r.scheduleRecovery()
+	})
 }
 
-func (a *Authority) admit(ad Admission, sid string) string {
-	if a.closed || a.ended {
+func (r *Room) accept(node string, link *Link, v *Joined) string {
+	if r.ended || r.closed {
 		return "meeting_ended"
 	}
-	old := a.sessions[ad.User]
-	if old != nil {
-		if ad.Generation < old.Admission.Generation {
-			return "stale_session"
+	a := r.root
+	now := time.Now()
+	for user, s := range a.sessions {
+		if !s.active && !now.Before(s.departed.Add(recoveryWindow)) {
+			delete(a.sessions, user)
 		}
-		if ad.Generation == old.Admission.Generation {
-			if ad.Join != old.Admission.Join || ad.Node != old.Admission.Node || ad.Origin != old.Admission.Origin || old.retired[sid] {
-				return "stale_session"
-			}
-			if old.SID != sid {
-				a.leave(ad.User, old.SID)
-				old.SID = sid
-			}
+	}
+	old := a.sessions[v.Who.UserId]
+	if old != nil && old.active {
+		if sameRef(old.who, v.Who) && old.link == link && old.node == node {
 			return ""
 		}
+		return "stale_session"
 	}
-	s := &SessionState{Admission: ad, SID: sid, Permissions: ad.Defaults}
-	if old != nil {
-		s.Denied = old.Denied
+	count := 0
+	for _, s := range a.sessions {
+		if s.active {
+			count++
+		}
 	}
-	s.Permissions = s.Permissions.without(s.Denied)
-	if ad.Host {
-		s.Permissions = MediaPermissions{Microphone: true, Camera: true, Screen: true}
-		s.Denied = MediaPermissions{}
+	if count >= maxMembers {
+		return "forbidden"
 	}
-	a.sessions[ad.User] = s
+	c := Claims{User: v.Who.UserId, Session: v.Who.SessionId, Root: r.origin, DisplayName: v.DisplayName, Host: v.IsHost, Defaults: rights(v.Defaults)}
+	defaults := c.Defaults
+	if c.Host {
+		defaults = MediaPermissions{Microphone: true, Camera: true, Screen: true}
+	}
+	s := &sessionState{claims: c, who: v.Who, node: node, link: link, permissions: defaults.without(a.bans[c.User]), active: true}
+	if old != nil && old.who.SessionId == v.Who.SessionId {
+		s.permissions, s.hand = old.permissions, old.hand
+	}
+	a.sessions[c.User] = s
+	m := s.member()
+	r.publish(&OriginMessage{Payload: &OriginMessage_Joined{Joined: m}})
+	r.joined(m)
 	return ""
 }
 
-// leave fences this exact transport without discarding reconnect history.
-func (a *Authority) leave(user, sid string) {
-	s := a.sessions[user]
-	if s == nil || s.SID != sid {
-		return
-	}
-	s.Active = false
-	if s.retired == nil {
-		s.retired = make(map[string]bool)
-	}
-	s.retired[sid] = true
+func sameRef(a, b *Ref) bool {
+	return a != nil && b != nil && a.UserId == b.UserId && a.SessionId == b.SessionId && a.ParticipantSid == b.ParticipantSid
 }
 
-func (a *Authority) statesLocked() []*Member {
+func (a *rootState) statesLocked() []*Member {
 	out := make([]*Member, 0, len(a.sessions))
 	for _, s := range a.sessions {
-		if s.Active {
+		if s.active {
 			out = append(out, s.member())
 		}
 	}
@@ -109,37 +121,41 @@ func (a *Authority) statesLocked() []*Member {
 	return out
 }
 
-func (a *Authority) command(node, user, sid string, r ControlRequest) (changed bool, code string) {
-	if a.closed || a.ended {
+func (r *Room) commandState(node string, who *Ref, q ControlRequest) (bool, string) {
+	if r.ended || r.closed {
 		return false, "meeting_ended"
 	}
-	s := a.sessions[user]
-	if s == nil || !s.Active || s.SID != sid || s.Admission.Node != node || s.retired[sid] {
+	s := r.current(node, who)
+	if s == nil || !s.active {
 		return false, "stale_session"
 	}
-	switch r.Action {
-	case "sync":
-		return false, ""
+	switch q.Action {
 	case "set_hand":
-		if r.Raised == nil {
+		if q.Raised == nil {
 			return false, "invalid_request"
 		}
-		changed = s.Hand != *r.Raised
-		s.Hand = *r.Raised
+		changed := s.hand != *q.Raised
+		s.hand = *q.Raised
 		return changed, ""
 	case "set_permission":
-		if !s.Admission.Host || r.User == user {
+		if !s.claims.Host || q.User == who.UserId {
 			return false, "forbidden"
 		}
-		if r.Allowed == nil || (r.Source != "microphone" && r.Source != "camera" && r.Source != "screen") {
+		if q.Allowed == nil || !validSource(q.Source) {
 			return false, "invalid_request"
 		}
-		target := a.sessions[r.User]
-		if target == nil || !target.Active || target.SID != r.SID || target.retired[r.SID] {
+		target := r.root.sessions[q.User]
+		if target == nil || !target.active || target.who.ParticipantSid != q.SID {
 			return false, "stale_session"
 		}
-		changed = target.Permissions.set(r.Source, *r.Allowed)
-		target.Denied.set(r.Source, !*r.Allowed)
+		changed := target.permissions.set(q.Source, *q.Allowed)
+		ban := r.root.bans[q.User]
+		ban.set(q.Source, !*q.Allowed)
+		if ban == (MediaPermissions{}) {
+			delete(r.root.bans, q.User)
+		} else {
+			r.root.bans[q.User] = ban
+		}
 		return changed, ""
 	default:
 		return false, "invalid_request"

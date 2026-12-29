@@ -132,7 +132,7 @@ func TestHealthRequiresTwoFailuresAndRecoversImmediately(t *testing.T) {
 }
 
 func TestSnapshotIncludesUnknownFieldsAsNull(t *testing.T) {
-	snapshot := initialSnapshot(Config{NodeID: "edge-1", Role: "edge", NICSource: "host", PublicWSURL: "wss://edge.example", UplinkCapMbps: 100})
+	snapshot := initialSnapshot(Config{NodeID: "edge-1", NICSource: "host", UplinkCapMbps: 100})
 	snapshot.UpdatedAt = time.Unix(100, 0).UTC()
 
 	data, err := json.Marshal(snapshot)
@@ -145,7 +145,7 @@ func TestSnapshotIncludesUnknownFieldsAsNull(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, field := range []string{"uplink_used_mbps", "uplink_avail_mbps", "active_rooms", "active_participants", "published_tracks", "packet_loss_percent", "cpu_percent"} {
+	for _, field := range []string{"sfu_started_at", "uplink_used_mbps", "uplink_avail_mbps", "active_rooms", "active_participants", "published_tracks", "packet_loss_percent", "cpu_percent"} {
 		if value, ok := decoded[field]; !ok || value != nil {
 			t.Fatalf("%s must be present and null", field)
 		}
@@ -155,7 +155,10 @@ func TestSnapshotIncludesUnknownFieldsAsNull(t *testing.T) {
 		t.Fatal("invalid initial status or UTC timestamp")
 	}
 
-	if len(decoded) != 15 {
-		t.Fatal("snapshot has missing or extra contract fields")
+	if _, exists := decoded["role"]; exists {
+		t.Fatal("telemetry must not assign a resource role")
+	}
+	if _, exists := decoded["public_ws_url"]; exists {
+		t.Fatal("telemetry must not assign signaling destinations")
 	}
 }

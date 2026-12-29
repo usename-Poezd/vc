@@ -11,11 +11,12 @@ services:
     environment:
       NATS_USER: '"${NATS_USER:?run make init}"'
       NATS_PASSWORD: '"${NATS_PASSWORD:?run make init}"'
-      NATS_NODE_ORIGIN_PASSWORD: '"${NATS_NODE_ORIGIN_PASSWORD:?run make init}"'
-      NATS_NODE_EDGE_PASSWORD: '"${NATS_NODE_EDGE_PASSWORD:?run make init}"'
-      NATS_BRIDGE_EDGE_PASSWORD: '"${NATS_BRIDGE_EDGE_PASSWORD:?run make init}"'
-      NATS_AUDIO_ORIGIN_PASSWORD: '"${NATS_AUDIO_ORIGIN_PASSWORD:?run make init}"'
-      NATS_AUDIO_EDGE_PASSWORD: '"${NATS_AUDIO_EDGE_PASSWORD:?run make init}"'
+      NATS_NODE_MR1_PASSWORD: '"${NATS_NODE_MR1_PASSWORD:?run make init}"'
+      NATS_NODE_MR2_PASSWORD: '"${NATS_NODE_MR2_PASSWORD:?run make init}"'
+      NATS_NODE_MR3_PASSWORD: '"${NATS_NODE_MR3_PASSWORD:?run make init}"'
+      NATS_BRIDGE_MR1_PASSWORD: '"${NATS_BRIDGE_MR1_PASSWORD:?run make init}"'
+      NATS_BRIDGE_MR2_PASSWORD: '"${NATS_BRIDGE_MR2_PASSWORD:?run make init}"'
+      NATS_BRIDGE_MR3_PASSWORD: '"${NATS_BRIDGE_MR3_PASSWORD:?run make init}"'
       NATS_API_PASSWORD: '"${NATS_API_PASSWORD:?run make init}"'
       NATS_RECORDER_PASSWORD: '"${NATS_RECORDER_PASSWORD:?run make init}"'
       NATS_MEDIA_PASSWORD: '"${NATS_MEDIA_PASSWORD:?run make init}"'
@@ -23,7 +24,7 @@ services:
       NATS_AI_PASSWORD: '"${NATS_AI_PASSWORD:?run make init}"'
     volumes:
       - nats_data:/data
-    networks: [private, audio-control]
+    networks: [private]
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]
@@ -65,10 +66,6 @@ services:
     tmpfs: [/tmp]
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
-
-networks:
-  audio-control:
-    internal: true
 
 volumes:
   nats_data:

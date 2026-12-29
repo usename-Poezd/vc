@@ -13,7 +13,7 @@ make up
 
 Существующий стенд требует [единого несовместимого переключения](infrastructure.md#переход-на-единые-права-и-формат-2): закрыть новые входы, прежним стеком завершить встречи, записи и квитанции, остановить писателей, сохранить БД/spool и границу JetStream. Up не допускает `live` и незавершённые записи; архивы не переписываются. ACL, API, обе SFU, Recorder и web обновляются вместе. `Down` возвращает форму, не исходные данные. Не добавляйте `-v`; `make up` использует `--remove-orphans`.
 
-Обе SFU подключены к NATS через отдельную внутреннюю сеть `audio-control`, не к сети хранилищ `private`. Пароли `NATS_AUDIO_ORIGIN_PASSWORD` / `NATS_AUDIO_EDGE_PASSWORD` относятся только к admission и API-only lifecycle/occupancy внутри SFU. Межсерверное управление идёт через работающий Bridge DataChannel, не NATS. На отдельных хостах конфигурации `compose.origin-host.yaml` / `compose.edge-host.yaml` передают SFU адрес NATS через TLS и CA. Синхронизируйте часы узлов и API.
+Каждый LiveKit MR запускается без NATS_URL, credentials, CA брокера и зависимости nats-init; он не подключён к broker network. NATS остаётся у API, Bridge, Node Agent и Recorder. Доступ API → SFU signaling/RTC control закрытый, браузер входит только через API proxy.
 
 ## Контракт
 
@@ -24,13 +24,13 @@ make up
 
 ### Публикация независимо от прослушивания
 
-Origin SFU — единственный владелец динамических прав, рук, присутствия и числа людей. Состояние живёт ровно столько, сколько фактическая комната Origin: удаление комнаты или перезапуск Origin сбрасывает его, даже если встреча остаётся `live` в SQL. Участники Edge удерживают комнату Origin живой без локальных людей. API хранит только последнее разрешение входа, поколение и проверенный признак владельца, а также доставляет завершение встречи; права и руки не сохраняются в SQL.
+Root конкретной встречи — единственный владелец динамических прав, рук и активного состава. API хранит кандидат/текущее назначение и состояние попытки, но не второй roster или изменяемые права. Удаление Root room/перезапуск теряет оперативное состояние; оно не восстанавливается из SQL. Маршрут привязан к root_started_at из телеметрии sfu_started_at; неизвестное или изменившееся время запуска Root блокирует назначения и Bridge до явного восстановления маршрута.
 
 Браузер посылает reliable `vks.control.request.v2` (`sync`, `set_hand`, `set_permission`) без версии в JSON, ID запроса и номеров состояния. От `vks:control` приходят `vks.control.state.v2`: местный полный `snapshot` после connect/Reconnected, затем дельты присутствия, рук и прав, адресные ошибки либо terminal `room_ended`. Отправка не подтверждает решение Origin; ACK, `pending`, фоновой сверки и переигрывания команд нет. Всем доступны отсортированный roster и руки, только владелец получает чужие SID и права; клиент-цель получает фактические grants через SDK. Права применяются независимо от наличия аудиослотов, дорожек или возможности подписки. Команды задают явные `raised` и `allowed` для актуального SID; повтор без изменения не создаёт дельту. До события интерфейс не меняет право сам. Большие снимки без имён при необходимости делятся по 32 записи и собираются атомарно до 512 участников. [Полный контракт](contracts.md#единый-вход-и-права).
 
-SFU перед новым управляемым подключением проверяет допуск через Core `roomctl.api.admit.<node_id>`; старый вход не вытесняет новую сессию. Edge требует подписанный `vks_bridge_session` текущей готовой пары `command_id:bridge_instance_id`; на Origin атрибута нет. Между SFU работает отдельный надёжный упорядоченный Protobuf DataChannel `vks.roomcontrol.v1` через Bridge: полный снимок и Ready при установлении, затем FIFO-события без NATS fallback. API повторяет завершение через `roomctl.<node_id>.lifecycle` до `ok` после фактического локального отзыва либо отсутствия комнаты. SFU отзывает публикацию всех ролей и блокирует новые команды/допуски; сам `ended` не закрывает слушателей, но последующая остановка Bridge отключает людей его Edge.
+SFU не вызывает API и не подключается к NATS. Подписанный vks_root_started_at обязателен в human и обоих Bridge JWT: положительное конечное Unix-время запуска Root, lossless десятичная строка (FormatFloat f,-1). API берёт его из route.root_started_at; принимающий Root SFU перед Room.Join сравнивает со своим действительным process_start_time_seconds, не с кешем Agent. Поэтому перезапуск Root отвергает старые JWT и Bridge даже до следующего heartbeat. Атрибут сохраняется при refresh, не публикуется в ParticipantInfo и не попадает в браузерный control JSON. API проверяет вход до upstream; SFU локально проверяет подписанные vks_session_id, vks_root_id, доверенные роль/defaults и на дочернем MR vks_bridge_session текущей пары command_id:bridge_instance_id. Межсерверный reliable ordered Protobuf DataChannel — vks.roomcontrol.v2. Root отправляет полный снимок, включая пустой, Child отвечает Ready; после ACTIVE идёт Joined с именем, ролью, defaults и точной session/SID. Нет Reserve/Reservation, ACK успешных команд или NATS fallback.
 
-Ручной вход нового поколения сбрасывает руку и временное разрешение к defaults; явный гостевой запрет сохраняется до уничтожения Origin-комнаты. SDK-вход той же generation сохраняет решения и руку. API/NATS-сбой блокирует новый допуск, но не команды живой пары. Потеря или замена Bridge отключает всех управляемых людей старой пары на Edge, включая pre-ACTIVE, и убирает их присутствие на Origin; Origin-local, другие Edge, Recorder и probes остаются. Новая пара требует свежего API join и не допускает старый JWT. Права владельца в установленном звонке не зависят от срока API JWT.
+Ручной новый session_id сбрасывает руку и временные разрешения к defaults; явный гостевой запрет сохраняется до уничтожения Root room. SDK-восстановление той же сессии сохраняет руку и решения. Потеря Bridge очищает только его Link на Root и закрывает все местные транспорты старой пары, включая pre-ACTIVE. Для новой пары нужен свежий API join; Root-local и другие связи не затрагиваются. API/SQL/NATS-сбой может блокировать новый вход, но не команды установленной пары.
 
 Разрешение микрофона, камеры или экрана никогда не включает устройство автоматически; отзыв прекращает только соответствующий захват и публикацию, не входящее медиа. Системный звук экрана и произвольная публикация клиентских data запрещены; зарезервированный протокол перехватывает SFU и не пересылает участникам.
 
@@ -48,22 +48,22 @@ Opus не декодируется, не смешивается и не пере
 
 В [livekit-go.sh](services/livekit/livekit-go.sh) закреплены `github.com/livekit/livekit-server@v1.14.1`, ревизия и контрольная сумма исходников. Скрипт работает во временном каталоге, не изменяя кэш Go. Базовые образы [Dockerfile](services/livekit/Dockerfile) закреплены по digest.
 
-[Патч](services/livekit/livekit.patch) изменяет точки запуска, комнату, участника, приём RTP и обновление SDK-токена в RoomManager. Для управляемого входа изменение прав не вызывает выпуск нового JWT, но сохраняет SDK-уведомление. Продление токена клонирует grants с запретом публикации; живые права не меняются при подписи, новый транспорт проходит проверку admission и регистрацию у Origin, старый JWT не возвращает отозванный источник. [Адаптер RTC](services/livekit/rtc/) и [маршрутизация с NATS](services/livekit/top5/) добавляются отдельными файлами. [Селектор и шкала RTP](services/livekit/top5/selector.go) находятся в `services/livekit/top5/` и копируются при сборке вместе с остальными файлами Top-5. Патч клиентского SDK Bridge независим.
+[Патчи](services/livekit/patches/) содержат только upstream-хуки; локальная реализация — [RTC](services/livekit/rtc/), [service](services/livekit/service/), [roomcontrol](services/livekit/roomcontrol/) и [audio](services/livekit/audio/). Обновление токена клонирует grants с запретом публикации и сохраняет session/root/bridge claims, не меняя живые права. Никакого глобального NATS Bus или SFU admission RPC нет.
 
 Для нового релиза:
 
-1. Проверьте тег, `Origin.Hash` и `Sum` из `go mod download -json github.com/livekit/livekit-server@vX.Y.Z`; обновите закрепление в скрипте, тег образа в обеих ролевых конфигурациях и при необходимости Go и зависимости NATS.
+1. Проверьте тег, `Origin.Hash` и `Sum` из `go mod download -json github.com/livekit/livekit-server@vX.Y.Z`; обновите закрепление в скрипте, тег образа во всех MR-конфигурациях и при необходимости Go.
 2. При конфликте переносите точки вызова, не копируйте изменённые файлы upstream в репозиторий. Логику допуска и обновления токена см. в [service/](services/livekit/service/), проверки пересылки VP9 — в [sfu/](services/livekit/sfu/). Эти файлы добавляются в соответствующие пакеты при сборке, а не через патч.
-3. Выполните точечные проверки, сборку, Chromium и каскад. Для NATS-тестов нужен `nats-server` в `PATH`, для `-race` — C-компилятор.
+3. Выполните точечные проверки, сборку, Chromium и каскад. Для тестов API/Bridge с брокером нужен `nats-server`; SFU его не использует. Для `-race` нужен C-компилятор.
 
 ```sh
-services/livekit/livekit-go.sh test -race ./pkg/top5
+services/livekit/livekit-go.sh test -race ./pkg/audio ./pkg/roomcontrol
 services/livekit/livekit-go.sh test -race ./pkg/rtc -run '^(TestPermission.*|TestRoomJoin|TestResumeUsesFallbackLearnedOnReconnect|TestJoinWatchdogRegistersCloseCleanup|TestJoinedState)$'
 services/livekit/livekit-go.sh test ./pkg/service ./pkg/sfu ./pkg/sfu/videolayerselector -run '^(TestPermissionRefreshTokenCannotRestorePublication|TestForwarderVP9PaddingBeforeKeyFrame|TestDependencyDescriptorRelayIndependentLayers)$'
 (cd services/bridge && sh sdk-go.sh test ./internal/media ./internal/control)
 (cd services/api && go test ./internal/tokens ./internal/meetings ./cmd/api)
 (cd services/web && node --test test/{api,main,room,media,audio,stage}.test.mjs && npm run build)
-docker compose build livekit-origin livekit-edge
+docker compose build livekit-mr1 livekit-mr2 livekit-mr3
 ```
 
 [Инструкция Chromium](services/livekit/smoke/README.md) проверяет настоящий декодированный звук, стабильные идентификаторы, подписки, права, resume, полный reconnect и реальное истечение 15 с.

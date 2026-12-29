@@ -15,7 +15,7 @@ const (
 
 var errStream = errors.New("invalid room control stream")
 
-// A Link is never resumed. Its writer, bootstrap and reservations belong to
+// A Link is never resumed. Its writer and bootstrap belong to
 // the particular pair of channels that delivered the Bridge handshake.
 type Link struct {
 	room                             *Room
@@ -24,7 +24,6 @@ type Link struct {
 	done                             chan struct{}
 	ready, closed                    bool
 	initial                          map[string]*Member
-	pending                          map[string]*reservation
 }
 
 func canonicalUUID(s string) bool {
@@ -42,12 +41,12 @@ func (r *Room) AttachLink(origin, edge, command, instance string, write func([]b
 		return nil, errUnavailable
 	}
 	l := &Link{room: r, edge: edge, command: command, instance: instance, session: command + ":" + instance, out: make(chan []byte, queueDepth), done: make(chan struct{})}
-	if r.authority != nil {
+	if r.root != nil {
 		if old := r.links[edge]; old != nil {
 			old.close()
 		}
 		r.links[edge] = l
-		members := r.authority.statesLocked()
+		members := r.root.statesLocked()
 		for {
 			n := min(batchSize, len(members))
 			snapshot := &RoomSnapshot{MeetingId: r.meeting, OriginId: origin, EdgeId: edge, CommandId: command, BridgeInstanceId: instance, Participants: members[:n], More: n < len(members)}
@@ -63,7 +62,6 @@ func (r *Room) AttachLink(origin, edge, command, instance string, write func([]b
 		}
 		r.upstream = l
 		l.initial = make(map[string]*Member)
-		l.pending = make(map[string]*reservation)
 	}
 	// Close must interrupt a blocked write as well as a blocked reader.
 	go func() { <-l.done; stop() }()
@@ -111,7 +109,6 @@ func (l *Link) close() {
 	if r.upstream == l {
 		r.upstream = nil
 		r.members, l.initial = nil, nil
-		l.cancelReservations(errUnavailable)
 		for _, s := range r.locals {
 			s.close(true, false)
 		}
@@ -121,9 +118,9 @@ func (l *Link) close() {
 	if r.closed {
 		return
 	}
-	for user, s := range r.authority.sessions {
-		if s.Admission.Node == l.edge && !s.retired[s.SID] {
-			r.leave(l.edge, &Ref{UserId: user, ParticipantSid: s.SID})
+	for _, s := range r.root.sessions {
+		if s.link == l && s.active {
+			r.leave(l.edge, s.who)
 		}
 	}
 }
@@ -189,7 +186,7 @@ func (l *Link) Receive(frame []byte) error {
 }
 
 func validRef(who *Ref) bool {
-	return who != nil && ValidID(who.UserId) && participantSID(who.ParticipantSid)
+	return who != nil && ValidID(who.UserId) && ValidID(who.SessionId) && participantSID(who.ParticipantSid)
 }
 func validMember(m *Member) bool {
 	return m != nil && validRef(m.Who) && m.Permissions != nil && validDisplayName(m.DisplayName)
@@ -208,24 +205,25 @@ func (l *Link) fromEdge(msg *EdgeMessage) bool {
 		return true
 	}
 	switch p := msg.Payload.(type) {
-	case *EdgeMessage_Reserve:
-		v := p.Reserve
-		if !validRef(v.Who) || !ValidID(v.JoinId) || v.Generation == 0 || v.Defaults == nil || !validDisplayName(v.DisplayName) {
+	case *EdgeMessage_JoinedMember:
+		v := p.JoinedMember
+		if v == nil || !validRef(v.Who) || v.Defaults == nil || !validDisplayName(v.DisplayName) {
 			return false
 		}
-		ad := Admission{Version: 1, Meeting: r.meeting, Origin: r.origin, Node: l.edge, User: v.Who.UserId, Join: v.JoinId, Generation: v.Generation, Host: v.IsHost, Defaults: rights(v.Defaults), DisplayName: v.DisplayName}
-		code := r.reserve(ad, v.Who)
-		l.send(&OriginMessage{Payload: &OriginMessage_Reservation{Reservation: &Reservation{Who: v.Who, Error: code}}})
-	case *EdgeMessage_Joined:
-		if !validRef(p.Joined) {
-			return false
+		if code := r.accept(l.edge, l, v); code != "" {
+			l.send(&OriginMessage{Payload: &OriginMessage_Rejected{Rejected: &Rejection{Actor: v.Who, Error: code}}})
 		}
-		r.join(l.edge, p.Joined)
 	case *EdgeMessage_Left:
 		if !validRef(p.Left) {
 			return false
 		}
-		r.leave(l.edge, p.Left)
+		if s := r.current(l.edge, p.Left); s != nil && s.link == l && s.active {
+			r.leave(l.edge, p.Left)
+		} else {
+			// A repeated exact Left is still an ordered cleanup barrier, but
+			// never deletes a conflicting current transport.
+			l.send(&OriginMessage{Payload: &OriginMessage_Left{Left: p.Left}})
+		}
 	case *EdgeMessage_SetHand:
 		h := p.SetHand
 		if !validRef(h.Actor) {
@@ -240,7 +238,12 @@ func (l *Link) fromEdge(msg *EdgeMessage) bool {
 			return false
 		}
 		if !r.ended {
-			r.command(l.edge, v.Actor, ControlRequest{Action: "set_permission", User: v.Target.UserId, SID: v.Target.ParticipantSid, Source: v.Source, Allowed: &v.Allowed})
+			target := r.root.sessions[v.Target.UserId]
+			if target == nil || !sameRef(target.who, v.Target) {
+				l.send(&OriginMessage{Payload: &OriginMessage_Rejected{Rejected: &Rejection{Actor: v.Actor, Error: "stale_session"}}})
+			} else {
+				r.command(l.edge, v.Actor, ControlRequest{Action: "set_permission", User: v.Target.UserId, SID: v.Target.ParticipantSid, Source: v.Source, Allowed: &v.Allowed})
+			}
 		}
 	default:
 		return false
@@ -264,6 +267,16 @@ func (l *Link) bootstrap(v *RoomSnapshot) bool {
 		r.members, l.initial = l.initial, nil
 		l.send(&EdgeMessage{Payload: &EdgeMessage_Ready{Ready: &Ready{}}})
 		l.ready = true
+		// Root replaces this Edge's old Link and removes its members before
+		// emitting the new pair's snapshot. A complete snapshot excluding an
+		// old exact Ref is therefore an authoritative cleanup barrier, even
+		// when the old Link could not deliver its Left echo. Actual local RTC
+		// shutdown remains a separate requirement of CloseTransport.
+		for _, s := range r.closing {
+			if s.link != nil && s.link != l && s.link.closed && r.member(s.who) == nil {
+				s.finishBarrier()
+			}
+		}
 	}
 	return true
 }
@@ -273,7 +286,7 @@ func (r *Room) member(who *Ref) *Member {
 		return nil
 	}
 	m := r.members[who.UserId]
-	if m == nil || m.Who.ParticipantSid != who.ParticipantSid {
+	if m == nil || !sameRef(m.Who, who) {
 		return nil
 	}
 	return m
@@ -285,17 +298,6 @@ func (l *Link) fromOrigin(msg *OriginMessage) bool {
 		return l.bootstrap(msg.GetSnapshot())
 	}
 	switch p := msg.Payload.(type) {
-	case *OriginMessage_Reservation:
-		v := p.Reservation
-		if !validRef(v.Who) {
-			return false
-		}
-		switch v.Error {
-		case "", "stale_session", "meeting_ended", "forbidden", "authority_unavailable":
-			return l.resolve(v.Who, v.Error)
-		default:
-			return false
-		}
 	case *OriginMessage_Joined:
 		m := p.Joined
 		if !validMember(m) || r.members[m.Who.UserId] != nil || len(r.members) >= maxMembers {
@@ -306,12 +308,17 @@ func (l *Link) fromOrigin(msg *OriginMessage) bool {
 			r.joined(m)
 		}
 	case *OriginMessage_Left:
-		if r.member(p.Left) == nil {
+		if !validRef(p.Left) {
 			return false
 		}
-		delete(r.members, p.Left.UserId)
-		if !r.ended {
-			r.fanout(ControlEvent{Event: "participant_left", User: p.Left.UserId}, nil)
+		if s := r.closing[p.Left.ParticipantSid]; s != nil && sameRef(s.who, p.Left) && s.link == l {
+			s.finishBarrier()
+		}
+		if r.member(p.Left) != nil {
+			delete(r.members, p.Left.UserId)
+			if !r.ended {
+				r.fanout(ControlEvent{Event: "participant_left", User: p.Left.UserId}, nil)
+			}
 		}
 	case *OriginMessage_HandChanged:
 		h := p.HandChanged
@@ -339,18 +346,16 @@ func (l *Link) fromOrigin(msg *OriginMessage) bool {
 			return false
 		}
 		switch v.Error {
-		case "forbidden", "invalid_request", "stale_session", "authority_unavailable":
+		case "forbidden", "invalid_request", "stale_session", "media_unavailable", "meeting_ended":
 			if s := r.local(v.Actor); s != nil && !r.ended {
 				s.reject(v.Error)
+				if !s.joined {
+					s.close(true, true)
+				}
 			}
 		default:
 			return false
 		}
-	case *OriginMessage_Retired:
-		if !validRef(p.Retired) {
-			return false
-		}
-		r.retire(p.Retired)
 	case *OriginMessage_Ended:
 		r.endLocked()
 	default:

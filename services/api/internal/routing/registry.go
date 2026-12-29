@@ -31,10 +31,10 @@ type statusRecord struct {
 // Соединение принадлежит вызывающему коду: отмена контекста New освобождает
 // только наблюдение, обработчик событий и подписку этого маршрутизатора.
 type Router struct {
-	ctx     context.Context
-	roles   map[string]string
-	nodesKV jetstream.KeyValue
-	routes  routeStore
+	ctx       context.Context
+	resources map[string]Resource
+	nodesKV   jetstream.KeyValue
+	routes    routeStore
 
 	now        func() time.Time
 	connected  func() bool
@@ -50,18 +50,41 @@ type Router struct {
 	synced    bool
 }
 
+// Resource возвращает адреса из доверенной конфигурации, не из телеметрии.
+func (r *Router) Resource(id string) (Resource, bool) {
+	resource, ok := r.resources[id]
+	return resource, ok
+}
+
+// Resources возвращает независимую копию доверенного реестра.
+func (r *Router) Resources() map[string]Resource {
+	resources := make(map[string]Resource, len(r.resources))
+	for id, resource := range r.resources {
+		resources[id] = resource
+	}
+	return resources
+}
+
+// RecorderNode отделяет размещение записи от назначения корня.
+func (r *Router) RecorderNode(root string) string {
+	if resource, ok := r.resources[root]; ok && resource.Recorder {
+		return root
+	}
+	return ""
+}
+
 // New дожидается полного начального снимка KV; контекст задаёт срок жизни маршрутизатора.
-func New(ctx context.Context, nc *nats.Conn, roles map[string]string) (*Router, error) {
-	if nc == nil || !nc.IsConnected() || ctx.Err() != nil {
+func New(ctx context.Context, nc *nats.Conn, resources map[string]Resource) (*Router, error) {
+	if nc == nil || !nc.IsConnected() || ctx.Err() != nil || len(resources) == 0 {
 		return nil, errUnavailable
 	}
 
-	copied := make(map[string]string, len(roles))
-	for id, role := range roles {
-		if !identifier.Valid(id) || (role != "origin" && role != "edge") {
+	copied := make(map[string]Resource, len(resources))
+	for id, resource := range resources {
+		if !identifier.Valid(id) || resource.ID != id || !validResource(resource) {
 			return nil, errUnavailable
 		}
-		copied[id] = role
+		copied[id] = resource
 	}
 
 	js, err := jetstream.New(nc)
@@ -85,7 +108,7 @@ func New(ctx context.Context, nc *nats.Conn, roles map[string]string) (*Router, 
 	lifetime, stop := context.WithCancel(ctx)
 	r := &Router{
 		ctx:        lifetime,
-		roles:      copied,
+		resources:  copied,
 		nodesKV:    nodes,
 		routes:     routes,
 		now:        time.Now,
@@ -108,10 +131,7 @@ func New(ctx context.Context, nc *nats.Conn, roles map[string]string) (*Router, 
 			_ = sub.Unsubscribe()
 		}
 	}
-	for id, role := range copied {
-		if role != "edge" {
-			continue
-		}
+	for id := range copied {
 		sub, err := nc.Subscribe("bridge."+id+".status", r.handleStatus)
 		if err != nil {
 			unsubscribe()

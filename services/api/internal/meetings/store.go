@@ -88,38 +88,43 @@ func (h *handler) listMeetings(ctx context.Context, p Principal, limit int, curs
 	return items, nil
 }
 
-func updateMeetingState(ctx context.Context, tx pgx.Tx, id, next, origin string) (meeting, error) {
+func updateMeetingState(ctx context.Context, tx pgx.Tx, id, next, root, recorder string) (meeting, error) {
 	var recordingID *string
-	if next == "live" {
+	if next == "live" && recorder != "" {
 		id := recording.NewID()
 		recordingID = &id
 	}
 
 	m, err := scanMeeting(tx.QueryRow(ctx, `UPDATE meetings SET meeting_state = $2,
 				recording_id = CASE WHEN $2 = 'live' THEN $3::uuid ELSE recording_id END,
-				recording_node_id = CASE WHEN $2 = 'live' THEN $4 ELSE recording_node_id END,
+				root_node_id = CASE WHEN $2 = 'live' THEN $4 ELSE root_node_id END,
+				recording_node_id = CASE WHEN $2 = 'live' THEN NULLIF($5,'') ELSE recording_node_id END,
 				started_at = CASE WHEN $2 = 'live' THEN statement_timestamp() ELSE started_at END,
 				ended_at = CASE WHEN $2 = 'ended' THEN GREATEST(statement_timestamp(), started_at) ELSE ended_at END,
 				duration_ms = CASE WHEN $2 = 'ended' THEN GREATEST(0, floor(extract(epoch FROM
 					(GREATEST(statement_timestamp(), started_at) - started_at)) * 1000))::bigint ELSE duration_ms END
 				WHERE meeting_id = $1 AND ($2 <> 'live' OR owner_kind <> 'anonymous'
 					OR (meeting_state = 'scheduled' AND clock_timestamp() < created_at + interval '24 hours'))
-				RETURNING `+meetingColumns, id, next, recordingID, origin))
+				RETURNING `+meetingColumns, id, next, recordingID, root, recorder))
 	if err != nil {
 		return meeting{}, err
 	}
 	if next == "live" {
 		_, err = tx.Exec(ctx, `INSERT INTO meeting_lifecycle_deliveries (meeting_id, node_id)
-			VALUES ($1, $2) ON CONFLICT DO NOTHING`, id, origin)
+			VALUES ($1, $2) ON CONFLICT DO NOTHING`, id, root)
 	} else if next == "ended" {
-		// Include pre-cutover admissions and Origin, as well as every node
-		// registered by joins during this meeting's lifetime.
+		// Retain every destination, including replaced sessions and the Root.
 		_, err = tx.Exec(ctx, `INSERT INTO meeting_lifecycle_deliveries (meeting_id, node_id)
 			SELECT meeting_id, last_joined_node_id FROM meeting_participants
 			WHERE meeting_id = $1 AND last_joined_node_id IS NOT NULL
-			UNION SELECT meeting_id, recording_node_id FROM meetings
-			WHERE meeting_id = $1 AND recording_node_id IS NOT NULL
+			UNION SELECT meeting_id, node_id FROM meeting_media_sessions WHERE meeting_id=$1
+			UNION SELECT meeting_id, root_node_id FROM meetings
+			WHERE meeting_id = $1 AND root_node_id IS NOT NULL
 			ON CONFLICT DO NOTHING`, id)
+		if err == nil {
+			_, err = tx.Exec(ctx, `UPDATE meeting_media_sessions SET status='revoked'
+				WHERE meeting_id=$1 AND status<>'revoked'`, id)
+		}
 		if err == nil {
 			_, err = tx.Exec(ctx, `UPDATE meeting_lifecycle_deliveries
 				SET pending = true, next_attempt_at = statement_timestamp()
@@ -132,12 +137,11 @@ func updateMeetingState(ctx context.Context, tx pgx.Tx, id, next, origin string)
 func insertParticipant(ctx context.Context, tx pgx.Tx, meetingID, userID, nodeID, joinID string, host bool, displayName string) error {
 	_, err := tx.Exec(ctx, `WITH admission AS (
 			INSERT INTO meeting_participants
-				(meeting_id, user_id, last_joined_node_id, join_id, is_host, generation, display_name)
-			VALUES ($1, $2, $3, $4, $5, 1, NULLIF($6,''))
+				(meeting_id, user_id, last_joined_node_id, join_id, is_host, display_name)
+			VALUES ($1, $2, $3, $4, $5, NULLIF($6,''))
 			ON CONFLICT (meeting_id, user_id) DO UPDATE SET
 				last_joined_node_id = EXCLUDED.last_joined_node_id,
 				join_id = EXCLUDED.join_id, is_host = EXCLUDED.is_host,
-				generation = meeting_participants.generation + 1,
 				display_name = EXCLUDED.display_name
 			RETURNING meeting_id, last_joined_node_id)
 			INSERT INTO meeting_lifecycle_deliveries (meeting_id, node_id)

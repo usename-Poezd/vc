@@ -50,7 +50,7 @@
     return room;
   }
   async function expectDenied(credentials) {
-    // Check admission itself: a successful Join followed by a missing snapshot
+    // Check signaling rejection: a successful Join followed by a missing snapshot
     // must not be mistaken for rejection of a stale credential.
     const attempt = new Room({ singlePeerConnection: true });
     try {
@@ -142,7 +142,11 @@
     await settled(host, guest, { microphone: false, camera: true, screen: true });
     await event('resume-сохраняет-SID-руку-и-права');
     reconnects = guest.smoke.reconnects;
-    await guest.simulateScenario('full-reconnect');
+    // The isolated regression uses the same exact RTC-close barrier that the
+    // real API invokes before allowing a new SID in this logical session.
+    const replacing = guest.simulateScenario('full-reconnect');
+    await post('close', { identity: 'guest' });
+    await replacing;
     await until('полное SDK переподключение', () => guest.smoke.reconnects > reconnects, 25000);
     await ready(guest);
     assert(state(guest).self.hand_raised, 'SDK переподключение потеряло руку');
@@ -179,7 +183,7 @@
     await event('настоящий-интерфейс-Edge-рука-поднята');
     await post('screenshot');
 
-    // Keep the old API admission valid: this isolates the signed Bridge pair fence.
+    // Keep the signed human credential: this isolates the Bridge-pair fence.
     const staleRemote = remote.smoke.credentials;
     const oldRemoteSID = remote.localParticipant.sid;
     await post('bridge-stop');
@@ -216,7 +220,26 @@
     assert(!state(host).raised_hands.length, 'Удалённая комната сохранила руки');
     await settled(host, guest, { microphone: true, camera: false, screen: false });
     await event('удаление-комнаты-сбрасывает-историю-и-запреты');
-    for (const room of rooms) assert(room.smoke.control.errors.every((code) => ['forbidden', 'invalid_request', 'stale_session'].includes(code)), 'Неожиданная ошибка управления');
+    const beforeEnd = new Map(rooms.map((room) => [room, room.smoke.control.errors.length]));
+    for (const room of rooms) {
+      assert(room.smoke.control.errors.every((code) => ['forbidden', 'invalid_request', 'stale_session'].includes(code)),
+        `Неожиданная ошибка управления до end: ${room.smoke.identity}`);
+    }
+    const revokeStarted = performance.now();
+    await post('end');
+    await until('terminal end revokes actual grants', () => [host, guest].every((room) =>
+      !room.localParticipant.permissions?.canPublish && !room.localParticipant.trackPublications.size));
+    assert(host.state === 'connected' && guest.state === 'connected', 'End разорвал прослушивание');
+    await post('event', { metric: 'end_to_sdk_publication_revoked_ms', duration_ms: performance.now() - revokeStarted });
+    await until('оба слушателя получили room_ended', () => [host, guest].every((room) =>
+      !room.smoke.control.ready && room.smoke.control.errors.length > beforeEnd.get(room)));
+    await expectDenied(host.smoke.credentials);
+    for (const room of rooms) {
+      const expected = room === host || room === guest ? ['meeting_ended'] : [];
+      const actual = room.smoke.control.errors.slice(beforeEnd.get(room));
+      assert(JSON.stringify(actual) === JSON.stringify(expected),
+        `Неверное завершение управления ${room.smoke.identity}: ${JSON.stringify(actual)}`);
+    }
     outcome = { ok: true };
   } catch (error) {
     outcome = { ok: false, stage, error: error.stack || String(error), diagnostics: rooms.map((room) => ({
@@ -231,6 +254,7 @@
     try { await post('bridge-stop'); } catch (error) { outcome = { ok: false, stage: 'остановка-Bridge', error: error.message, previous: outcome }; }
   }
   if (outcome.ok && window.smokeMode === 'all') {
+    await post('next-audio');
     const script = document.createElement('script'); script.src = 'audio.js';
     script.onerror = () => { void post('done', { ok: false, stage: 'загрузка-аудио', error: 'Не удалось загрузить audio.js' }); };
     document.body.append(script);

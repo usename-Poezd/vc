@@ -57,6 +57,7 @@ func TestSessionGenerationAndLease(t *testing.T) {
 		}
 	}
 	start := startCommand(t, now)
+	start.rootEpoch = "1767268800"
 	if _, ok := b.probe(start, now); ok {
 		t.Fatal("new instance confirmed old route")
 	}
@@ -69,6 +70,15 @@ func TestSessionGenerationAndLease(t *testing.T) {
 	check("ready", 1)
 	if s, ok := b.probe(start, now); !ok || s.Instance != b.instance || s.identity != start.identity || s.Until == nil || !s.Until.After(now) {
 		t.Fatal("missing confirmation for eligible viewer")
+	}
+	restarted := start
+	restarted.rootEpoch = "1767268810"
+	if _, ok := b.probe(restarted, now); ok {
+		t.Fatal("old pair confirmed a different Root process")
+	}
+	b.accept(ctx, restarted, now)
+	if len(reports) != 0 {
+		t.Fatal("replayed start for a different Root process refreshed readiness")
 	}
 	now = now.Add(interval)
 	b.tick(now)

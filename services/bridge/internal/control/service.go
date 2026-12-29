@@ -22,12 +22,12 @@ type relay func(context.Context, string, string, string, string, string, func(<-
 
 type session struct {
 	identity
-	operation, parent string
-	state             string
-	cancel            context.CancelFunc
-	done              chan struct{}
-	work, live        <-chan struct{}
-	forget            time.Time
+	operation, parent, rootEpoch string
+	state                        string
+	cancel                       context.CancelFunc
+	done                         chan struct{}
+	work, live                   <-chan struct{}
+	forget                       time.Time
 }
 
 type event struct {
@@ -86,7 +86,7 @@ func (b *controller) report(s *session, now time.Time) {
 // по такой проверке или подтвердить ещё не поднятую трансляцию.
 func (b *controller) probe(c command, now time.Time) (status, bool) {
 	s := b.sessions[c.Meeting]
-	if s == nil || s.state != "ready" || !s.alive() || c.Operation != "start" || s.identity != c.identity || s.parent != c.Parent {
+	if s == nil || s.state != "ready" || !s.alive() || c.Operation != "start" || s.identity != c.identity || s.parent != c.Parent || s.rootEpoch != c.rootEpoch {
 		return status{}, false
 	}
 	return b.snapshot(s, now), true
@@ -96,7 +96,7 @@ func (b *controller) accept(ctx context.Context, c command, now time.Time) {
 	var previous <-chan struct{}
 	if old := b.sessions[c.Meeting]; old != nil {
 		if old.Generation >= c.Generation || old.ID == c.ID {
-			if old.identity == c.identity && old.operation == c.Operation && old.parent == c.Parent {
+			if old.identity == c.identity && old.operation == c.Operation && old.parent == c.Parent && old.rootEpoch == c.rootEpoch {
 				b.report(old, now)
 			}
 			return
@@ -105,7 +105,7 @@ func (b *controller) accept(ctx context.Context, c command, now time.Time) {
 		previous = old.done
 	}
 	work, cancel := context.WithCancel(ctx)
-	s := &session{identity: c.identity, operation: c.Operation, parent: c.Parent, cancel: cancel, done: make(chan struct{}), work: work.Done()}
+	s := &session{identity: c.identity, operation: c.Operation, parent: c.Parent, rootEpoch: c.rootEpoch, cancel: cancel, done: make(chan struct{}), work: work.Done()}
 	b.sessions[c.Meeting] = s
 	if c.Operation == "start" {
 		s.state = "starting"

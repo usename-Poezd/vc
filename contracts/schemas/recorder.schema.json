@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Команды Go Media Recorder версии 2 и подтверждения версии 1",
   "x-owner": "api",
-  "description": "Только Core NATS: recorder.<node_id>.cmd и recorder.<node_id>.status. На каждом Origin работает один Recorder; текущий ACL ограничен origin-1. Схема проверяет структуру, а subject, свежесть, lease, JWT, PubAck и монотонность проверяют участники протокола по contracts.md и nats.yaml. JWT не сохраняется в JetStream, KV, файлах или логах.",
+  "description": "Только Core NATS: recorder.<node_id>.cmd и recorder.<node_id>.status. На каждом MR с возможностью записи работает один Recorder; текущий ACL ограничен mr-1. Схема проверяет структуру, а subject, свежесть, lease, JWT, PubAck и монотонность проверяют участники протокола по contracts.md и nats.yaml. JWT не сохраняется в JetStream, KV, файлах или логах.",
   "oneOf": [{"$ref": "#/$defs/command"}, {"$ref": "#/$defs/status"}],
   "$defs": {
     "command": {

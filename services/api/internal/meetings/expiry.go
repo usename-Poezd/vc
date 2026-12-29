@@ -2,20 +2,16 @@ package meetings
 
 import (
 	"context"
-	"encoding/json"
 	"sync"
 	"time"
 
-	"dipl/api/internal/identifier"
-
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
-	"github.com/nats-io/nats.go"
 )
 
 // StartMeetingExpiry runs independent deadline and confirmed-empty-room workers.
 // The returned stop function waits for both workers before dependencies close.
-func StartMeetingExpiry(parent context.Context, db *pgxpool.Pool, nc *nats.Conn, roles map[string]string) func() {
+func StartMeetingExpiry(parent context.Context, db *pgxpool.Pool, media MediaClient) func() {
 	ctx, cancel := context.WithCancel(parent)
 	var wg sync.WaitGroup
 	wg.Add(2)
@@ -49,7 +45,7 @@ func StartMeetingExpiry(parent context.Context, db *pgxpool.Pool, nc *nats.Conn,
 		defer ticker.Stop()
 		state := make(map[string]emptyObservation)
 		for {
-			_ = checkEmptyMeetings(ctx, db, nc, roles, state, time.Now)
+			_ = checkEmptyMeetings(ctx, db, media, state, time.Now)
 			select {
 			case <-ctx.Done():
 				return
@@ -97,7 +93,7 @@ func expireDeadlines(ctx context.Context, db meetingDB, cutoff *time.Time) (int,
 		if d.state == "live" {
 			next = "ended"
 		}
-		if _, err := updateMeetingState(ctx, tx, d.id, next, ""); err != nil {
+		if _, err := updateMeetingState(ctx, tx, d.id, next, "", ""); err != nil {
 			return 0, err
 		}
 	}
@@ -151,14 +147,10 @@ type occupancyMeeting struct {
 	nodes      []string
 }
 
-func probeOccupancy(ctx context.Context, nc lifecycleRequester, roles map[string]string, m occupancyMeeting) occupancy {
-	if nc == nil || !identifier.Valid(m.origin) || roles[m.origin] != "origin" {
+func probeOccupancy(ctx context.Context, media MediaClient, m occupancyMeeting) occupancy {
+	if media == nil || m.origin == "" {
 		return occupancyUnknown
 	}
-	data, _ := json.Marshal(struct {
-		Version   int    `json:"version"`
-		MeetingID string `json:"meeting_id"`
-	}{1, m.id})
 	seen := make(map[string]struct{}, len(m.nodes)+1)
 	for i := -1; i < len(m.nodes); i++ {
 		node := m.origin
@@ -169,31 +161,27 @@ func probeOccupancy(ctx context.Context, nc lifecycleRequester, roles map[string
 			continue
 		}
 		seen[node] = struct{}{}
-		if !identifier.Valid(node) || (roles[node] != "origin" && roles[node] != "edge") {
-			return occupancyUnknown
-		}
-		work, stop := context.WithTimeout(ctx, time.Second)
-		reply, err := nc.RequestWithContext(work, "roomctl."+node+".occupancy", data)
+		work, stop := context.WithTimeout(ctx, 5*time.Second)
+		room, err := media.Inspect(work, node, m.id)
 		stop()
-		if err != nil || reply == nil {
+		if err != nil {
 			return occupancyUnknown
 		}
-		switch string(reply.Data) {
-		case "occupied":
+		if len(room.Participants) > 0 {
 			return occupancyOccupied
-		case "empty":
-		default:
-			return occupancyUnknown
 		}
 	}
 	return occupancyEmpty
 }
 
-func checkEmptyMeetings(ctx context.Context, db meetingDB, nc lifecycleRequester, roles map[string]string, state map[string]emptyObservation, clock func() time.Time) error {
+func checkEmptyMeetings(ctx context.Context, db meetingDB, media MediaClient, state map[string]emptyObservation, clock func() time.Time) error {
 	work, stop := context.WithTimeout(ctx, time.Second)
-	rows, err := db.Query(work, `SELECT m.meeting_id,m.entry_version,COALESCE(m.recording_node_id,''),
+	rows, err := db.Query(work, `SELECT m.meeting_id,m.entry_version,COALESCE(m.root_node_id,''),
 		ARRAY(SELECT d.node_id FROM meeting_lifecycle_deliveries d WHERE d.meeting_id=m.meeting_id AND NOT d.pending ORDER BY d.node_id)
-		FROM meetings m WHERE m.meeting_state='live' AND m.entry_version>0 ORDER BY m.meeting_id`)
+		FROM meetings m WHERE m.meeting_state='live' AND m.entry_version>0
+		AND NOT EXISTS(SELECT 1 FROM meeting_media_sessions s WHERE s.meeting_id=m.meeting_id
+		 AND (s.status='switching' OR s.attempt_id IS NOT NULL))
+		ORDER BY m.meeting_id`)
 	var meetings []occupancyMeeting
 	if err == nil {
 		for rows.Next() {
@@ -213,7 +201,7 @@ func checkEmptyMeetings(ctx context.Context, db meetingDB, nc lifecycleRequester
 		clear(state)
 		return err
 	}
-	// Each worker has at most one outstanding Core NATS request. All SQL rows
+	// Each worker has at most one outstanding internal RTC request. All SQL rows
 	// have closed before starting this bounded pool; no connection waits on SFU.
 	type probe struct {
 		result occupancy
@@ -228,7 +216,7 @@ func checkEmptyMeetings(ctx context.Context, db meetingDB, nc lifecycleRequester
 			defer wg.Done()
 			for i := range jobs {
 				started := clock()
-				result := probeOccupancy(ctx, nc, roles, meetings[i])
+				result := probeOccupancy(ctx, media, meetings[i])
 				at := clock()
 				if at.Sub(started) > 10*time.Second {
 					result = occupancyUnknown
@@ -294,7 +282,14 @@ func endEmptyMeeting(ctx context.Context, db meetingDB, m occupancyMeeting) (res
 	if joining {
 		return false, nil
 	}
-	if _, err = updateMeetingState(ctx, tx, m.id, "ended", ""); err != nil {
+	if err = tx.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM meeting_media_sessions
+		WHERE meeting_id=$1 AND (status='switching' OR attempt_id IS NOT NULL))`, m.id).Scan(&joining); err != nil {
+		return true, err
+	}
+	if joining {
+		return true, nil
+	}
+	if _, err = updateMeetingState(ctx, tx, m.id, "ended", "", ""); err != nil {
 		return true, err
 	}
 	return true, tx.Commit(ctx)

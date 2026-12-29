@@ -22,16 +22,29 @@ type Connection struct {
 	WSURL     string `json:"ws_url"`
 	RoomName  string `json:"room_name"`
 
-	Token     string    `json:"token"`
-	ExpiresAt time.Time `json:"expires_at"`
-	AudioMode string    `json:"audio_mode"`
+	Token         string    `json:"token"`
+	ExpiresAt     time.Time `json:"expires_at"`
+	AudioMode     string    `json:"audio_mode"`
+	RootID        string    `json:"-"`
+	RootStartedAt float64   `json:"-"`
+	BridgeSession string    `json:"-"`
 }
 
 // Placement проверяет текущую ёмкость и готовность маршрута при каждой выдаче подключения.
 // Методы вызываются под блокировкой строки встречи и должны учитывать отмену контекста.
 type Placement interface {
 	Start(context.Context, string) (string, error)
-	Join(ctx context.Context, meetingID, userID, joinID string) (Connection, error)
+	RecorderNode(root string) string
+	Join(ctx context.Context, meetingID, userID, joinID string, identity JoinIdentity) (Connection, error)
+}
+
+// JoinIdentity contains only API-authorized initial rights, never dynamic grants.
+type JoinIdentity struct {
+	IsHost            bool
+	Name              string
+	DefaultMicrophone bool
+	DefaultCamera     bool
+	DefaultScreen     bool
 }
 
 type states struct {

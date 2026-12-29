@@ -1,0 +1,59 @@
+services:
+  livekit-mr3:
+    image: dipl-livekit:v1.14.1-top5
+    build:
+      context: .
+      dockerfile: services/livekit/Dockerfile
+    command: [--config, /etc/livekit.yaml]
+    environment:
+      NODE_ID: mr-3
+      RESOURCE_CONTROL_TOKEN: ${MR3_CONTROL_TOKEN:?run make init}
+      NODE_IP: ${MR3_NODE_IP:-127.0.0.1}
+      LIVEKIT_KEYS: |
+        "${MR3_LIVEKIT_API_KEY:?run make init}": "${MR3_LIVEKIT_API_SECRET:?run make init}"
+    volumes:
+      - ./infra/media/livekit-mr3.yaml:/etc/livekit.yaml:ro
+    # Signaling/control and metrics have no host port: only trusted internal clients.
+    ports:
+      - "${MR3_MEDIA_BIND_IP:-127.0.0.1}:8081:8081/tcp"
+      - "${MR3_MEDIA_BIND_IP:-127.0.0.1}:52000-52255:52000-52255/udp"
+      - "${MR3_MEDIA_BIND_IP:-127.0.0.1}:3480:3480/udp"
+    networks: [mr3-media]
+    restart: unless-stopped
+    stop_grace_period: 60s
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    healthcheck:
+      test: [CMD, wget, -q, -T, "2", -O, /dev/null, http://127.0.0.1:8080/]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 10s
+
+  prometheus-mr3:
+    image: prom/prometheus:v3.17.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yaml
+      - --storage.tsdb.path=/prometheus
+      - --storage.tsdb.retention.time=7d
+      - --storage.tsdb.retention.size=1GB
+      - --web.listen-address=0.0.0.0:9090
+    volumes:
+      - ./infra/media/prometheus-mr3.yaml:/etc/prometheus/prometheus.yaml:ro
+      - prometheus-mr3-data:/prometheus
+    networks: [mr3-media]
+    depends_on:
+      livekit-mr3: {condition: service_healthy}
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+networks:
+  # WebRTC needs external connectivity; the broker is not on this network.
+  mr3-media:
+    driver: bridge
+
+volumes:
+  prometheus-mr3-data:

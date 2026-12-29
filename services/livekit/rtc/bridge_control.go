@@ -12,9 +12,11 @@ import (
 
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu/datachannel"
+	"github.com/livekit/protocol/auth"
+	"github.com/livekit/protocol/livekit"
 )
 
-const bridgeControlLabel = "vks.roomcontrol.v1"
+const bridgeControlLabel = "vks.roomcontrol.v2"
 
 func canonicalControlUUID(value string) bool {
 	id, err := uuid.Parse(value)
@@ -26,24 +28,32 @@ func (r *Room) bridgeCoordinates(p *ParticipantImpl) (origin, edge, command stri
 	if r.control == nil || !isBridgeIdentity(string(p.Identity())) || p.IsRecorder() || p.IsAgent() {
 		return
 	}
-	grants := p.ClaimGrants()
-	video := grants.Video
-	if video == nil || !video.RoomJoin || video.Room != string(r.Name()) ||
-		!video.GetCanPublish() || !video.GetCanSubscribe() || video.GetCanPublishData() ||
-		video.GetCanUpdateOwnMetadata() || video.Hidden || len(video.CanPublishSources) != 0 {
+	return ControlBridgeClaims(string(p.Identity()), string(r.Name()), r.control.Node(), p.ClaimGrants())
+}
+
+// ControlBridgeClaims validates a replacement before upstream duplicate-identity
+// handling can disconnect an existing trusted Bridge.
+func ControlBridgeClaims(identity, meeting, node string, grants *auth.ClaimGrants) (origin, edge, command string, valid bool) {
+	if grants == nil || grants.Video == nil || !isBridgeIdentity(identity) || grants.GetParticipantKind() != livekit.ParticipantInfo_STANDARD {
 		return
 	}
-	if _, present := grants.Attributes["vks_join_id"]; present {
+	video := grants.Video
+	if !video.RoomJoin || video.Room != meeting || !video.GetCanPublish() || !video.GetCanSubscribe() ||
+		video.GetCanPublishData() || video.GetCanUpdateOwnMetadata() || video.Hidden || video.Recorder ||
+		len(video.CanPublishSources) != 0 {
+		return
+	}
+	if _, present := grants.Attributes["vks_session_id"]; present {
 		return
 	}
 	if _, present := grants.Attributes["vks_bridge_session"]; present {
 		return
 	}
-	origin = grants.Attributes["vks_origin_id"]
-	edge = strings.TrimPrefix(string(p.Identity()), "bridge:")
+	origin = grants.Attributes["vks_root_id"]
+	edge = strings.TrimPrefix(identity, "bridge:")
 	command = grants.Attributes["vks_bridge_command"]
-	node := r.control.Node()
-	valid = validID(origin) && canonicalControlUUID(command) && (node == origin) != (node == edge)
+	valid = validID(origin) && validID(edge) && canonicalControlUUID(command) && (node == origin) != (node == edge) &&
+		ControlIncarnation(origin, grants.Attributes["vks_root_started_at"]) == nil
 	return
 }
 

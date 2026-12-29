@@ -341,12 +341,14 @@
       JSON.stringify(audioTracks(beforeResume).map((track) => [track.id, track.ssrc])), 'Resume replaced slots/SSRCs');
     await event('signal-resume', { state: summarize(resumed.state) });
 
-    // SDK transport replacement retains its verified admission without a lease.
+    // Same-session replacement uses the exact old-transport cleanup barrier.
     const previousSID = listener.localParticipant.sid;
     const reconnectEvents = listener.smoke.reconnected;
     const mapsBeforeFullReconnect = listener.smoke.maps.length;
     owner = listener;
-    await listener.simulateScenario('full-reconnect');
+    const replacing = listener.simulateScenario('full-reconnect');
+    await post('close', { identity: 'listener' });
+    await replacing;
     await until('full reconnect event', () => listener.smoke.reconnected > reconnectEvents, 25000);
     await until('готовность управления после полного reconnect', () =>
       listener.smoke.control.ready && listener.smoke.control.participation);
@@ -366,7 +368,7 @@
     assert(audioTracks(isolated.state).length === 5, 'Foreign SID request created a receiver');
     assert(isolated.state.publications.every((publication) => foreignSIDs.has(publication.sid)), 'Foreign SID entered own publication set');
     assert(JSON.stringify(uninterrupted.state.publications) === JSON.stringify(rebuilt.state.publications), 'Lease-free listening replaced slots');
-    await event('admission-only-decoded-audio-persists', { state: summarize(uninterrupted.state), intruder: summarize(isolated.state) });
+    await event('room-owned-decoded-audio-persists', { state: summarize(uninterrupted.state), intruder: summarize(isolated.state) });
     assert(fatal.length === 0, fatal.join('\n'));
     outcome = { ok: true };
   } catch (error) {

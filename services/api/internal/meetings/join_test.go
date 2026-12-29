@@ -74,6 +74,9 @@ func (tx *workflowTx) Exec(_ context.Context, query string, args ...any) (pgconn
 	if tx.writeErr != nil {
 		return pgconn.CommandTag{}, tx.writeErr
 	}
+	if strings.Contains(query, "meeting_media_sessions") || strings.Contains(query, "recording_node_id") || strings.Contains(query, "status='revoked'") {
+		return pgconn.NewCommandTag("UPDATE 1"), nil
+	}
 	if strings.Contains(query, "SET join_until") {
 		if tx.noJoinRow {
 			return pgconn.NewCommandTag("UPDATE 0"), nil
@@ -121,7 +124,8 @@ func (p *workflowPlacement) Start(context.Context, string) (string, error) {
 	return "origin", nil
 }
 
-func (p *workflowPlacement) Join(_ context.Context, meetingID, _, _ string) (Connection, error) {
+func (*workflowPlacement) RecorderNode(root string) string { return root }
+func (p *workflowPlacement) Join(_ context.Context, meetingID, _, _ string, _ JoinIdentity) (Connection, error) {
 	p.joinCalls++
 	return Connection{MeetingID: meetingID, NodeID: p.joinNode, AudioMode: "native"}, p.joinErr
 }

@@ -15,9 +15,9 @@ import (
 func testBridgeController(t *testing.T, r *Router) (*BridgeController, *[]bridgeCommand) {
 	t.Helper()
 	var sent []bridgeCommand
-	c := &BridgeController{router: r, urls: map[string]string{}, stopping: map[string]bool{},
-		sign: func(node, meeting, edge, origin, command string, now time.Time) (string, error) {
-			if origin == "" || command == "" {
+	c := &BridgeController{router: r, stopping: map[string]bool{},
+		sign: func(node, meeting, edge, origin, command string, rootStartedAt float64, now time.Time) (string, error) {
+			if origin == "" || command == "" || rootStartedAt != testSFUStarted {
 				t.Fatal("unbound bridge token")
 			}
 			return fmt.Sprintf("jwt:%s:%s:%s:%d", node, meeting, edge, now.Unix()), nil
@@ -37,9 +37,17 @@ func testBridgeController(t *testing.T, r *Router) (*BridgeController, *[]bridge
 	return c, &sent
 }
 
+func (c *BridgeController) reconcileMeeting(ctx context.Context, meeting string, live bool) error {
+	v, err := c.router.reconcileCascade(ctx, meeting, live)
+	if err != nil || v.Meeting == "" {
+		return err
+	}
+	return c.publishRoute(ctx, v, live)
+}
+
 func storedRoute(t *testing.T, r *Router, store *memoryStore) route {
 	t.Helper()
-	v, err := parseRoute(store.data, "meeting", r.roles)
+	v, err := parseRoute(store.data, "meeting", r.resources)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -71,9 +79,9 @@ func ackBridge(t *testing.T, r *Router, e edge, state string) bridgeStatus {
 
 func TestCascadeThresholdReadyGateAndAdditionalCapacity(t *testing.T) {
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 69.99)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
-	r.nodes["edge-b"] = healthy("edge-b", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 69.99)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
+	r.nodes["edge-b"] = healthy("edge-b", 0)
 	install(t, r, store, initialRoute())
 	c, sent := testBridgeController(t, r)
 
@@ -81,7 +89,7 @@ func TestCascadeThresholdReadyGateAndAdditionalCapacity(t *testing.T) {
 	if len(*sent) != 0 {
 		t.Fatal("cascade started below the threshold")
 	}
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
 	reconcileBridge(t, c, true)
 	first := (*sent)[0]
 	if first.Node != "edge-a" || first.UpstreamNode != "origin-a" || first.Operation != "start" || first.Generation != 1 {
@@ -101,18 +109,18 @@ func TestCascadeThresholdReadyGateAndAdditionalCapacity(t *testing.T) {
 		t.Fatalf("ready Edge not selected: %+v %v", viewer, err)
 	}
 
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 70)
 	reconcileBridge(t, c, true)
 	v := storedRoute(t, r, store)
-	if len(v.Edges) != 2 || v.Edges[1].Node != "edge-b" || v.Edges[1].Upstream != v.Origin {
+	if len(v.Edges) != 2 || v.Edges[1].Node != "edge-b" || v.Edges[1].Upstream != v.Root {
 		t.Fatal("busy Edge did not add star capacity")
 	}
 }
 
 func TestCascadeReadyLeaseDoesNotResendStart(t *testing.T) {
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
 	v := initialRoute()
 	v.Edges = []edge{readyEdge("edge-a", "origin-a")}
 	install(t, r, store, v)
@@ -147,6 +155,11 @@ func TestCascadeRequiresKnownFreshUpstreamAndBridgeHeadroom(t *testing.T) {
 			n.created = testNow.Add(-freshness)
 			r.nodes[n.ID] = n
 		}},
+		{name: "insufficient child bridge headroom", used: 70, change: func(r *Router) {
+			n := r.nodes["edge-a"]
+			n.Capacity, n.Used, n.Available = 5, ptr(2.0), ptr(3.0)
+			r.nodes[n.ID] = n
+		}},
 		{name: "unknown edge load", used: 70, change: func(r *Router) {
 			n := r.nodes["edge-a"]
 			n.Used, n.Available = nil, nil
@@ -155,8 +168,8 @@ func TestCascadeRequiresKnownFreshUpstreamAndBridgeHeadroom(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r, store := newTestRouter()
-			r.nodes["origin-a"] = healthy("origin-a", "origin", tc.used)
-			r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+			r.nodes["origin-a"] = healthy("origin-a", tc.used)
+			r.nodes["edge-a"] = healthy("edge-a", 0)
 			install(t, r, store, initialRoute())
 			if tc.change != nil {
 				tc.change(r)
@@ -172,11 +185,13 @@ func TestCascadeRequiresKnownFreshUpstreamAndBridgeHeadroom(t *testing.T) {
 
 func TestCascadeRetryRefreshesCredentialsAndUsesBridgeURLs(t *testing.T) {
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
 	install(t, r, store, initialRoute())
 	c, sent := testBridgeController(t, r)
-	c.urls["edge-a"] = "ws://livekit-edge:7880"
+	resource := r.resources["edge-a"]
+	resource.SignalingURL = "ws://livekit-edge:7880"
+	r.resources["edge-a"] = resource
 	reconcileBridge(t, c, true)
 	first := (*sent)[0]
 
@@ -186,8 +201,8 @@ func TestCascadeRetryRefreshesCredentialsAndUsesBridgeURLs(t *testing.T) {
 	if second.Command != first.Command || second.Generation != first.Generation || second.Issued == first.Issued || second.Expires == first.Expires || second.Upstream.Token == first.Upstream.Token || second.Edge.Token == first.Edge.Token {
 		t.Fatal("retry changed identity or retained expired credentials")
 	}
-	if second.Upstream.URL != r.nodes["origin-a"].URL || second.Edge.URL != c.urls["edge-a"] || second.Upstream.Room != "meeting" || second.Edge.Room != "meeting" {
-		t.Fatal("wrong bridge URL override, fallback or room")
+	if second.Upstream.URL != r.resources["origin-a"].SignalingURL || second.Edge.URL != r.resources["edge-a"].SignalingURL || second.Upstream.Room != "meeting" || second.Edge.Room != "meeting" {
+		t.Fatal("bridge destination did not use trusted resource configuration")
 	}
 	issued, _ := timestamp(second.Issued)
 	expires, _ := timestamp(second.Expires)
@@ -198,8 +213,8 @@ func TestCascadeRetryRefreshesCredentialsAndUsesBridgeURLs(t *testing.T) {
 
 func TestCascadeProactivelyRecoversAPIRestartAndFailedSession(t *testing.T) {
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
 	v := initialRoute()
 	v.Edges = []edge{readyEdge("edge-a", "origin-a")}
 	install(t, r, store, v)
@@ -229,9 +244,9 @@ func TestCascadeProactivelyRecoversAPIRestartAndFailedSession(t *testing.T) {
 
 func TestCascadeUnavailableBridgeDoesNotReserveCapacityForever(t *testing.T) {
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
-	r.nodes["edge-b"] = healthy("edge-b", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
+	r.nodes["edge-b"] = healthy("edge-b", 0)
 	install(t, r, store, initialRoute())
 	c, _ := testBridgeController(t, r)
 	reconcileBridge(t, c, true)
@@ -251,8 +266,8 @@ func TestCascadeUnavailableBridgeDoesNotReserveCapacityForever(t *testing.T) {
 
 func TestCascadeStopSurvivesPublishFailureAndAPIRestart(t *testing.T) {
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
 	v := initialRoute()
 	v.Edges = []edge{readyEdge("edge-a", "origin-a")}
 	install(t, r, store, v)
@@ -314,8 +329,8 @@ func (s *racingRouteStore) Update(ctx context.Context, key string, data []byte, 
 
 func TestCascadeCASLoserPublishesOnlyPersistedWinner(t *testing.T) {
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
 	install(t, r, store, initialRoute())
 	winner := initialRoute()
 	winner.Edges = []edge{{Node: "edge-a", Upstream: "origin-a", Generation: 1, Command: commandID, State: "pending"}}
@@ -334,8 +349,8 @@ func TestCascadeDoesNotPublishAfterFailedCASOrDuringNATSOutage(t *testing.T) {
 	for _, outage := range []bool{false, true} {
 		t.Run(fmt.Sprintf("outage=%t", outage), func(t *testing.T) {
 			r, store := newTestRouter()
-			r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-			r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+			r.nodes["origin-a"] = healthy("origin-a", 70)
+			r.nodes["edge-a"] = healthy("edge-a", 0)
 			install(t, r, store, initialRoute())
 			c, sent := testBridgeController(t, r)
 			if outage {
@@ -376,11 +391,11 @@ func TestBridgeCommandUsesRealNodeClockBeforeJWTTruncation(t *testing.T) {
 	r, store := newTestRouter()
 	r.now = func() time.Time { return testNow.Add(500 * time.Millisecond) }
 	for _, id := range []string{"origin-a", "edge-a"} {
-		role, used := "edge", 0.0
+		used := 0.0
 		if id == "origin-a" {
-			role, used = "origin", 70
+			used = 70
 		}
-		n := healthy(id, role, used)
+		n := healthy(id, used)
 		n.created = r.now()
 		r.nodes[id] = n
 	}
@@ -392,13 +407,43 @@ func TestBridgeCommandUsesRealNodeClockBeforeJWTTruncation(t *testing.T) {
 	}
 }
 
+type failedBridgeCommit struct{}
+
+func (failedBridgeCommit) pending(context.Context, []string) ([]string, error) {
+	return []string{"meeting"}, nil
+}
+
+func (failedBridgeCommit) locked(_ context.Context, _ string, reconcile func(bool) (route, error)) (route, bool, error) {
+	_, err := reconcile(true)
+	if err != nil {
+		return route{}, false, err
+	}
+	return route{}, false, errors.New("SQL commit unavailable")
+}
+
+func TestBridgeCommitFailureDoesNotPublishProvisioning(t *testing.T) {
+	r, store := newTestRouter()
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
+	install(t, r, store, initialRoute())
+	c, sent := testBridgeController(t, r)
+	c.store = failedBridgeCommit{}
+	if err := c.reconcile(context.Background()); err == nil {
+		t.Fatal("SQL commit failure was lost")
+	}
+	if len(*sent) != 0 {
+		t.Fatal("Bridge room started without a committed lifecycle destination")
+	}
+}
+
 type endedBridgeMeetings struct{}
 
 func (endedBridgeMeetings) pending(context.Context, []string) ([]string, error) {
 	return []string{"meeting"}, nil
 }
-func (endedBridgeMeetings) locked(_ context.Context, _ string, reconcile func(bool) error) error {
-	return reconcile(false)
+func (endedBridgeMeetings) locked(_ context.Context, _ string, reconcile func(bool) (route, error)) (route, bool, error) {
+	v, err := reconcile(false)
+	return v, false, err
 }
 
 func TestBridgeRechecksMeetingStateAfterAcquiringSQLLock(t *testing.T) {
