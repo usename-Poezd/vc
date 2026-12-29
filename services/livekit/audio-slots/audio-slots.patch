@@ -19,30 +19,26 @@
  	grants.Video.UpdateFromPermission(permission)
  	p.grants.Store(grants)
  	p.dirty.Store(true)
-@@ -962,6 +963,12 @@
+@@ -962,6 +963,10 @@
  	p.requireBroadcast = p.requireBroadcast || isPublisher
  	p.lock.Unlock()
  
 +	if canSubscribe != couldSubscribe {
-+		if l, ok := p.listener().(*localParticipantListener); ok && l.room.slots != nil {
-+			l.room.slots.subscriptionChanged(p)
-+		}
++		p.audioSlots().subscriptionChanged(p)
 +	}
 +
  	// publish permission has been revoked then remove offending tracks
  	for _, track := range p.GetPublishedTracks() {
  		if !grants.Video.GetCanPublishSource(track.Source()) {
-@@ -2992,6 +2999,9 @@
+@@ -2992,6 +2997,7 @@
  func (p *ParticipantImpl) onPrimaryTransportFullyEstablished() {
  	p.replayJoiningReliableMessages()
-+	if l, ok := p.listener().(*localParticipantListener); ok && l.room.slots != nil {
-+		l.room.slots.sendMap(p)
-+	}
++	p.audioSlots().sendMap(p)
  }
  
  func (p *ParticipantImpl) clearDisconnectTimer() {
  	p.lock.Lock()
-@@ -3088,6 +3098,5 @@
+@@ -3088,6 +3094,5 @@
 -		batchSize := 0
 -		var pkts []rtcp.Packet
 -		var sd []rtcp.SourceDescriptionChunk
@@ -51,12 +47,12 @@
  		for _, subTrack := range subscribedTracks {
  			sr := subTrack.DownTrack().CreateSenderReport()
  			chunks := subTrack.DownTrack().CreateSourceDescriptionChunks()
-@@ -5048,4 +5057,10 @@
+@@ -5048,4 +5053,10 @@
  func (p *ParticipantImpl) HandleSignalMessage(msg proto.Message) error {
 +	if req, ok := msg.(*livekit.SignalRequest); ok && req.GetTrackSetting() != nil {
-+		if l, ok := p.listener().(*localParticipantListener); ok && l.room.slots != nil {
++		if slots := p.audioSlots(); slots != nil {
 +			settings := req.GetTrackSetting()
-+			settings.TrackSids = slices.DeleteFunc(settings.TrackSids, l.room.slots.isSlot)
++			settings.TrackSids = slices.DeleteFunc(settings.TrackSids, slots.isSlot)
 +		}
 +	}
  	return p.signalHandler.HandleMessage(msg)
@@ -95,7 +91,7 @@
  	} else {
  		if participant.IsUsingSinglePeerConnection() {
  			go r.subscribeToExistingTracks(participant, false)
-+			if r.slots.subscriber(participant) != nil {
++			if r.slots.subscriber(participant) {
 +				participant.Negotiate(false)
 +			}
  		}
@@ -105,15 +101,15 @@
  
  	// include the local participant's info as well, since metadata could have been changed
  	updates := GetOtherParticipantInfo(nil, false, toParticipants(r.GetParticipants()), false)
-+	slots := r.slots.subscriber(p)
-+	if slots != nil {
++	subscribed := r.slots.subscriber(p)
++	if subscribed {
 +		updates = append(updates, r.slots.publisher)
 +	}
  	if err := p.SendParticipantUpdate(updates); err != nil {
  		return err
  	}
-+	if slots != nil {
-+		r.slots.sendMap(slots)
++	if subscribed {
++		r.slots.sendMap(p)
 +	}
  
  	_ = p.SendRoomUpdate(r.ToProto())
@@ -138,49 +134,41 @@
  
  	pub := r.GetParticipantByID(info.PublisherID)
  	// when publisher is not found, we will assume it doesn't have permission to access
-@@ -841,6 +863,9 @@
+@@ -841,6 +863,7 @@
  		_ = p.Close(true, participantCloseReason, false)
  	}
  
-+	if r.slots != nil {
-+		r.slots.Close()
-+	}
++	r.slots.Close()
  	r.protoProxy.Stop()
  
  	if r.onClose != nil {
-@@ -1121,6 +1146,9 @@
+@@ -1121,6 +1144,7 @@
  // a ParticipantImpl in the room added a new track, subscribe other participants to it
  func (r *Room) onTrackPublished(participant types.Participant, track types.MediaTrack) {
  	r.trackManager.AddTrack(track, participant.Identity(), participant.ID())
-+	if r.slots != nil {
-+		r.slots.publish(participant, track)
-+	}
++	r.slots.publish(participant, track)
  
  	// publish participant update, since track state is changed
  	r.broadcastParticipantState(participant, broadcastOptions{skipSource: true})
-@@ -1202,7 +1230,10 @@
+@@ -1202,7 +1226,8 @@
  	}
  }
  
 -func (r *Room) onTrackUpdated(p types.Participant, _ types.MediaTrack) {
 +func (r *Room) onTrackUpdated(p types.Participant, track types.MediaTrack) {
-+	if r.slots != nil {
-+		r.slots.publish(p, track)
-+	}
++	r.slots.publish(p, track)
  	// send track updates to everyone, especially if track was updated by admin
  	r.broadcastParticipantState(p, broadcastOptions{})
  	if r.onParticipantChanged != nil {
-@@ -1297,6 +1328,9 @@
+@@ -1297,6 +1322,7 @@
  	case livekit.ParticipantInfo_ACTIVE:
-+		if session, ok := p.(*ParticipantImpl); ok && r.slots != nil {
-+			r.slots.sendMap(session)
-+		}
++		r.slots.sendMap(p)
  		// subscribe participant to existing published tracks
  		r.subscribeToExistingTracks(p, false)
  
  		connectTime := time.Since(p.ConnectedAt())
  		meta := &livekit.AnalyticsClientMeta{
-@@ -1417,6 +1451,9 @@
+@@ -1417,6 +1443,9 @@
  	subscribe bool,
  ) {
  	for _, trackID := range trackIDs {
@@ -190,7 +178,7 @@
  		if subscribe {
  			participant.SubscribeToTrack(trackID, false)
  		} else {
-@@ -1426,6 +1463,9 @@
+@@ -1426,6 +1455,9 @@
  
  	for _, pt := range participantTracks {
  		for _, trackID := range livekit.StringsAsIDs[livekit.TrackID](pt.TrackSids) {

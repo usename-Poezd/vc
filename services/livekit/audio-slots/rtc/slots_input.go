@@ -4,16 +4,18 @@ import (
 	"sync"
 	"time"
 
-	"github.com/pion/rtp"
-
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 )
+
+// ============================================================================
+// Состояние входа и параметры оценки речи
+// ============================================================================
 
 const (
 	speechHold  = 180 * time.Millisecond
 	attackTime  = 40 * time.Millisecond
 	releaseTime = 160 * time.Millisecond
-	levelLimit  = 65 // RFC 6464, dBov. Необязательный бит V ненадёжен.
+	levelLimit  = 65 // RFC 6464, dBov. Необязательный бит V ненадежен.
 )
 
 // input принадлежит одной публикации, а не SID трека.
@@ -33,49 +35,12 @@ type voice struct {
 	waitSince time.Time
 }
 
-func (v *voice) reset() {
-	v.mu.Lock()
-	v.onset, v.lastVoice, v.lastPacket = time.Time{}, time.Time{}, time.Time{}
-	v.score = 0
-	v.mu.Unlock()
-}
+// ============================================================================
+// Прием входящего RTP и расчет активности речи
+// ============================================================================
 
-// update объединяет признак речи из Opus с уровнем RFC 6464.
-// Вызывающий удерживает v.mu.
-func (v *voice) update(now time.Time, packet *rtp.Packet, levelID uint8, speaking bool) {
-	level := byte(40) // Без согласованного расширения считаем речь равной −40 dBov.
-	if levelID != 0 {
-		if ext := packet.GetExtension(levelID); len(ext) == 1 {
-			level = ext[0] & 0x7f
-		}
-	}
-
-	speaking = speaking && level <= levelLimit
-	strength := float64(127 - level)
-	if v.lastVoice.IsZero() || now.Sub(v.lastVoice) >= speechHold {
-		if speaking {
-			v.onset, v.lastPacket, v.lastVoice = now, now, now
-			v.score = strength
-		}
-		return
-	}
-
-	// Оценка растёт быстрее, чем затухает.
-	target, window := float64(0), releaseTime
-	if speaking {
-		v.lastVoice = now
-		target = strength
-		if target > v.score {
-			window = attackTime
-		}
-	}
-
-	dt := now.Sub(v.lastPacket)
-	v.score += (target - v.score) * float64(dt) / float64(window+dt)
-	v.lastPacket = now
-}
-
-// accept не ведёт входные RTP-часы: порядок и дубликаты обрабатывает SFU.
+// Вызывается из AudioTap в slots_room.go.
+// Входные RTP-часы не ведутся, так как порядок и дубликаты обрабатывает SFU.
 // Запоздавший пакет может заполнить пропуск, но не возобновляет речь.
 func (in *input) accept(pkt *buffer.ExtPacket, levelID uint8) (uint32, bool) {
 	if pkt == nil || pkt.Packet == nil || pkt.Packet.PayloadType == 13 {
@@ -85,27 +50,66 @@ func (in *input) accept(pkt *buffer.ExtPacket, levelID uint8) (uint32, bool) {
 	if !valid {
 		return 0, false
 	}
-	in.voice.mu.Lock()
-	defer in.voice.mu.Unlock()
+
+	v := &in.voice
+	v.mu.Lock()
+	defer v.mu.Unlock()
 	// Микрофон могли выключить, пока AudioTap ждал мьютекс.
 	if in.track != nil && in.track.IsMuted() {
 		return 0, false
 	}
-	if !pkt.IsOutOfOrder {
-		in.voice.update(time.Unix(0, pkt.Arrival), pkt.Packet, levelID, speaking)
+	if pkt.IsOutOfOrder {
+		return duration, true
 	}
+
+	// Объединяем признак речи из Opus с уровнем RFC 6464.
+	level := byte(40) // Без согласованного расширения считаем речь равной -40 dBov.
+	if levelID != 0 {
+		if ext := pkt.Packet.GetExtension(levelID); len(ext) == 1 {
+			level = ext[0] & 0x7f
+		}
+	}
+
+	now := time.Unix(0, pkt.Arrival)
+	speaking = speaking && level <= levelLimit
+	strength := float64(127 - level)
+
+	if v.lastVoice.IsZero() || now.Sub(v.lastVoice) >= speechHold {
+		if speaking {
+			v.onset, v.lastPacket, v.lastVoice = now, now, now
+			v.score = strength
+		}
+		return duration, true
+	}
+
+	// Оценка растет быстрее, чем затухает.
+	target, window := float64(0), releaseTime
+	if speaking {
+		v.lastVoice = now
+		target = strength
+		if target > v.score {
+			window = attackTime
+		}
+	}
+	dt := now.Sub(v.lastPacket)
+	v.score += (target - v.score) * float64(dt) / float64(window+dt)
+	v.lastPacket = now
 	return duration, true
 }
 
+// ============================================================================
+// Разбор пакетов Opus (RFC 6716)
+// ============================================================================
+
 // opusInfo разбирает кадры RFC 6716 без декодирования и выделения памяти.
-// Кадры до двух байт включительно считаем тишиной (DTX, F8 FF FE).
-// Длительность измеряем в отсчётах RTP 48 кГц, в том числе для SILK.
+// Кадры до двух байт включительно считаются тишиной (DTX, F8 FF FE).
+// Длительность возвращается в отсчетах RTP 48 кГц, в том числе для SILK.
 func opusInfo(payload []byte) (samples uint32, voiced, valid bool) {
 	if len(payload) == 0 {
 		return 0, false, false
 	}
 
-	// TOC определяет конфигурацию кодека и количество кадров.
+	// 1. Длительность одного кадра из поля config в байте TOC.
 	config := payload[0] >> 3
 	var frame uint32
 	switch {
@@ -117,6 +121,7 @@ func opusInfo(payload []byte) (samples uint32, voiced, valid bool) {
 		frame = 120 << (config & 3)
 	}
 
+	// 2. Количество кадров, флаг VBR и снятие padding.
 	body := payload[1:]
 	count := 1
 	vbr := false
@@ -142,10 +147,10 @@ func opusInfo(payload []byte) (samples uint32, voiced, valid bool) {
 				body = body[1:]
 				if p == 255 {
 					padding += 254
-				} else {
-					padding += int(p)
-					break
+					continue
 				}
+				padding += int(p)
+				break
 			}
 			if padding > len(body) {
 				return 0, false, false
@@ -159,14 +164,14 @@ func opusInfo(payload []byte) (samples uint32, voiced, valid bool) {
 		return 0, false, false
 	}
 
+	// 3. Проверка длин кадров и признака голосовой активности (CBR и VBR).
 	if !vbr {
 		if len(body)%count != 0 || len(body)/count > 1275 {
 			return 0, false, false
 		}
 		voiced = len(body)/count > 2
 	} else {
-		// Длины всех кадров идут перед данными. Считаем сумму без среза кадров,
-		// чтобы не выделять память для каждого входящего пакета.
+		// В VBR длины первых count-1 кадров идут перед данными, а последний кадр занимает остаток.
 		total := 0
 		for range count - 1 {
 			if len(body) == 0 {

@@ -15,43 +15,62 @@ import (
 	"github.com/livekit/livekit-server/pkg/sfu/rtpstats"
 	util "github.com/livekit/mediatransportutil"
 	"github.com/livekit/protocol/livekit"
-	"github.com/livekit/protocol/logger"
 )
 
-// При смене автора выход сохраняет отправителя, часы и статистику.
+// ============================================================================
+// Выходной трек и подключение RTCP Receiver Report
+// ============================================================================
+
+// При смене автора выход сохраняет отправителя, таймлайн и статистику.
 type output struct {
 	*webrtc.TrackLocalStaticRTP
-	clock timeline
 	stats *rtpstats.RTPStatsSender
+
+	// Смещения меняются только при переходе на другое поколение потока.
+	clock struct {
+		mu                  sync.Mutex
+		stream, firstSeq    uint64
+		seqOffset, tsOffset uint64
+		lastInSeq, lastInTS uint64
+		lastSeq, lastTS     uint64
+		lastAt              int64
+		duration            uint32
+	}
 }
 
-func newSlotOutput(id, stream string, log logger.Logger) (*output, error) {
+// Вызывается из room.join при подключении участника к слотам.
+func addSlotOutput(p types.LocalParticipant, id, stream string) (*output, error) {
 	codec := webrtc.RTPCodecCapability{MimeType: webrtc.MimeTypeOpus, ClockRate: 48000, Channels: 2}
 	track, err := webrtc.NewTrackLocalStaticRTP(codec, id, stream)
 	if err != nil {
 		return nil, err
 	}
 	stats := rtpstats.NewRTPStatsSender(rtpstats.RTPStatsParams{}, 512)
-	stats.SetLogger(log)
+	stats.SetLogger(p.GetLogger())
 	stats.SetClockRate(codec.ClockRate)
-	return &output{TrackLocalStaticRTP: track, stats: stats}, nil
-}
+	out := &output{TrackLocalStaticRTP: track, stats: stats}
 
-func addSlotOutput(p types.LocalParticipant, out *output) error {
+	attached := false
+	defer func() {
+		if !attached {
+			stats.Stop()
+		}
+	}()
+
 	sender, _, err := p.AddTrackLocal(out, types.AddTrackParams{})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	encodings := sender.GetParameters().Encodings
 	if len(encodings) != 1 {
-		return fmt.Errorf("slot %s: expected one Opus encoding, got %d", out.ID(), len(encodings))
+		return nil, fmt.Errorf("slot %s: expected one Opus encoding, got %d", id, len(encodings))
 	}
 	ssrc := uint32(encodings[0].SSRC)
 	reader, ok := p.GetBufferFactory().GetOrNew(packetio.RTCPBufferPacket, ssrc).(*buffer.RTCPReader)
 	if !ok {
-		return fmt.Errorf("slot %s: no RTCP reader for SSRC %d", out.ID(), ssrc)
+		return nil, fmt.Errorf("slot %s: no RTCP reader for SSRC %d", id, ssrc)
 	}
-	stats := out.stats
+
 	reader.OnPacket(func(data []byte) {
 		packets, err := rtcp.Unmarshal(data)
 		if err != nil {
@@ -72,54 +91,93 @@ func addSlotOutput(p types.LocalParticipant, out *output) error {
 			}
 		}
 	})
-	p.AddOnClose("audio:rr:"+out.ID(), func(types.LocalParticipant) {
+	p.AddOnClose("audio:rr:"+id, func(types.LocalParticipant) {
 		reader.OnPacket(nil)
 		stats.Stop()
 	})
-	return nil
+
+	attached = true
+	return out, nil
 }
 
+// ============================================================================
+// Пересылка RTP и переписывание таймлайна при смене источника
+// ============================================================================
+
+// Вызывается из AudioTap в slots_room.go.
 // Два микрофона могут писать в один слот при смене автора.
 func (out *output) forward(pkt *buffer.ExtPacket, duration uint32) {
-	out.clock.mu.Lock()
-	defer out.clock.mu.Unlock()
+	t := &out.clock
+	t.mu.Lock()
+	defer t.mu.Unlock()
 
-	var media rtp.Packet
-	seq, ts, ok := out.clock.rewrite(pkt, duration, &media)
-	if !ok || out.WriteRTP(&media) != nil {
+	inSeq, inTS := pkt.ExtSequenceNumber, pkt.ExtTimestamp
+	switchStream := t.stream == 0 || pkt.StreamGeneration != t.stream
+
+	var seq, ts uint64
+	if pkt.IsOutOfOrder {
+		if switchStream || inSeq <= t.firstSeq {
+			return
+		}
+		seq, ts = inSeq-t.seqOffset, inTS-t.tsOffset
+		if seq >= t.lastSeq || ts >= t.lastTS {
+			return
+		}
+	} else {
+		if pkt.Arrival < t.lastAt {
+			return
+		}
+		if switchStream {
+			if t.stream != 0 {
+				gap := time.Duration(pkt.Arrival - t.lastAt)
+				samples := uint64(gap/time.Second)*48000 + uint64(gap%time.Second)*48000/uint64(time.Second)
+				seq = t.lastSeq + 1
+				ts = t.lastTS + max(uint64(t.duration), samples)
+			}
+			t.stream, t.firstSeq = pkt.StreamGeneration, inSeq
+			t.seqOffset, t.tsOffset = inSeq-seq, inTS-ts
+		} else {
+			if inSeq <= t.lastInSeq || inTS <= t.lastInTS {
+				return
+			}
+			seq, ts = inSeq-t.seqOffset, inTS-t.tsOffset
+		}
+		t.lastInSeq, t.lastInTS = inSeq, inTS
+		t.lastSeq, t.lastTS = seq, ts
+		t.lastAt, t.duration = pkt.Arrival, duration
+	}
+
+	media := rtp.Packet{
+		Header: rtp.Header{
+			Version:        2,
+			PayloadType:    pkt.Packet.PayloadType,
+			Marker:         switchStream || pkt.Packet.Marker,
+			SequenceNumber: uint16(seq),
+			Timestamp:      uint32(ts),
+		},
+		Payload: pkt.Packet.Payload,
+	}
+	if out.WriteRTP(&media) != nil {
 		return
 	}
-	out.stats.Update(pkt.Arrival, seq, ts, media.Marker,
-		media.Header.MarshalSize(), len(media.Payload), 0, pkt.IsOutOfOrder)
+	out.stats.Update(
+		pkt.Arrival, seq, ts, media.Marker,
+		media.Header.MarshalSize(), len(media.Payload), 0, pkt.IsOutOfOrder,
+	)
 }
 
-func slotSenderReport(stats *rtpstats.RTPStatsSender, ssrc uint32, lastTS uint64, lastAt int64) *rtcp.SenderReport {
-	if stats == nil || lastAt == 0 {
-		return nil
-	}
-	ref := &livekit.RTCPSenderReportState{
-		At:              lastAt,
-		AtAdjusted:      lastAt,
-		NtpTimestamp:    uint64(util.ToNtpTime(time.Unix(0, lastAt))),
-		RtpTimestamp:    uint32(lastTS),
-		RtpTimestampExt: lastTS,
-	}
-	return stats.GetRtcpSenderReport(ssrc, ref, 0, false)
-}
+// ============================================================================
+// Точка входа RTCP Sender Report из LiveKit
+// ============================================================================
 
-func (out *output) senderReport(ssrc uint32) *rtcp.SenderReport {
-	out.clock.mu.Lock()
-	ts, at := out.clock.lastTS, out.clock.lastAt
-	out.clock.mu.Unlock()
-	return slotSenderReport(out.stats, ssrc, ts, at)
-}
-
-// Отчёты слотов нужны и при отсутствии обычных подписок.
+// Вызывается из ParticipantImpl.sendSenderReports в pkg/rtc/participant.go.
+// Отчеты слотов нужны и при отсутствии обычных подписок.
 func (t *TransportManager) slotReports() ([]rtcp.Packet, []rtcp.SourceDescriptionChunk) {
 	transport := t.subscriber
 	if t.params.UseSinglePeerConnection || t.params.UseOneShotSignallingMode {
 		transport = t.publisher
 	}
+
 	var packets []rtcp.Packet
 	var chunks []rtcp.SourceDescriptionChunk
 	for _, sender := range transport.pc.GetSenders() {
@@ -131,8 +189,23 @@ func (t *TransportManager) slotReports() ([]rtcp.Packet, []rtcp.SourceDescriptio
 		if len(encodings) == 0 {
 			continue
 		}
+
+		out.clock.mu.Lock()
+		ts, at := out.clock.lastTS, out.clock.lastAt
+		out.clock.mu.Unlock()
+		if out.stats == nil || at == 0 {
+			continue
+		}
+
 		ssrc := uint32(encodings[0].SSRC)
-		if report := out.senderReport(ssrc); report != nil {
+		ref := &livekit.RTCPSenderReportState{
+			At:              at,
+			AtAdjusted:      at,
+			NtpTimestamp:    uint64(util.ToNtpTime(time.Unix(0, at))),
+			RtpTimestamp:    uint32(ts),
+			RtpTimestampExt: ts,
+		}
+		if report := out.stats.GetRtcpSenderReport(ssrc, ref, 0, false); report != nil {
 			packets = append(packets, report)
 			chunks = append(chunks, rtcp.SourceDescriptionChunk{
 				Source: ssrc,
@@ -141,61 +214,4 @@ func (t *TransportManager) slotReports() ([]rtcp.Packet, []rtcp.SourceDescriptio
 		}
 	}
 	return packets, chunks
-}
-
-// Смещения меняются только при переходе на другое поколение потока.
-type timeline struct {
-	mu                  sync.Mutex
-	stream, firstSeq    uint64
-	seqOffset, tsOffset uint64
-	lastSeq, lastTS     uint64
-	lastAt              int64
-	duration            uint32
-}
-
-// Вызывающий удерживает mu до конца записи и учёта пакета.
-func (t *timeline) rewrite(pkt *buffer.ExtPacket, duration uint32, out *rtp.Packet) (seq, ts uint64, ok bool) {
-	inSeq, inTS := pkt.ExtSequenceNumber, pkt.ExtTimestamp
-	first := t.stream == 0
-	start := first || pkt.StreamGeneration != t.stream
-
-	if pkt.IsOutOfOrder {
-		if start || inSeq <= t.firstSeq {
-			return 0, 0, false
-		}
-		seq, ts = inSeq-t.seqOffset, inTS-t.tsOffset
-		if seq >= t.lastSeq || ts >= t.lastTS {
-			return 0, 0, false
-		}
-	} else {
-		if pkt.Arrival < t.lastAt {
-			return 0, 0, false
-		}
-		if start {
-			if !first {
-				gap := time.Duration(pkt.Arrival - t.lastAt)
-				samples := uint64(gap/time.Second)*48000 + uint64(gap%time.Second)*48000/uint64(time.Second)
-				seq = t.lastSeq + 1
-				ts = t.lastTS + max(uint64(t.duration), samples)
-			}
-			t.stream, t.firstSeq = pkt.StreamGeneration, inSeq
-			t.seqOffset, t.tsOffset = inSeq-seq, inTS-ts
-		} else {
-			if inSeq <= t.lastSeq+t.seqOffset || inTS <= t.lastTS+t.tsOffset {
-				return 0, 0, false
-			}
-			seq, ts = inSeq-t.seqOffset, inTS-t.tsOffset
-		}
-		t.lastSeq, t.lastTS = seq, ts
-		t.lastAt, t.duration = pkt.Arrival, duration
-	}
-
-	*out = rtp.Packet{
-		Header: rtp.Header{
-			Version: 2, PayloadType: pkt.Packet.PayloadType, Marker: start || pkt.Packet.Marker,
-			SequenceNumber: uint16(seq), Timestamp: uint32(ts),
-		},
-		Payload: pkt.Packet.Payload,
-	}
-	return seq, ts, true
 }
