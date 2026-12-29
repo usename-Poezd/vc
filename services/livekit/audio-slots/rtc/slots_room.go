@@ -1,77 +1,196 @@
 package rtc
 
 import (
-	"strings"
-	"sync"
+	"strconv"
+	"sync/atomic"
+	"time"
 
 	"github.com/pion/sdp/v3"
+	"github.com/pion/webrtc/v4"
 
-	"github.com/livekit/livekit-server/pkg/audio"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/livekit/protocol/livekit"
+	"github.com/livekit/protocol/utils"
+	"github.com/livekit/protocol/utils/guid"
 )
 
-var audioSlotsEnabled bool
+const (
+	slotCount     = 5
+	routeInterval = 20 * time.Millisecond
+	onsetDelay    = 120 * time.Millisecond
+)
+
+// Цикл событий владеет состоянием комнаты. RTP читает неизменяемый снимок.
+type room struct {
+	publisher *livekit.ParticipantInfo
+
+	inputs  map[string]*input
+	outputs map[*ParticipantImpl][slotCount]*output
+	slots   [slotCount + 1]*input
+
+	routing atomic.Pointer[map[*input][]*output]
+	events  chan event
+}
+
+var slotsEnabled bool
 
 // EnableAudioSlots вызывается до создания комнат.
 func EnableAudioSlots() {
-	audioSlotsEnabled = true
+	slotsEnabled = true
 }
 
-// slotRoom связывает LiveKit MediaTrack с независимым аудиороутером комнаты.
-type slotRoom struct {
-	router *audio.Room
-	mu     sync.Mutex
-	inputs map[*MediaTrack]*audio.Source
-}
-
-// newSlotRoom вызывается после создания RoomTrackManager.
-func newSlotRoom(room *Room) *slotRoom {
-	if !audioSlotsEnabled || !validID(string(room.Name())) {
+func newRoom(upstream *Room) *room {
+	if !slotsEnabled || !validID(string(upstream.Name())) {
 		return nil
 	}
-	return &slotRoom{router: audio.NewRoom()}
+	return newRoomState(routeInterval)
 }
 
 // serviceParticipant оставляет Bridge и Recorder обычные подписки на исходный RTP.
 func serviceParticipant(p types.LocalParticipant) bool {
-	id := string(p.Identity())
-	return isBridgeIdentity(id) || p.IsRecorder() && strings.HasPrefix(id, "recorder:")
+	return isBridgeIdentity(string(p.Identity())) || p.IsRecorder()
 }
 
-// publish вызывается при публикации и изменении трека.
-// Для каждого подходящего микрофона устанавливает tap в SFU receiver.
-func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
+func newRoomState(interval time.Duration) *room {
+	r := &room{
+		publisher: newSlotPublisher(),
+		inputs:    make(map[string]*input),
+		outputs:   make(map[*ParticipantImpl][slotCount]*output),
+		events:    make(chan event),
+	}
+	r.routing.Store(new(map[*input][]*output))
+	go r.run(interval)
+	return r
+}
+
+// Метаданные общие для всех JoinResponse и resume. После создания не меняются.
+func newSlotPublisher() *livekit.ParticipantInfo {
+	pub := &livekit.ParticipantInfo{
+		Sid: guid.New(utils.ParticipantPrefix), Identity: "audio:slots", State: livekit.ParticipantInfo_ACTIVE,
+		Version: 1, IsPublisher: true, JoinedAt: time.Now().Unix(),
+		Permission: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true},
+		Tracks:     make([]*livekit.TrackInfo, slotCount),
+	}
+	for i := range pub.Tracks {
+		pub.Tracks[i] = &livekit.TrackInfo{
+			Sid: guid.New(utils.TrackPrefix + "AM"), Name: "slot:" + strconv.Itoa(i),
+			Source: livekit.TrackSource_MICROPHONE, Type: livekit.TrackType_AUDIO,
+			MimeType: webrtc.MimeTypeOpus, DisableRed: true,
+		}
+	}
+	return pub
+}
+
+// Пакет принадлежит LiveKit до возврата из AudioTap.
+func (r *room) processPacket(in *input, pkt *buffer.ExtPacket, levelID uint8) {
+	duration, ok := in.accept(pkt, levelID)
+	if !ok {
+		return
+	}
+	for _, out := range (*r.routing.Load())[in] {
+		out.forward(pkt, duration)
+	}
+}
+
+func (r *room) shutdown() {
+	r.routing.Store(new(map[*input][]*output))
+	for _, in := range r.inputs {
+		if in.track == nil {
+			continue
+		}
+		if wr, ok := in.track.Receiver(mime.MimeTypeOpus).(*sfu.WebRTCReceiver); ok {
+			wr.AudioTap.Store(nil)
+		}
+	}
+	clear(r.outputs)
+	clear(r.inputs)
+	clear(r.slots[:])
+}
+
+// join вызывается до SendJoinResponse. При ошибке RoomManager закрывает сессию.
+func (r *room) join(local types.LocalParticipant, response *livekit.JoinResponse) error {
+	p, ok := local.(*ParticipantImpl)
+	if r == nil || !ok || !validID(string(p.Identity())) || p.IsRecorder() || !p.CanSubscribe() {
+		return nil
+	}
+
+	var outs [slotCount]*output
+	for i, info := range r.publisher.Tracks {
+		stream := PackStreamID(livekit.ParticipantID(r.publisher.Sid), livekit.TrackID(info.Sid))
+		out, err := newSlotOutput(info.Sid, stream, p.GetLogger())
+		if err != nil {
+			return err
+		}
+		if err := addSlotOutput(p, out); err != nil {
+			out.stats.Stop()
+			return err
+		}
+		outs[i] = out
+	}
+	if !r.dispatch(func() {
+		r.outputs[p] = outs
+		r.publishRouting()
+		r.writeMap(p)
+	}) {
+		return ErrRoomClosed
+	}
+	p.AddOnClose("audio:slots", func(types.LocalParticipant) { r.leave(p) })
+	response.OtherParticipants = append(response.OtherParticipants, r.publisher)
+	return nil
+}
+
+func (r *room) leave(p *ParticipantImpl) {
+	r.dispatch(func() {
+		if _, ok := r.outputs[p]; ok {
+			delete(r.outputs, p)
+			r.publishRouting()
+		}
+	})
+}
+
+func (r *room) removeInput(in *input) {
+	if r.inputs[in.author] == in {
+		delete(r.inputs, in.author)
+		r.rebuild(time.Now())
+	}
+}
+
+// Только доверенный Bridge может передать ID автора в имени микрофона.
+func (r *room) publish(p types.Participant, track types.MediaTrack) {
 	mt, ok := track.(*MediaTrack)
 	if !ok || mt.Kind() != livekit.TrackType_AUDIO || mt.Source() != livekit.TrackSource_MICROPHONE || mt.IsEncrypted() {
 		return
 	}
-
-	user := string(p.Identity())
-	if isBridgeIdentity(user) {
-		// Только доверенный Bridge может передать ID автора в имени микрофона.
-		user = mt.Name()
+	author := string(p.Identity())
+	bridge := isBridgeIdentity(author)
+	if bridge {
+		author = mt.Name()
 	}
-	if !validID(user) {
+	if validID(author) {
+		r.dispatch(func() { r.publishTrack(p, mt, author, bridge) })
+	}
+}
+
+func (r *room) publishTrack(p types.Participant, mt *MediaTrack, author string, bridge bool) {
+	previous := r.inputs[author]
+	if previous != nil && previous.track == mt {
+		if mt.IsMuted() {
+			previous.voice.reset()
+			r.rebuild(time.Now())
+		}
+		return
+	}
+	if bridge && previous != nil && !isBridgeIdentity(string(previous.track.PublisherIdentity())) {
 		return
 	}
 
-	// При миграции один и тот же объект трека могут объявить дважды.
-	// SID не подходит как ключ: его может повторить следующая публикация.
-	r.mu.Lock()
-	defer r.mu.Unlock()
-
-	if src := r.inputs[mt]; src != nil {
-		src.Mute(mt.IsMuted())
-		return
-	}
-
-	// Новый Source создаём только для открытого Opus receiver.
+	// Старый receiver сохраняет AudioTap до закрытия. Так повторное уведомление
+	// о старом треке не вытеснит новую публикацию.
 	wr, ok := mt.Receiver(mime.MimeTypeOpus).(*sfu.WebRTCReceiver)
-	if !ok || !mt.IsOpen() || p.IsClosed() {
+	if !ok || wr.AudioTap.Load() != nil || !mt.IsOpen() || p.IsClosed() {
 		return
 	}
 
@@ -84,38 +203,25 @@ func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
 		}
 	}
 
-	// Разрешение проверяется на актуальном треке и участнике, не по кэшу.
-	src := r.router.AddSource(user, func(self string) bool {
-		return !p.IsClosed() && !mt.IsMuted() && !wr.IsClosed() && p.HasPermission(mt.ID(), livekit.ParticipantIdentity(self))
-	})
-	src.Mute(mt.IsMuted())
+	in := &input{author: author, track: mt}
+	r.inputs[author] = in
+	if previous != nil {
+		r.rebuild(time.Now())
+	}
 
-	// ReceiverBase вызывает tap синхронно перед стандартной рассылкой RTP.
 	tap := func(pkt *buffer.ExtPacket) {
-		if !pkt.IsOutOfOrder && !mt.IsMuted() && !p.IsClosed() {
-			src.Push(pkt.Packet, levelID, pkt.ExtSequenceNumber, pkt.ExtTimestamp, pkt.StreamGeneration)
+		if !p.IsClosed() {
+			r.processPacket(in, pkt, levelID)
 		}
 	}
-
-	if r.inputs == nil {
-		r.inputs = make(map[*MediaTrack]*audio.Source)
-	}
-	r.inputs[mt] = src
 	wr.AudioTap.Store(&tap)
-
-	// При закрытии снимаем именно свой tap и исключаем Source из маршрутов.
-	detach := func() {
-		wr.AudioTap.CompareAndSwap(&tap, nil)
-		delete(r.inputs, mt)
-		src.Close()
-	}
 	mt.AddOnClose(func(bool) {
-		r.mu.Lock()
-		detach()
-		r.mu.Unlock()
+		wr.AudioTap.CompareAndSwap(&tap, nil)
+		r.dispatch(func() { r.removeInput(in) })
 	})
 	// AddOnClose не вызывает обработчик, если закрытие уже завершилось.
 	if !mt.IsOpen() {
-		detach()
+		wr.AudioTap.CompareAndSwap(&tap, nil)
+		r.removeInput(in)
 	}
 }

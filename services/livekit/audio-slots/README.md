@@ -1,213 +1,103 @@
-# Audio slots — персональный Top-5
+# Аудиослоты LiveKit
 
-Патч заменяет обычные подписки на аудио для пользовательских участников
-пятью постоянными исходящими Opus-треками. Сервер выбирает, какие микрофоны
-направлять в каждый из этих треков. При смене спикера не создаётся новый
-трек и не требуется новое согласование SDP: меняются источник RTP и карта
-слотов.
+Клиент получает пять постоянных Opus-треков. Комната выбирает пять говорящих
+и одного резервного. При смене автора SFU продолжает нумерацию RTP того же
+трека без нового SDP. Аудио не декодируется и не микшируется.
+Bridge и Recorder получают исходные треки через обычные подписки LiveKit
+с `DownTrack`.
 
-Bridge и Recorder сохраняют штатные подписки на исходные треки, чтобы
-каскадирование и запись не зависели от персонального Top-5.
+[../livekit-go.sh](../livekit-go.sh) загружает закреплённый LiveKit v1.14.1
+во временную директорию. [build.sh](build.sh) применяет [патч](audio-slots.patch)
+и копирует `rtc/*.go` и `tests/*_test.go` в `pkg/rtc` этой сборки.
 
-Патч не микширует и не декодирует аудио. Он не управляет доступом
-к конференции и не использует API или NATS.
+## Вход и подписки
 
-## С чего начать читать
+[Комната](rtc/slots_room.go) создаёт общие метаданные издателя `audio:slots`
+с пятью Track SID и именами `slot:0`…`slot:4`. Издатель не подключается
+к комнате и не публикует микрофон. Его метаданные клиент получает при входе
+и при resume.
 
-| Файл | За что отвечает | Ключевые функции |
-| --- | --- | --- |
-| [audio-slots.patch](audio-slots.patch) | Точки подключения к LiveKit | `EnableAudioSlots`, `Room.Join`, `Room.onTrackPublished`, RTP tap |
-| [rtc/slots_room.go](rtc/slots_room.go) | Жизненный цикл комнаты и микрофонов | `newSlotRoom`, `publish` |
-| [rtc/slots_session.go](rtc/slots_session.go) | Персональные треки, подписки, signaling и RTCP | `join`, `sendMap`, `write`, `Bind` |
-| [audio/router.go](audio/router.go) | Выбор спикеров и маршрутов | `rankLocked`, `assignLocked`, `routesLocked` |
-| [audio/source.go](audio/source.go) | Приём RTP, оценка голоса, владение payload | `Push`, `opusInfo` |
-| [audio/listener.go](audio/listener.go) | Очередь слушателя, карты и выходные RTP-часы | `enqueue`, `runPackets`, `timeline.rewrite` |
+В комнате с допустимым ID обычный участник с допустимой identity и правом
+`CanSubscribe` получает пять собственных выходов ещё до `SendJoinResponse`.
+Они существуют и в тишине, и при `autoSubscribe=false`. При resume сохраняются
+треки, их RTP-часы и статистика. При новом входе создаются новые выходы
+с теми же логическими SID комнаты.
 
-`audio/` не зависит от RTC. `rtc/` адаптирует аудиороутер к внутренним
-типам LiveKit и Pion. Сам `.patch` содержит только изменения upstream.
+Запросы подписки, `UpdateTrackSettings` и `SyncState` не отключают слоты.
+Сервер пропускает виртуальные SID и обрабатывает остальные треки как обычно.
+Индивидуальные разрешения авторов не влияют на состав слотов. При отзыве
+`CanSubscribe` комната сразу исключает все пять выходов сессии из маршрутов.
+При восстановлении права возвращает их и отправляет актуальную карту.
 
-## 1. Как патч попадает в LiveKit
+## Выбор говорящих
 
-[../livekit-go.sh](../livekit-go.sh) скачивает зафиксированную версию LiveKit
-и собирает её во временной копии. [build.sh](build.sh) применяет
-`audio-slots.patch` и копирует исходники в `pkg/audio` и `pkg/rtc`
-внутри этой копии. Общий код проверки identity находится в
-[../shared/identity.go](../shared/identity.go).
+[Вход](rtc/slots_input.go) соответствует одной публикации открытого
+незашифрованного Opus-микрофона. Для локального микрофона автором служит
+identity участника. Только доверенный `bridge:<id>` может передать имя автора
+в названии трека. У каждого автора своя оценка речи, даже если один Bridge
+передаёт несколько микрофонов. Копия с Bridge не вытесняет местный микрофон.
+Закрытие старой публикации не удаляет её замену.
 
-Точка входа — добавленный патчем вызов `rtc.EnableAudioSlots()` в
-`cmd/server/main.go`. Он включает фичу до создания комнат.
+Раз в 20 мс [цикл комнаты](rtc/slots_events.go) вычисляет [общий рейтинг](rtc/slots_routing.go).
+Уровень речи берётся из RFC 6464, без расширения используется 40 dBov.
+Формат Opus позволяет отсеять DTX и шумовые пакеты. Порог речи составляет
+65 dBov, время нарастания оценки 40 мс, затухания 160 мс. Голос удерживается
+180 мс после последней речи. Штраф за новое вступление убывает за первые
+120 мс речи. При равенстве оценок учитывается предыдущий приоритет, затем имя.
 
-| Upstream | Момент вызова |
-| --- | --- |
-| `cmd/server/main.go` | Включение фичи |
-| `pkg/rtc/room.go` | Создание/закрытие комнаты, join, resume, SyncState, публикация и подписки |
-| `pkg/rtc/participant.go` | Готовность reliable DataChannel, периодические RTCP-отчёты |
-| `pkg/sfu/receiver_base.go` | Вызов AudioTap перед штатной рассылкой RTP |
+Оставшиеся в первой пятёрке сохраняют свои индексы. Новые авторы занимают
+свободные места по рейтингу. Шестой заменяет слушателя на месте его собственного
+микрофона. Если резерва нет, этот трек молчит. Других замен нет.
 
-## 2. Жизненный цикл
+## Карта `audio.slots`
 
-```mermaid
-flowchart TD
-    Start["cmd/server/main.go"] --> Enable["rtc.EnableAudioSlots()"]
-    Enable --> Room["LiveKit Room constructor"]
-    Room --> New["newSlotRoom()"]
-    New --> Router["audio.NewRoom(): тикер 20 ms"]
-    Room --> Join["Room.Join()"]
-    Join --> Eligibility{"Обычная identity и CanSubscribe?"}
-    Eligibility -->|Нет| Standard["Без персональной slotSession"]
-    Eligibility -->|Да| Session["slotRoom.join(): slotSession"]
-    Session --> Tracks["5 TrackLocalStaticRTP"]
-    Tracks --> Add["ParticipantImpl.AddTrackLocal()"]
-    Add --> Listener["audio.Room.AddListener()"]
-    Listener --> Response["audio:slots в JoinResponse"]
-    Room --> Publish["onTrackPublished / onTrackUpdated"]
-    Publish --> Filter{"Подходящий незашифрованный микрофон?"}
-    Filter -->|Да| Source["slotRoom.publish(): Source"]
-    Source --> Tap["ReceiverBase.AudioTap"]
-    Filter -->|Нет| Skip["Не включать в Top-5"]
-    Source --> Detach["Track close: снять tap и закрыть Source"]
-    Listener --> Stop["Participant close: закрыть Listener"]
-    Room --> Close["Room.Close(): остановить роутер"]
-```
-
-- **Room.** `slotRoom` запускает один роутер для валидного имени комнаты.
-- **Join.** До отправки JoinResponse создаются виртуальный publisher
-  `audio:slots` и пять локальных треков. Publisher и его треки не входят
-  в общие Room.participants и RoomTrackManager: они персональны.
-- **Publish.** Для незашифрованного микрофона с Opus receiver регистрируется
-  Source. Повторный update того же трека обновляет mute. Bridge передаёт
-  ID оригинального автора в имени микрофона; его identity должна быть
-  зарезервирована доверенным издателем JWT.
-- **Close.** Закрытие участника инвалидирует персональную сессию и очищает
-  очередь. Закрытие микрофона снимает AudioTap. Закрытие комнаты прекращает
-  пересчёт маршрутов и закрывает её источники и слушателей.
-
-## 3. Control path и media path
-
-```mermaid
-flowchart LR
-    subgraph Control["Control path: каждые 20 ms и при изменениях"]
-        Tick["Room.update()"] --> Rank["rankLocked(): Top-6"]
-        Rank --> Assign["Listener.assignLocked(): Top-5 для слушателя"]
-        Assign --> View["Атомарный listenerView"]
-        View --> Routes["routesLocked(): Source → получатели"]
-        View --> Maps["runMaps(): текущая карта"]
-        Maps --> DC["Reliable DataChannel audio.slots"]
-    end
-    subgraph Media["Media path: каждый RTP-пакет"]
-        RX["ReceiverBase"] --> Tap["AudioTap"]
-        Tap --> Push["Source.Push()"]
-        Push --> Voice["Opus / Audio Level → voice score"]
-        Push --> Read["Чтение Source.routes"]
-        Read --> Copy["Одна копия payload, refcount"]
-        Copy --> Queues["Очереди слушателей"]
-        Queues --> Run["Listener.runPackets()"]
-        Run --> Rewrite["timeline.rewrite()"]
-        Rewrite --> Write["slotTrack.write()"]
-        Write --> Pion["TrackLocalStaticRTP.WriteRTP()"]
-    end
-    Voice -. состояние голоса .-> Rank
-    Routes -. атомарный снимок .-> Read
-    View -. проверка актуальности .-> Run
-    Pion --> Browser["Браузер"]
-    DC --> Browser
-```
-
-### Выбор спикеров
-
-1. `Source.Push` получает данные закодированного Opus и согласованное
-   RTP-расширение Audio Level. `voice.update` обновляет score, учитывая
-   сглаживание, начало речи и короткие паузы.
-2. Один тикер комнаты каждые 20 мс вызывает `rankLocked`. Он поддерживает
-   отсортированные шесть лучших источников, а не сортирует всех участников.
-3. `Listener.assignLocked` выбирает доступных авторов из этих шести,
-   исключая собственный микрофон. Шестой является резервом, а не гарантией
-   пяти доступных авторов при произвольных ограничениях подписок.
-4. Оставшиеся в пятёрке авторы сохраняют свои номера слотов. Новые авторы
-   занимают освободившиеся позиции. Отключённые слоты не участвуют в RTP
-   рассылке.
-5. При изменении назначений `routesLocked` строит обратный индекс
-   «источник → получатели» и публикует его атомарно для RTP.
-
-### Передача одного пакета
-
-1. LiveKit вызывает AudioTap перед стандартным BroadcastRTP. Tap поверх
-   receiver обслуживает персональные слоты, а штатный путь остаётся для
-   обычных подписок, например Bridge и Recorder.
-2. `Source.Push` проверяет Opus, порядок пакетов и идентификатор поколения
-   потока. Под `Source.mu` обновляет score и читает готовый список маршрутов.
-   Если получателей нет, payload не копируется.
-3. Для всех получателей создаётся одна копия payload из sync.Pool.
-   Каждое назначение получает ссылку на один буфер.
-4. `Listener.enqueue` кладёт пакет в очередь на 32 элемента. Если очередь
-   полна, старейший пакет вытесняется. Запись в сеть не происходит под
-   блокировкой очереди.
-5. Worker `runPackets` проверяет, не сменился ли слот, не устарел ли пакет
-   (100 мс), не перезапустился ли поток и всё ли ещё разрешено.
-6. `timeline.rewrite` преобразует sequence number и timestamp в выходные
-   часы слота. При смене источника эти часы продолжаются; новый входной
-   SSRC не сбрасывает их.
-7. `slotTrack.write` записывает RTP через Pion и обновляет статистику
-   текущего binding. После обработки ссылки на payload освобождаются.
-
-## 4. Карта слотов, подписки, RTCP
-
-Формат персональной карты:
+[Карта](rtc/slots_participant.go) приходит по reliable DataChannel. Если
+в первых пяти слотах Alice, Bob, Carl, Dana и Eva, а в резерве Frank,
+Alice получит:
 
 ```json
-{"sources":["alice","bob","","",""]}
+{"sources":["frank","bob","carl","dana","eva"]}
 ```
 
-Она идёт в reliable DataChannel с topic `audio.slots` от виртуального
-publisher. Индекс массива соответствует имени трека `slot:<index>`.
-Пустая строка означает отсутствие назначенного автора. Первый снимок
-отправляется после готовности транспорта, текущий повторяется на resume.
-Сообщения карты и RTP идут независимо: это не общий атомарный поток.
+Индекс соответствует имени трека `slot:<index>`. Пустая строка означает
+тишину. Комната вычисляет карту и маршруты по одному правилу, без хранения
+личных назначений. Сначала публикует новый снимок маршрутов, затем отправляет
+карты всем готовым слушателям, даже если изменился только резерв. При изменении
+одной громкости без перестановки слотов карты не отправляет.
 
-Клиент управляет подписками и отключением слотов через обычные
-Subscribe/Unsubscribe/UpdateTrackSettings. Методы ParticipantImpl
-перехватывают только SID личных слотов, остальные делегируют штатному
-SubscriptionManager. SyncState восстанавливает состояние подписок.
+Вход, переход в ACTIVE, завершение replay reliable-канала и resume запрашивают
+текущую карту. Отправка требует одновременно ACTIVE и готового reliable-канала.
+До этого момента карты не накапливаются. Повтор актуальной карты допустим.
+Медленный канал задерживает управляющие события, но не чтение маршрутов из RTP.
 
-У каждого исходящего слота собственный SSRC и `RTPStatsSender`.
-`slotTrack.report` строит SR с выходными timestamp, `reports` добавляет
-SR и SDES в периодические RTCP-отчёты участника. Полученный RR может
-обновить media RTT.
+## RTP и RTCP
 
-## 5. Конкурентность и владение данными
+`AudioTap` вызывается синхронно перед штатным `BroadcastRTP`. `processPacket`
+один раз разбирает Opus и обновляет оценку речи даже без слушателей. Затем
+читает `routing` и обходит только выходы этого входа. Начатая рассылка
+заканчивается по прежнему снимку. Следующий пакет читает новый снимок.
+Заголовок создаётся для каждой записи, payload заимствуется до возврата из tap.
 
-| Объект | Кто и когда изменяет |
-| --- | --- |
-| `Room.mu` | Тикер и изменения источников, слушателей, назначений |
-| `Source.mu` | Входящий RTP и сброс voice при mute; рейтинг читает snapshot под этим mutex |
-| `Source.routes` | Роутер публикует готовые списки атомарно |
-| `Listener.view` | Роутер публикует неизменяемые назначения; worker читает их |
-| `Listener.mu` | RTP enqueue, pop и очистка ограниченной очереди |
-| `slotSession.mu` | Подписки и готовность карты |
-| `slotTrack.mu` | Binding, sender stats и отчёты |
+[Выход](rtc/slots_output.go) сериализует переписывание RTP, запись в Pion
+и учёт пакета одним мьютексом. Первый пакет получает SN и TS 0. Пока поколение
+потока не меняется, постоянные смещения сохраняют потери и паузы DTX. На стыке
+потоков SN увеличивается на один, а шаг TS равен большей из двух величин:
+длительности предыдущего пакета и паузы между поступлениями в отсчётах 48 кГц.
+Поздний пакет может заполнить пропуск текущего участка без отката часов
+и без продления активности автора. Медленная запись задержит следующие выходы
+того же входа и `BroadcastRTP`, но не запись другого микрофона в соседний слот.
 
-RTP-путь не берёт Room.mu. Это не означает, что весь путь lock-free:
-Source и очередь слушателя используют свои mutex. Снимки не
-модифицируются после публикации; смена объекта assignment позволяет
-отбросить пакеты старого назначения. Карта отправляется отдельной
-горутиной, поэтому медленное signaling не задерживает RTP worker.
+Штатный `subscriberRTCPWorker` собирает SR и SDES по отправителям Pion
+наряду с отчётами обычных подписок. Опора времени SR берётся из последнего
+упорядоченного пакета выхода. Блоки RR обрабатываются по SSRC и обновляют
+media RTT. При закрытии сессии обработчики снимаются со всех пяти выходов.
+До `Bind` Pion может вернуть успех без доставки. Такие записи входят в счётчики SR.
 
-## 6. Проверки
+## Проверки
 
-Из корня репозитория (с доступным Go toolchain; скрипт сам применит
-патчи к временной копии upstream):
+Из корня репозитория:
 
 ```sh
-sh services/livekit/livekit-go.sh test ./pkg/audio
-sh services/livekit/livekit-go.sh test ./pkg/rtc -run '^TestAudioSlot'
-sh services/livekit/livekit-go.sh test -race ./pkg/audio
+sh services/livekit/livekit-go.sh test ./pkg/rtc -run '^Test(Router|RoutingTable|Selector|TimelineUsesOpus|OpusFraming|AudioSlot)'
+sh services/livekit/livekit-go.sh test -race ./pkg/rtc -run '^Test(Router|RoutingTable|Selector|TimelineUsesOpus|OpusFraming|AudioSlot)'
 ```
-
-Сценарии для чтения вместе с кодом:
-
-- [audio/router_test.go](audio/router_test.go) — устойчивость назначений,
-  права, bounded queue, владение payload, закрытие и RTP timeline.
-- [audio/selector_test.go](audio/selector_test.go) — оценка голосов,
-  гистерезис, Opus framing и смена источника.
-- [audio/jitter_test.go](audio/jitter_test.go) — устойчивость выбора к jitter.
-- [rtc/slots_test.go](rtc/slots_test.go) — join, подписки и Bridge republish.
