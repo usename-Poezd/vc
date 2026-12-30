@@ -15,7 +15,7 @@ grep -Fq "\"Sum\": \"$sum\"" source.json || { echo 'LiveKit source checksum mism
 cp -R "$(go env GOMODCACHE)/$module" server
 chmod -R u+w server
 cd server
-for feature in shared audio-slots vp9-relay dd-padding; do
+for feature in shared audio-slots vp9-relay dd-padding bridge-metrics; do
     sh "$root/$feature/build.sh"
 done
 export GOFLAGS="${GOFLAGS:-} -mod=readonly"

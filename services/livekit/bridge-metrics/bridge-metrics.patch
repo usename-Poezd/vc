@@ -1,0 +1,175 @@
+--- a/pkg/routing/interfaces.go
++++ b/pkg/routing/interfaces.go
+@@ -196,0 +197,2 @@
++	Bridge                  *BridgeClaim
++	BridgeResume            *BridgeResume `json:"-"`
+@@ -251 +253 @@
+-	claims, err := json.Marshal(pi.Grants)
++	claims, err := pi.marshalGrants()
+@@ -297,2 +299,2 @@
+-	claims := &auth.ClaimGrants{}
+-	if err := json.Unmarshal([]byte(ss.GrantsJson), claims); err != nil {
++	var claims sessionGrants
++	if err := json.Unmarshal([]byte(ss.GrantsJson), &claims); err != nil {
+@@ -314 +316,2 @@
+-		Grants:                  claims,
++		Grants:                  &claims.ClaimGrants,
++		Bridge:                  claims.Bridge,
+--- a/pkg/routing/signal.go
++++ b/pkg/routing/signal.go
+@@ -86,0 +87,3 @@
++	if pi.BridgeResume != nil {
++		pi.BridgeResume.bind(connectionID)
++	}
+--- a/pkg/rtc/participant.go
++++ b/pkg/rtc/participant.go
+@@ -206,0 +207 @@
++	BridgeNetwork                     string
+@@ -547,0 +549,3 @@
++	if b := prometheus.BridgeBytesFor(p.params.BridgeNetwork); b != nil {
++		listener = &bridgeTelemetryListener{ParticipantTelemetryListener: listener, bytes: b}
++	}
+--- a/pkg/rtc/signalanddatastats.go
++++ b/pkg/rtc/signalanddatastats.go
+@@ -29,0 +30 @@
++	"github.com/livekit/livekit-server/pkg/telemetry/prometheus"
+@@ -222 +223,2 @@
+-	telemetry telemetry.TelemetryService
++	telemetry   telemetry.TelemetryService
++	bridgeBytes *prometheus.BridgeBytes
+@@ -352 +354 @@
+-	s.telemetry.TrackStats(livekit.RoomID(s.ri.Sid), livekit.RoomName(s.ri.Name), key, stat)
++	s.telemetry.TrackStats(livekit.RoomID(s.ri.Sid), livekit.RoomName(s.ri.Name), key.WithBridgeBytes(s.bridgeBytes), stat)
+--- a/pkg/rtc/slots_output.go
++++ b/pkg/rtc/slots_output.go
+@@ -15,0 +16 @@
++	"github.com/livekit/livekit-server/pkg/telemetry"
+@@ -28,0 +30,6 @@
++	listener types.ParticipantTelemetryListener
++	key      telemetry.StatsKey
++	reportMu sync.Mutex
++	packets  uint64
++	octets   uint64
++
+@@ -31,0 +39 @@
++		closed              bool
+@@ -93,0 +102,4 @@
++	out.listener = p.GetTelemetryListener()
++	out.key = telemetry.StatsKeyForData(p.GetCountry(), livekit.StreamType_DOWNSTREAM, p.ID(), livekit.TrackID(id))
++	group := p.GetStatsReporterGroup()
++	group.Add(out)
+@@ -95,0 +108,3 @@
++		group.Remove(out)
++		out.clock.mu.Lock()
++		out.clock.closed = true
+@@ -96,0 +112,2 @@
++		out.clock.mu.Unlock()
++		out.Report()
+@@ -112,0 +130,3 @@
++	if t.closed {
++		return
++	}
+--- a/pkg/service/auth.go
++++ b/pkg/service/auth.go
+@@ -27,0 +28 @@
++	"github.com/livekit/livekit-server/pkg/routing"
+@@ -40,0 +42 @@
++	bridge    routing.BridgeClaim
+@@ -131,0 +134 @@
++			bridge:    verifiedBridgeClaim(grants.Identity, authToken),
+--- a/pkg/service/roommanager.go
++++ b/pkg/service/roommanager.go
+@@ -395,0 +396,5 @@
++			if network := participantBridgeNetwork(participant); network != "" {
++				routing.ResolveBridgeResume(responseSink.ConnectionID(), routing.BridgeResumeInfo{
++					Network: network, ParticipantID: participant.ID(), RoomID: room.ID(),
++				})
++			}
+@@ -510,0 +516 @@
++	bridge := bridgeForJoin(pi.Identity, pi.Bridge)
+@@ -529,0 +536 @@
++		BridgeNetwork:            bridge.Network,
+@@ -597,0 +605,4 @@
++	if bridge.Fallback {
++		pLogger.Warnw("missing or invalid vks_network for Bridge; using external", nil)
++	}
++
+@@ -1223,3 +1233,0 @@
+-	if err == nil {
+-		err = participant.SendRefreshToken(jwt)
+-	}
+@@ -1229,2 +1237,7 @@
+-
+-	return nil
++	if network := participantBridgeNetwork(participant); network != "" {
++		jwt, err = signBridgeRefresh(jwt, network, secret)
++		if err != nil {
++			return err
++		}
++	}
++	return participant.SendRefreshToken(jwt)
+--- a/pkg/service/rtcservice.go
++++ b/pkg/service/rtcservice.go
+@@ -237,0 +238 @@
++		Bridge:                  bridgeClaimFromContext(r.Context()),
+@@ -452,0 +454,7 @@
++	if info := cr.BridgeResume; info != nil {
++		signalStats.SetBridgeNetwork(info.Network)
++		roomID, pi.ID, pID = info.RoomID, info.ParticipantID, info.ParticipantID
++		signalStats.ResolveRoom(&livekit.Room{Sid: string(roomID), Name: string(roomName)})
++	} else if !pi.Reconnect && pi.Bridge != nil {
++		signalStats.SetBridgeNetwork(pi.Bridge.Network)
++	}
+@@ -767 +775,2 @@
+-	Room *livekit.Room
++	Room         *livekit.Room
++	BridgeResume *routing.BridgeResumeInfo
+@@ -782,0 +792,5 @@
++	if pi.Reconnect && pi.Bridge != nil {
++		pi.BridgeResume = &routing.BridgeResume{}
++		defer pi.BridgeResume.Close()
++	}
++
+@@ -799,0 +814,3 @@
++	if pi.BridgeResume != nil {
++		cr.BridgeResume = pi.BridgeResume.Result()
++	}
+--- a/pkg/service/whipservice.go
++++ b/pkg/service/whipservice.go
+@@ -194,0 +195 @@
++		Bridge:        bridgeClaimFromContext(r.Context()),
+--- a/pkg/telemetry/prometheus/packets.go
++++ b/pkg/telemetry/prometheus/packets.go
+@@ -58 +57,0 @@
+-	promPacketBytes    *prometheus.CounterVec
+@@ -97,6 +95,0 @@
+-	promPacketBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
+-		Namespace:   livekitNamespace,
+-		Subsystem:   "packet",
+-		Name:        "bytes",
+-		ConstLabels: prometheus.Labels{"node_id": nodeID, "node_type": nodeType.String()},
+-	}, promPacketLabels)
+@@ -252 +245 @@
+-	prometheus.MustRegister(promPacketBytes)
++	initTrafficStats(nodeID, nodeType)
+@@ -322,0 +316,6 @@
++	traffic.mu.Lock()
++	incrementBytesLocked(country, direction, count, retransmit)
++	traffic.mu.Unlock()
++}
++
++func incrementBytesLocked(country string, direction Direction, count uint64, retransmit bool) {
+@@ -329 +328 @@
+-	promPacketBytes.WithLabelValues(string(direction), string(transmission), country).Add(float64(count))
++	traffic.packets[packetSeries{direction, transmission, country}] += count
+--- a/pkg/telemetry/stats.go
++++ b/pkg/telemetry/stats.go
+@@ -29,0 +30 @@
++	bridgeBytes   *prometheus.BridgeBytes
+@@ -106 +106,0 @@
+-		prometheus.IncrementBytes(key.country, direction, bytes, false)
+@@ -110,3 +110 @@
+-		if retransmitBytes != 0 {
+-			prometheus.IncrementBytes(key.country, direction, retransmitBytes, true)
+-		}
++		prometheus.IncrementTrackBytes(key.country, direction, bytes, retransmitBytes, key.bridgeBytes)
