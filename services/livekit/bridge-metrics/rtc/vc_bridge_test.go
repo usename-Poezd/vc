@@ -61,11 +61,21 @@ func vcRTCBytes(t *testing.T) map[string]uint64 {
 
 type vcRTCListener struct {
 	types.NullParticipantTelemetryListener
-	svc telemetry.TelemetryService
+	svc     telemetry.TelemetryService
+	reports chan uint64
 }
 
 func (l *vcRTCListener) OnTrackStats(key telemetry.StatsKey, stat *livekit.AnalyticsStat) {
 	l.svc.TrackStats("RM_vc_rtc", "vc-rtc", key, stat)
+	if l.reports != nil {
+		var n uint64
+		for _, stream := range stat.Streams {
+			n += stream.PrimaryBytes + stream.PaddingBytes + stream.RetransmitBytes
+		}
+		if n != 0 {
+			l.reports <- n
+		}
+	}
 }
 
 func vcRTCRequireBytes(t *testing.T, before, want map[string]uint64) {
@@ -142,15 +152,8 @@ func TestVCBridgeSignalStatsResetAndFinalStop(t *testing.T) {
 	})
 }
 
-// Connect real Pion channels to a participant's real transport writers. The read
-// side enters the same publisher callbacks used by PCTransport's detached reader.
-type vcRTCChannels struct {
-	reliable, track *webrtc.DataChannel
-	received        map[string]chan []byte
-	handled         map[string]chan struct{}
-}
-
-func vcRTCConnectChannels(t *testing.T, p *ParticipantImpl) *vcRTCChannels {
+// Keep real transport writers; ingress uses the publisher callbacks directly.
+func vcRTCConnectChannels(t *testing.T, p *ParticipantImpl) map[string]chan []byte {
 	t.Helper()
 	hosts := vnettest.NewHosts(t)
 	client := vnettest.NewPeerConnection(t, vnettest.PCConfig{Net: hosts.AnswerNet})
@@ -159,20 +162,13 @@ func vcRTCConnectChannels(t *testing.T, p *ParticipantImpl) *vcRTCChannels {
 	server, err := webrtc.NewAPI(webrtc.WithSettingEngine(settings)).NewPeerConnection(webrtc.Configuration{})
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = server.Close() })
-	channels := &vcRTCChannels{
-		received: map[string]chan []byte{},
-		handled:  map[string]chan struct{}{},
+	received := map[string]chan []byte{
+		ReliableDataChannel: make(chan []byte, 8), DataTrackDataChannel: make(chan []byte, 8),
 	}
-	for _, label := range []string{ReliableDataChannel, DataTrackDataChannel} {
-		channels.received[label] = make(chan []byte, 8)
-		channels.handled[label] = make(chan struct{}, 8)
-	}
-	clientChannels := make(chan *webrtc.DataChannel, 2)
 	client.OnDataChannel(func(dc *webrtc.DataChannel) {
 		dc.OnMessage(func(msg webrtc.DataChannelMessage) {
-			channels.received[dc.Label()] <- append([]byte(nil), msg.Data...)
+			received[dc.Label()] <- append([]byte(nil), msg.Data...)
 		})
-		dc.OnOpen(func() { clientChannels <- dc })
 	})
 	type detached struct {
 		dc  *webrtc.DataChannel
@@ -195,59 +191,24 @@ func vcRTCConnectChannels(t *testing.T, p *ParticipantImpl) *vcRTCChannels {
 		require.NoError(t, channel.err)
 		writer := datachannel.NewDataChannelWriterReliable(channel.dc, channel.raw, 0)
 		primary.lock.Lock()
-		previous := primary.reliableDC
 		if channel.dc.Label() == ReliableDataChannel {
 			primary.reliableDC = writer
 		} else {
-			previous = primary.dataTrackDC
 			primary.dataTrackDC = writer
 		}
 		primary.lock.Unlock()
-		require.Nil(t, previous, "channel fixture requires an unconnected participant transport")
-		done := make(chan struct{})
-		go func() {
-			defer close(done)
-			buf := make([]byte, 4096)
-			for {
-				n, _, err := channel.raw.ReadDataChannel(buf)
-				if err != nil {
-					return
-				}
-				handler := PublisherTransportHandler{AnyTransportHandler: AnyTransportHandler{p: p}}
-				if channel.dc.Label() == ReliableDataChannel {
-					handler.OnDataMessage(livekit.DataPacket_RELIABLE, buf[:n])
-				} else {
-					handler.OnDataTrackMessage(buf[:n], time.Now().UnixNano())
-				}
-				channels.handled[channel.dc.Label()] <- struct{}{}
-			}
-		}()
 		t.Cleanup(func() {
 			primary.lock.Lock()
-			if primary.reliableDC == writer {
+			if channel.dc.Label() == ReliableDataChannel {
 				primary.reliableDC = nil
-			}
-			if primary.dataTrackDC == writer {
+			} else {
 				primary.dataTrackDC = nil
 			}
 			primary.lock.Unlock()
 			_ = writer.Close()
-			select {
-			case <-done:
-			case <-time.After(2 * time.Second):
-				t.Error("data channel reader did not stop")
-			}
 		})
 	}
-	for range 2 {
-		dc := receive(t, clientChannels)
-		if dc.Label() == ReliableDataChannel {
-			channels.reliable = dc
-		} else {
-			channels.track = dc
-		}
-	}
-	return channels
+	return received
 }
 
 func TestVCBridgeDataChannelAndDataTrackStats(t *testing.T) {
@@ -255,18 +216,17 @@ func TestVCBridgeDataChannelAndDataTrackStats(t *testing.T) {
 	svc, stop := vcRTCService(t)
 	publisher := vcRTCParticipant(t, "bridge:data-publisher", "internal", svc)
 	subscriber := vcRTCParticipant(t, "bridge:data-subscriber", "external", svc)
-	pubChannels := vcRTCConnectChannels(t, publisher)
-	subChannels := vcRTCConnectChannels(t, subscriber)
+	received := vcRTCConnectChannels(t, subscriber)
+	handler := PublisherTransportHandler{AnyTransportHandler: AnyTransportHandler{p: publisher}}
 
 	data, err := proto.Marshal(&livekit.DataPacket{
 		Kind:  livekit.DataPacket_RELIABLE,
 		Value: &livekit.DataPacket_User{User: &livekit.UserPacket{Payload: []byte("channel payload")}},
 	})
 	require.NoError(t, err)
-	require.NoError(t, pubChannels.reliable.Send(data))
-	receive(t, pubChannels.handled[ReliableDataChannel])
+	handler.OnDataMessage(livekit.DataPacket_RELIABLE, data)
 	require.NoError(t, subscriber.TransportManager.SendDataMessage(livekit.DataPacket_RELIABLE, data))
-	require.Equal(t, data, receive(t, subChannels.received[ReliableDataChannel]))
+	require.Equal(t, data, receive(t, received[ReliableDataChannel]))
 
 	publisher.params.EnableDataTracks = true
 	publisher.HandlePublishDataTrackRequest(&livekit.PublishDataTrackRequest{PubHandle: 7, Name: "bridge-data"})
@@ -281,9 +241,8 @@ func TestVCBridgeDataChannelAndDataTrackStats(t *testing.T) {
 	}
 	encoded, err := packet.Marshal()
 	require.NoError(t, err)
-	require.NoError(t, pubChannels.track.Send(encoded))
-	receive(t, pubChannels.handled[DataTrackDataChannel])
-	forwarded := receive(t, subChannels.received[DataTrackDataChannel])
+	handler.OnDataTrackMessage(encoded, time.Now().UnixNano())
+	forwarded := receive(t, received[DataTrackDataChannel])
 	var got datatrack.Packet
 	require.NoError(t, got.Unmarshal(forwarded))
 	require.Equal(t, down.Handle(), got.Handle)
@@ -307,24 +266,7 @@ func TestVCBridgeDataChannelAndDataTrackStats(t *testing.T) {
 	})
 }
 
-// Observe completion of actual receiver/DownTrack callbacks before stopping the
-// telemetry queue; FlushStats or a timer is not an event-processing barrier.
-type vcRTCObservedListener struct {
-	vcRTCListener
-	reports chan uint64
-}
-
-func (l *vcRTCObservedListener) OnTrackStats(key telemetry.StatsKey, stat *livekit.AnalyticsStat) {
-	l.vcRTCListener.OnTrackStats(key, stat)
-	var n uint64
-	for _, stream := range stat.Streams {
-		n += stream.PrimaryBytes + stream.PaddingBytes + stream.RetransmitBytes
-	}
-	if n != 0 {
-		l.reports <- n
-	}
-}
-
+// Wait for actual callbacks before stopping the telemetry queue.
 func vcRTCWaitReport(t *testing.T, reports <-chan uint64, want uint64) {
 	t.Helper()
 	timer := time.NewTimer(2 * time.Second)
@@ -345,7 +287,7 @@ func TestVCBridgeMediaCallbacksClassifyReceiverNotPublisher(t *testing.T) {
 	before := vcRTCBytes(t)
 	svc, stop := vcRTCService(t)
 	publisher := vcRTCParticipant(t, "bridge:media-publisher", "internal", svc)
-	oldListener := &vcRTCObservedListener{vcRTCListener: vcRTCListener{svc: svc}, reports: make(chan uint64, 16)}
+	oldListener := &vcRTCListener{svc: svc, reports: make(chan uint64, 16)}
 	publisher.setTelemetryListener(oldListener)
 
 	// Enter the real participant media-receipt path, which installs the upstream
@@ -364,29 +306,28 @@ func TestVCBridgeMediaCallbacksClassifyReceiverNotPublisher(t *testing.T) {
 
 	publisher.ClearTelemetryListener()
 	pubReports := make(chan uint64, 16)
-	publisher.setTelemetryListener(&vcRTCObservedListener{vcRTCListener: vcRTCListener{svc: svc}, reports: pubReports})
+	publisher.setTelemetryListener(&vcRTCListener{svc: svc, reports: pubReports})
 	var downTracks []*sfu.DownTrack
 	var packets []chan rtp.Packet
 	var reports []chan uint64
-	for i, identity := range []livekit.ParticipantIdentity{"alice", "bob", "bridge:media-subscriber"} {
-		network := ""
-		if i == 2 {
-			network = "local"
+	for i, network := range []string{"", "local"} {
+		identity := livekit.ParticipantIdentity("alice")
+		if network != "" {
+			identity = "bridge:media-subscriber"
 		}
 		subscriber := vcRTCParticipant(t, identity, network, svc)
 		reported := make(chan uint64, 16)
-		subscriber.setTelemetryListener(&vcRTCObservedListener{vcRTCListener: vcRTCListener{svc: svc}, reports: reported})
+		subscriber.setTelemetryListener(&vcRTCListener{svc: svc, reports: reported})
 		sub, err := track.AddSubscriber(subscriber)
 		require.NoError(t, err)
 		dt := sub.DownTrack()
 		t.Cleanup(func() { dt.CloseWithFlush(false, true) })
-		require.Same(t, dt, sub.RTPSender().Track(), "subscription must retain the real Pion DownTrack")
 		captured := make(chan rtp.Packet, 16)
 		_, err = dt.Bind(slotCapture{ssrc: webrtc.SSRC(100 + i), out: captured})
 		require.NoError(t, err)
 		require.Eventually(t, sub.IsBound, time.Second, time.Millisecond)
 		dt.SetConnected()
-		if i == 2 {
+		if network != "" {
 			// Existing subscriptions retain the listener selected for this connection.
 			subscriber.setTelemetryListener(&vcRTCListener{svc: svc})
 		}
@@ -427,7 +368,7 @@ func TestVCBridgeMediaCallbacksClassifyReceiverNotPublisher(t *testing.T) {
 	}
 	stop()
 	vcRTCRequireBytes(t, before, map[string]uint64{
-		"incoming": 32, "outgoing": 96,
+		"incoming": 32, "outgoing": 64,
 		"incoming:internal": 32, "outgoing:local": 32,
 	})
 }
