@@ -12,9 +12,12 @@ info:
     LiveKit JWT не заменяет API JWT. Доступ к recording/transcript/report/progress
     не расширяется новыми cookie; прежняя vks_session относится только к progress.
     Гостевой пропуск ограничен одной встречей и не даёт прав организатора.
-    Единый вход не принимает роль; API подтверждает допуск, а Origin SFU управляет
-    правами, руками и участием через надёжный DataChannel vks.control.request.v1 /
-    vks.control.state.v1. HTTP-операций для этого состояния и аудиоразрешений нет.
+    Единый вход не принимает роль; API подтверждает допуск, а Root конкретной встречи управляет
+    правами, руками и участием через надёжный DataChannel vks.control.request.v2 /
+    vks.control.state.v2. Версия только в topic, без ACK, request_id, epoch,
+    revision или pending в JSON; после sync идут дельты. Между SFU — отдельный
+    надёжный упорядоченный Protobuf DataChannel работающего Bridge, не NATS.
+    HTTP-операций для этого состояния и аудиоразрешений нет.
     Время UTC, таймкоды в миллисекундах от начала встречи. Независимые состояния
     не сворачиваются в один статус. Результаты media, ASR и AI доступны независимо.
     Только API владеет PostgreSQL и миграциями: импортирует JSON-результаты из RustFS
@@ -601,7 +604,7 @@ paths:
         На границе анонимных 24 часов от created_at — 409 invalid_state до Placement;
         запуск не продлевает сессию, три часа эфира считаются только от started_at.
         При cookie обязателен Origin, при прежнем CLI Bearer — нет.
-        API выбирает Origin с проверкой свежести Node Agent и ёмкости; если подходящей
+        API выбирает Root из пула MR с проверкой свежести Node Agent, эпохи SFU и ёмкости; если подходящей
         ноды нет, 503 и состояние остаётся scheduled. Запуск записи подтверждается отдельно
         рекордером, а не фактом HTTP-ответа.
       responses:
@@ -637,8 +640,9 @@ paths:
         При cookie обязателен Origin, для прежнего CLI Bearer — нет.
         Остановка рекордера запускает finalizing; ответ не означает готовность записи,
         транскрипта или отчёта. Времена начала и окончания устанавливает сервер.
-        Новые join и admission запрещены сразу после commit. API надёжно повторяет
-        roomctl.<node_id>.lifecycle для всех узлов участия и Origin до ответа ok.
+        Новые join и resume запрещены сразу после commit. API отменяет попытки и
+        повторяет закрытый POST /vks/rtc/end для всех MR участия и Root до
+        подтверждения локального отзыва; поздние upstream также закрываются.
         SFU закрывает новые управляющие операции и публикацию всех, включая
         ведущего, но не разрывает существующие подключения и прослушивание.
         Автоматическое завершение имеет ту же семантику.
@@ -684,7 +688,7 @@ paths:
       - $ref: '#/components/parameters/MeetingId'
     post:
       operationId: joinMeeting
-      summary: Выдать короткоживущий JWT и адрес выбранного SFU
+      summary: Выдать кандидат сессии, JWT и публичный signaling URL API
       security:
         - bearerAuth: []
         - accountSession: []
@@ -698,38 +702,35 @@ paths:
       parameters:
         - $ref: '#/components/parameters/CookieOrigin'
       description: >-
-        Только непросроченная live, с той же областью доступа, что у get.
-        Владелец получает is_host только при совпадении типа и sub; cookie
-        не повышает JWT-гостя. При cookie обязателен Origin, при CLI Bearer — нет.
-        Анонимный срок 3 часа проверяется до Placement; при истечении — 409 invalid_state.
-        Тело строго {}; null, role, user_id
-        и переданные клиентом права отклоняются с 400 invalid_request.
-        Участник получает один короткоживущий LiveKit JWT выбранного Origin или
-        подтверждённого прямого Edge. Это не персональный пропуск REST.
-        Для всех, включая владельца, начальные grants: canPublish=false,
-        canSubscribe=true, canPublishData=false, canUpdateOwnMetadata=false.
-        Подписанный attributes.vks_join_id обозначает текущий вход, но не даёт прав.
-        SFU проверяет текущий допуск через roomctl.api.admit.<node_id>, после чего
-        Origin определяет доступность источников без повторного join.
-        Каждый успешный join сохраняет последнюю ноду, новый идентификатор входа,
-        монотонное поколение и проверенный is_host; результат выдаётся только после commit.
-        Ошибка маршрута или SQL не меняет прежний вход.
-        SQL не хранит персональные права, руки, SID и присутствие. Пока Origin room
-        существует, ручной join сохраняет явные запреты, сбрасывает разрешения к default
-        и опускает руку; SDK resume сохраняет состояние. Удаление Origin room
-        или перезапуск Origin удаляет всё временное состояние без восстановления из SQL.
-        Права действуют до изменения или конца сессии, без срока и продлений.
-        После допуска прослушивание доступно без дополнительных аудиоразрешений.
-        Используется собственная сборка обеих SFU: ответ всегда содержит audio_mode=native,
-        пять стабильных Opus-слотов доступны в основной комнате через одно клиентское
-        соединение. Внешнего Audio, второй комнаты и переключателя режима нет.
-        Перед каждой выдачей проверяются возраст KV nodes (<10 с по времени KV), online,
-        sfu_healthy, известная достаточная ёмкость и непросроченная готовность всей цепочки.
-        При отсутствии маршрута 503 no_capacity, не выдавать JWT на неподходящую ноду.
-        Ответ содержит Cache-Control: no-store; токены не журналируются.
-        Срок токена подключения — одна минута; выдача защищает вход от завершения
-        по пустоте в течение этой минуты, но не означает присутствие и не обходит
-        анонимный предел эфира. Имя берётся из проверенного профиля, не из тела join.
+        Только непросроченная live с проверенным доступом и Origin для cookie.
+        Тело строго {}; клиент не выбирает MR, identity, роль или grants.
+        Ответ содержит публичный API ws_url=/signal/{node_id}, а не внутренний SFU.
+        Один минутный LiveKit JWT содержит vks_session_id, vks_root_id и для дочернего
+        MR vks_bridge_session=command_id:bridge_instance_id. Для всех на входе
+        canPublish=false, canSubscribe=true, canPublishData=false,
+        canUpdateOwnMetadata=false. Обновление JWT сохраняет эти ограничения.
+        vks_root_started_at — подписанная lossless десятичная строка Unix-времени
+        Root из route.root_started_at; обязательна также в обоих Bridge JWT.
+        Root перед Room.Join сравнивает её со своим действительным process start,
+        поэтому старые токены отвергаются до обновления кеша Agent после restart.
+        SQL фиксирует кандидата; его выдача не вытесняет работающий транспорт.
+        Первый signaling Upgrade атомарно захватывает назначение для пары
+        meeting_id/user_id, проверяет лимит 512 и точечно закрывает прежнюю
+        session/SID с подтверждением очистки Root до нового upstream.
+        Validate не создаёт и не заменяет сессию. JoinResponse привязывает SID;
+        только RTC ACTIVE создаёт присутствие. SFU не вызывает API или NATS.
+        Resume сохраняет session/MR/pair/SID; полный reconnect в той же сессии
+        допускается после закрытия старого SID. Старые или отозванные JWT
+        отклоняются до upstream. Ошибка проверки не вытесняет текущую сессию.
+        Права, руки и присутствие живут в Root room, не SQL. Ручная замена
+        сбрасывает руку и временные разрешения; явные запреты сохраняются до
+        уничтожения комнаты. SDK recovery сохраняет решения той же сессии.
+        Потеря Bridge требует нового входа и новой пары; Root не мигрирует автоматически.
+        Маршрут требует свежего (<10s) здорового ресурса, достаточного uplink и
+        подтверждённой пары Bridge; иначе 503 no_capacity. Имя берётся из профиля.
+        audio_mode=native: пять персональных Opus-слотов в основной комнате,
+        без второй комнаты или отдельного аудио-JWT. Cache-Control: no-store;
+        токены, query и внутренние адреса не журналируются.
       requestBody:
         required: true
         content:
@@ -835,6 +836,91 @@ paths:
             $ref: ../../../contracts/schemas/progress.schema.json
         default:
           $ref: '#/components/responses/Error'
+  /signal/{mr}/rtc:
+    servers: [{url: /}]
+    parameters:
+      - name: mr
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[A-Za-z0-9_-]{1,128}$'}
+    get:
+      operationId: connectSignalLegacy
+      security: []
+      summary: Открыть WebSocket LiveKit SDK
+      description: Публичный SDK signaling через API. MR выбирается только из доверенного реестра. JWT, срок, назначение, Bridge pair и состояние встречи проверяются до upstream. Внешний /signal/{mr} удаляется; SDK query, join_request, reconnect и SID сохраняются. Refresh проверяется против текущей сессии; redirect/roomMoved не меняют MR. Аудио/видео идут напрямую WebRTC/TURN. Не журналировать URL/query/JWT.
+      responses:
+        '101':
+          description: WebSocket signaling; текстовые и бинарные кадры, ping/pong и закрытие
+        '401':
+          description: Недействительный или устаревший токен
+        '403':
+          description: Назначение, Origin или состояние сессии не допускают подключение
+        '503':
+          description: Проверка маршрута или административная очистка недоступна
+  /signal/{mr}/rtc/v1:
+    servers: [{url: /}]
+    parameters:
+      - name: mr
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[A-Za-z0-9_-]{1,128}$'}
+    get:
+      operationId: connectSignalV1
+      security: []
+      summary: Открыть WebSocket LiveKit SDK
+      description: Публичный SDK signaling через API. MR выбирается только из доверенного реестра. JWT, срок, назначение, Bridge pair и состояние встречи проверяются до upstream. Внешний /signal/{mr} удаляется; SDK query, join_request, reconnect и SID сохраняются. Refresh проверяется против текущей сессии; redirect/roomMoved не меняют MR. Аудио/видео идут напрямую WebRTC/TURN. Не журналировать URL/query/JWT.
+      responses:
+        '101':
+          description: WebSocket signaling; текстовые и бинарные кадры, ping/pong и закрытие
+        '401':
+          description: Недействительный или устаревший токен
+        '403':
+          description: Назначение, Origin или состояние сессии не допускают подключение
+        '503':
+          description: Проверка маршрута или административная очистка недоступна
+  /signal/{mr}/rtc/validate:
+    servers: [{url: /}]
+    parameters:
+      - name: mr
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[A-Za-z0-9_-]{1,128}$'}
+    get:
+      operationId: validateSignalLegacy
+      security: []
+      summary: Проверить JWT без захвата сессии
+      description: Публичный SDK signaling через API. MR выбирается только из доверенного реестра. JWT, срок, назначение, Bridge pair и состояние встречи проверяются до upstream. Внешний /signal/{mr} удаляется; SDK query, join_request, reconnect и SID сохраняются. Refresh проверяется против текущей сессии; redirect/roomMoved не меняют MR. Аудио/видео идут напрямую WebRTC/TURN. Не журналировать URL/query/JWT.
+      responses:
+        '200':
+          description: Проверка upstream без создания сессии
+        '401':
+          description: Недействительный или устаревший токен
+        '403':
+          description: Назначение, Origin или состояние сессии не допускают подключение
+        '503':
+          description: Проверка маршрута или административная очистка недоступна
+  /signal/{mr}/rtc/v1/validate:
+    servers: [{url: /}]
+    parameters:
+      - name: mr
+        in: path
+        required: true
+        schema: {type: string, pattern: '^[A-Za-z0-9_-]{1,128}$'}
+    get:
+      operationId: validateSignalV1
+      security: []
+      summary: Проверить JWT без захвата сессии
+      description: Публичный SDK signaling через API. MR выбирается только из доверенного реестра. JWT, срок, назначение, Bridge pair и состояние встречи проверяются до upstream. Внешний /signal/{mr} удаляется; SDK query, join_request, reconnect и SID сохраняются. Refresh проверяется против текущей сессии; redirect/roomMoved не меняют MR. Аудио/видео идут напрямую WebRTC/TURN. Не журналировать URL/query/JWT.
+      responses:
+        '200':
+          description: Проверка upstream без создания сессии
+        '401':
+          description: Недействительный или устаревший токен
+        '403':
+          description: Назначение, Origin или состояние сессии не допускают подключение
+        '503':
+          description: Проверка маршрута или административная очистка недоступна
+
 components:
   securitySchemes:
     bearerAuth:

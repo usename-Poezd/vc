@@ -1,0 +1,57 @@
+--- a/pkg/rtc/subscribedtrack.go
++++ b/pkg/rtc/subscribedtrack.go
+@@ -153,2 +153,3 @@
+ 		SubID:              params.Subscriber.ID(),
++		RelayVP9Layers:     isBridgeIdentity(string(params.Subscriber.Identity())),
+ 		StreamID:           streamID,
+--- a/pkg/sfu/downtrack.go
++++ b/pkg/sfu/downtrack.go
+@@ -250,2 +250,3 @@
+ 	SubID                          livekit.ParticipantID
++	RelayVP9Layers                 bool
+ 	StreamID                       string
+@@ -446,3 +447,4 @@
+ 		d.rtpStats,
+ 	)
++	d.forwarder.relayVP9Layers = params.RelayVP9Layers
+ 
+--- a/pkg/sfu/forwarder.go
++++ b/pkg/sfu/forwarder.go
+@@ -275,2 +275,3 @@
+ 	isDDAvailable            bool
++	relayVP9Layers           bool
+ 
+@@ -453,7 +454,10 @@
+ 		if f.isDDAvailable {
++			var selector *videolayerselector.DependencyDescriptor
+ 			if f.vls != nil {
+-				f.vls = videolayerselector.NewDependencyDescriptorFromOther(f.vls)
++				selector = videolayerselector.NewDependencyDescriptorFromOther(f.vls)
+ 			} else {
+-				f.vls = videolayerselector.NewDependencyDescriptor(f.logger)
++				selector = videolayerselector.NewDependencyDescriptor(f.logger)
+ 			}
++			selector.IncludeLowerTargets = f.relayVP9Layers
++			f.vls = selector
+ 		} else {
+--- a/pkg/sfu/videolayerselector/dependencydescriptor.go
++++ b/pkg/sfu/videolayerselector/dependencydescriptor.go
+@@ -34,2 +34,4 @@
+ 
++	IncludeLowerTargets bool
++
+ 	decisions *SelectorDecisionCache
+@@ -216,5 +218,11 @@
+ 		if frameResult.TargetValid {
+-			highestDecodeTarget = dt.DependencyDescriptorDecodeTarget
++			if highestDecodeTarget.Target < 0 {
++				highestDecodeTarget = dt.DependencyDescriptorDecodeTarget
++			}
++			// L3T3_KEY shares key frames, not deltas. A relay needs the union
++			// of active targets, without switching the marker to a lower layer.
+ 			dti = frameResult.DTI
+-			break
++			if !d.IncludeLowerTargets || dti != dede.DecodeTargetNotPresent {
++				break
++			}
+ 		}

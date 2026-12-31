@@ -18,7 +18,7 @@ func (r *Router) applyNode(pool map[string]nodeRecord, revisions map[string]uint
 	}
 
 	id := key[len("nodes."):]
-	if !identifier.Valid(id) || r.roles[id] == "" || entry.Revision() <= revisions[id] {
+	if !identifier.Valid(id) || r.resources[id].ID == "" || entry.Revision() <= revisions[id] {
 		return
 	}
 
@@ -28,7 +28,7 @@ func (r *Router) applyNode(pool map[string]nodeRecord, revisions map[string]uint
 		return
 	}
 
-	n, err := parseSnapshot(entry.Value(), id, r.roles[id])
+	n, err := parseSnapshot(entry.Value(), id)
 	if err != nil {
 		return
 	}

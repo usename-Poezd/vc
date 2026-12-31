@@ -17,6 +17,42 @@ livekit_room_total{node_id="LK_A"} 0
 livekit_participant_total{node_id="LK_A"} 0
 `
 
+func TestSFUProcessIdentityComesFromMetricsNotAgentLifetime(t *testing.T) {
+	text := idleMetrics + "# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 1798000000.125\n"
+	first, err := parseMetrics(strings.NewReader(text))
+	if err != nil || first.startedAt == nil || *first.startedAt != 1798000000.125 {
+		t.Fatalf("SFU start timestamp not captured: %v", err)
+	}
+	// Повторное создание парсера (в том числе после рестарта Agent) не меняет SFU.
+	second, err := parseMetrics(strings.NewReader(text))
+	if err != nil || !sameProcess(first.startedAt, second.startedAt) {
+		t.Fatal("agent lifetime changed process identity")
+	}
+	restarted, err := parseMetrics(strings.NewReader(strings.Replace(text, "1798000000.125", "1798000001.25", 1)))
+	if err != nil || sameProcess(first.startedAt, restarted.startedAt) {
+		t.Fatal("SFU restart did not change process identity")
+	}
+	unknown, err := parseMetrics(strings.NewReader(idleMetrics))
+	if err != nil || unknown.startedAt != nil || sameProcess(first.startedAt, unknown.startedAt) {
+		t.Fatal("absent process metric must leave process identity unknown")
+	}
+}
+
+func TestSFUProcessMetricRejectsMalformedOrAmbiguousIdentity(t *testing.T) {
+	for _, exposition := range []string{
+		"# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds 0\n",
+		"# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds -1\n",
+		"# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds NaN\n",
+		"# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds +Inf\n",
+		"# TYPE process_start_time_seconds counter\nprocess_start_time_seconds 1798000000\n",
+		"# TYPE process_start_time_seconds gauge\nprocess_start_time_seconds{instance=\"a\"} 1798000000\nprocess_start_time_seconds{instance=\"b\"} 1798000000\n",
+	} {
+		if _, err := parseMetrics(strings.NewReader(idleMetrics + exposition)); err == nil {
+			t.Fatal("invalid SFU process identity accepted")
+		}
+	}
+}
+
 func TestIdleLiveKitBeforeFirstStreamProvidesZeroRate(t *testing.T) {
 	m, err := parseMetrics(strings.NewReader(idleMetrics))
 	if err != nil {

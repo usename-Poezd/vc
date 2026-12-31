@@ -34,8 +34,8 @@ func (h *accountsPostgres) admission(client *http.Client, s *httptest.Server, cr
 	if storedName != name || storedHost != host {
 		h.t.Fatal("join persisted the wrong name or host role")
 	}
-	a, err := readAdmission(h.ctx, h.runtime, map[string]string{"origin": "origin", "edge": "edge"}, admissionRequest{Version: 1, MeetingID: id, UserID: user, NodeID: "edge", JoinID: joinID})
-	if err != nil || a.IsHost != host || a.DisplayName != name {
+	a, err := checkMediaSession(h.ctx, h.runtime, SessionRequest{MeetingID: id, UserID: user, NodeID: "edge", RootID: "origin", RootStartedAt: 1, BridgeSession: "command:instance", SessionID: joinID})
+	if err != nil || a.Identity.IsHost != host || a.Identity.Name != name {
 		h.t.Fatal("real admission disagrees with the committed browser role")
 	}
 }

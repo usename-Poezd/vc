@@ -18,20 +18,35 @@ const (
 	startupTimeout = 20 * time.Second
 )
 
-type relay func(context.Context, string, string, string, string, func()) error
+type relay func(context.Context, string, string, string, string, string, func(<-chan struct{})) error
 
 type session struct {
 	identity
-	operation, parent string
-	state             string
-	cancel            context.CancelFunc
-	done              chan struct{}
-	forget            time.Time
+	operation, parent, rootEpoch string
+	state                        string
+	cancel                       context.CancelFunc
+	done                         chan struct{}
+	work, live                   <-chan struct{}
+	forget                       time.Time
 }
 
 type event struct {
 	s     *session
 	ready bool
+	live  <-chan struct{}
+}
+
+func closed(done <-chan struct{}) bool {
+	select {
+	case <-done:
+		return true
+	default:
+		return false
+	}
+}
+
+func (s *session) alive() bool {
+	return s.live != nil && !closed(s.live) && !closed(s.work)
 }
 
 // Только цикл run изменяет карту сессий и публикует статусы. Для пары
@@ -45,8 +60,12 @@ type controller struct {
 }
 
 func (b *controller) snapshot(s *session, now time.Time) status {
-	msg := status{identity: s.identity, Instance: b.instance, State: s.state, Observed: now.UTC()}
-	switch s.state {
+	state := s.state
+	if state == "ready" && !s.alive() {
+		state = "failed"
+	}
+	msg := status{identity: s.identity, Instance: b.instance, State: state, Observed: now.UTC()}
+	switch state {
 	case "ready":
 		until := msg.Observed.Add(lease)
 		msg.Until = &until
@@ -67,7 +86,7 @@ func (b *controller) report(s *session, now time.Time) {
 // по такой проверке или подтвердить ещё не поднятую трансляцию.
 func (b *controller) probe(c command, now time.Time) (status, bool) {
 	s := b.sessions[c.Meeting]
-	if s == nil || s.state != "ready" || c.Operation != "start" || s.identity != c.identity || s.parent != c.Parent {
+	if s == nil || s.state != "ready" || !s.alive() || c.Operation != "start" || s.identity != c.identity || s.parent != c.Parent || s.rootEpoch != c.rootEpoch {
 		return status{}, false
 	}
 	return b.snapshot(s, now), true
@@ -77,7 +96,7 @@ func (b *controller) accept(ctx context.Context, c command, now time.Time) {
 	var previous <-chan struct{}
 	if old := b.sessions[c.Meeting]; old != nil {
 		if old.Generation >= c.Generation || old.ID == c.ID {
-			if old.identity == c.identity && old.operation == c.Operation && old.parent == c.Parent {
+			if old.identity == c.identity && old.operation == c.Operation && old.parent == c.Parent && old.rootEpoch == c.rootEpoch {
 				b.report(old, now)
 			}
 			return
@@ -86,7 +105,7 @@ func (b *controller) accept(ctx context.Context, c command, now time.Time) {
 		previous = old.done
 	}
 	work, cancel := context.WithCancel(ctx)
-	s := &session{identity: c.identity, operation: c.Operation, parent: c.Parent, cancel: cancel, done: make(chan struct{})}
+	s := &session{identity: c.identity, operation: c.Operation, parent: c.Parent, rootEpoch: c.rootEpoch, cancel: cancel, done: make(chan struct{}), work: work.Done()}
 	b.sessions[c.Meeting] = s
 	if c.Operation == "start" {
 		s.state = "starting"
@@ -104,10 +123,10 @@ func (b *controller) accept(ctx context.Context, c command, now time.Time) {
 			timer := time.AfterFunc(min(startupTimeout, time.Until(c.Expires)), cancel)
 			// Ошибки сигналинга могут содержать JWT. Любое завершение
 			// без stop означает утрату готовности, независимо от причины.
-			_ = b.relay(work, c.Upstream.URL, c.Upstream.Token, c.Edge.URL, c.Edge.Token, func() {
-				if timer.Stop() {
+			_ = b.relay(work, c.Upstream.URL, c.Upstream.Token, c.Edge.URL, c.Edge.Token, b.instance, func(live <-chan struct{}) {
+				if live != nil && !closed(live) && timer.Stop() {
 					select {
-					case b.events <- event{s, true}:
+					case b.events <- event{s: s, ready: true, live: live}:
 					case <-work.Done():
 					}
 				}
@@ -115,7 +134,7 @@ func (b *controller) accept(ctx context.Context, c command, now time.Time) {
 			timer.Stop()
 		}
 		select {
-		case b.events <- event{s, false}:
+		case b.events <- event{s: s}:
 		case <-ctx.Done():
 		}
 	}()
@@ -127,7 +146,13 @@ func (b *controller) update(e event, now time.Time) {
 		return
 	}
 	if e.ready {
-		s.state = "ready"
+		s.live = e.live
+		if !s.alive() {
+			s.cancel()
+			s.state = "failed"
+		} else {
+			s.state = "ready"
+		}
 	} else {
 		s.cancel()
 		s.state = "failed"

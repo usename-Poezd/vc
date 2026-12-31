@@ -5,8 +5,10 @@ info:
   version: 2.0.0
   description: >-
     JSON UTF-8. Этап 2 использует KV nodes и room_routes; этап 3 добавляет
-    Core-команды и статусы Go Media Recorder на Origin и двунаправленного Bridge на Edge.
-    Origin SFU owns room-local controls; admitted sessions receive native Opus slots without renewals.
+    Core-команды Recorder на MR с возможностью записи и Bridge каждого MR.
+    Root конкретной встречи владеет управлением комнатой; SFU обмениваются состоянием через надёжный
+    упорядоченный DataChannel работающего Bridge, не через NATS.
+    Допущенные участники получают нативные Opus-слоты без продления.
     Durable-импорт результатов относится к следующим этапам.
     JetStream обеспечивает at-least-once, Core NATS не сохраняет сообщения.
     Subject и идентификаторы payload сверяются потребителем. Межполевые ограничения,
@@ -86,79 +88,11 @@ channels:
     x-transport: core
     x-publisher: bridge-{node_id}
     x-consumer: api
-  roomAdmission:
-    address: roomctl.api.admit.{node_id}
-    parameters:
-      node_id:
-        description: Configured SFU; subject must match payload node_id and reply inbox prefix.
-    messages:
-      admission:
-        $ref: '#/components/messages/RoomAdmissionRequest'
-    x-transport: core
-    x-publisher: audio-{node_id}
-    x-consumer: api
-    x-reply:
-      schema:
-        $ref: schemas/room-control.schema.json#/$defs/admission
-      description: Positive admission JSON or exact ASCII denied; dependency failure never grants admission.
-  roomControl:
-    address: roomctl.{target_node}.from.{source_node}
-    description: >-
-      Authenticated SFU-only envelope owned by SFU implementation. ACL binds source;
-      recipient validates subject against envelope. Origin owns room state; Edge
-      transports sessions and applies projections. Origin pushes changed projections
-      to other participating edges on the same subjects. Periodic reconciliation
-      repairs missed pushes; full reconciliation follows reconnect;
-      room/node liveness is not a permission lease or per-user renewal.
-    parameters:
-      target_node:
-        description: Configured recipient SFU.
-      source_node:
-        description: Configured authenticated sender SFU.
-    x-transport: core
-    x-publisher: audio-{source_node}
-    x-consumer: audio-{target_node}
-  roomOccupancy:
-    address: roomctl.{node_id}.occupancy
-    description: >-
-      Addressed request to local managed human registrations, including pending
-      admission and attached sessions without tracks. Not the projected roster,
-      heartbeat, publisher count or SQL admission history. UTF-8 JSON, at most
-      512 bytes, with no duplicate or additional keys. Only _INBOX.api. replies
-      are accepted. Invalid requests and closing SFUs receive no response;
-      timeout or an unsupported node means unknown, never empty.
-    parameters:
-      node_id:
-        description: Configured target SFU, common.id; current ACL origin-1 and edge-1.
-    messages:
-      occupancy:
-        $ref: '#/components/messages/RoomOccupancyRequest'
-    x-transport: core
-    x-publisher: api
-    x-consumer: audio-{node_id}
-    x-reply:
-      schema:
-        type: string
-        enum: [occupied, empty]
-      description: Exact ASCII occupied or empty, not JSON; no user IDs, SIDs, names or permissions.
-  roomLifecycle:
-    address: roomctl.{node_id}.lifecycle
-    parameters:
-      node_id:
-        description: Configured target SFU.
-    messages:
-      ended:
-        $ref: '#/components/messages/RoomLifecycle'
-    x-transport: core
-    x-publisher: api
-    x-consumer: audio-{node_id}
-    x-reply:
-      description: Exact ASCII ok after terminal ended applied or already absent. End revokes human publication and new controls/admissions, not transports or listening. API retries durable end delivery.
   recorderCommand:
     address: recorder.{node_id}.cmd
     parameters:
       node_id:
-        description: Один токен по common.schema.json#/$defs/id, ID целевого Origin; текущий ACL origin-1
+        description: Один токен по common.schema.json#/$defs/id, ID целевого Origin; текущий ACL mr-1
     messages:
       command:
         $ref: '#/components/messages/RecorderCommand'
@@ -169,7 +103,7 @@ channels:
     address: recorder.{node_id}.status
     parameters:
       node_id:
-        description: Один токен по common.schema.json#/$defs/id, ID отправившего Origin; текущий ACL origin-1
+        description: Один токен по common.schema.json#/$defs/id, ID отправившего Origin; текущий ACL mr-1
     messages:
       status:
         $ref: '#/components/messages/RecorderStatus'
@@ -217,18 +151,6 @@ components:
       x-owner: bridge-{node_id}
       payload:
         $ref: schemas/bridge.schema.json#/$defs/status
-    RoomAdmissionRequest:
-      x-owner: sfu
-      payload:
-        $ref: schemas/room-control.schema.json#/$defs/admission_request
-    RoomOccupancyRequest:
-      x-owner: api
-      payload:
-        $ref: schemas/room-control.schema.json#/$defs/occupancy_request
-    RoomLifecycle:
-      x-owner: api
-      payload:
-        $ref: schemas/room-control.schema.json#/$defs/lifecycle
     RecorderCommand:
       x-owner: api
       payload:
@@ -295,8 +217,8 @@ x-jetstream:
     - MaxDeliver не создаёт DLQ автоматически; авария на последней доставке требует advisory/reconciliation.
     - Общая модель GPU требует суммарной конкурентности AI=1, а не одного consumer на каждый процесс.
 x-recorder:
-  node_id: origin-1
-  instances_per_origin: 1
+  node_id: mr-1
+  instances_per_resource: 1
   command_interval_seconds: 1
   command_freshness_seconds: 10
   status_freshness_seconds: 10
@@ -321,37 +243,60 @@ x-recorder:
 x-room-control:
   schema:
     $ref: schemas/room-control.schema.json
-  authority: actual Origin room instance; state disappears on deletion or Origin restart
-  nats_user: audio-<node_id>
-  inbox_prefix: _INBOX.permissions.<node_id>
-  publish_only: [roomctl.api.admit.<self>, roomctl.<target>.from.<self>]
-  subscribe: [roomctl.<self>.from.*, roomctl.<self>.lifecycle, roomctl.<self>.occupancy, _INBOX.permissions.<self>.>]
-  respond_only: {max: 1, expires: 5s}
+  authority: Real Root room; state is lost when that room is destroyed or Root restarts.
+  nats: none
+  management:
+    authentication: Bearer RESOURCE_CONTROL_TOKEN (at least 32 bytes), private network only
+    body_limit_bytes: 4096
+    inspect:
+      method: POST
+      path: /vks/rtc/inspect
+      request: {$ref: 'schemas/room-control.schema.json#/$defs/inspect_request'}
+      response: {$ref: 'schemas/room-control.schema.json#/$defs/inspect_response'}
+    close:
+      method: POST
+      path: /vks/rtc/close
+      request: {$ref: 'schemas/room-control.schema.json#/$defs/close_request'}
+      response: {$ref: 'schemas/room-control.schema.json#/$defs/management_success'}
+    end:
+      method: POST
+      path: /vks/rtc/end
+      request: {$ref: 'schemas/room-control.schema.json#/$defs/end_request'}
+      response: {$ref: 'schemas/room-control.schema.json#/$defs/management_success'}
+  bridge:
+    label: vks.roomcontrol.v2
+    delivery: reliable-ordered
+    encoding: protobuf
+    max_frame_bytes: 16384
+    max_queued_frames: 128
+    max_buffered_bytes: 1048576
+    snapshot_participants_per_frame: 16
   browser:
-    request_topic: vks.control.request.v1
-    state_topic: vks.control.state.v1
+    request_topic: vks.control.request.v2
+    state_topic: vks.control.state.v2
     sender: vks:control
     delivery: reliable
-    request:
-      $ref: schemas/room-control.schema.json#/$defs/request
-    state:
-      $ref: schemas/room-control.schema.json#/$defs/state
+    max_request_bytes: 4096
+    max_state_bytes: 65536
+    max_participants: 512
+    snapshot_participants_per_frame: 32
+    request: {$ref: 'schemas/room-control.schema.json#/$defs/request'}
+    state: {$ref: 'schemas/room-control.schema.json#/$defs/state'}
   x-rules:
-    - API persists latest admission, verified host and monotonic manual admission generation, not hands, dynamic rights or presence.
-    - API alone requests occupancy on each assigned SFU. Only live local managed human registrations count, even before ACTIVE or without tracks; Bridge, Recorder, audio slots and lobby do not. Closed, cancelled and removed registrations do not count.
-    - Occupancy does not expire rights or end rooms locally. Install migration and ACL, update both SFUs, then deploy API/web; a missing or invalid response is unknown, never evidence of departure.
-    - SFU checks current admission before managed duplicate replacement or new transport admission. Stale join cannot replace newer session.
-    - Origin owns hands, count and rights; Edge participants keep actual Origin room alive even with no local humans.
-    - Browser commands are explicit assignments, authenticated by transport/session and bounded deduplication; client control packets are intercepted, never forwarded.
-    - Everyone receives roster with active user IDs including self, even without tracks. Count equals roster length. Only the host receives participants with SIDs and rights excluding self.
-    - Optional admission.display_name exists only in API responses, never admission requests; it is normalized display metadata from the last successful join, not identity, authority or presence.
-    - Browser participation.display_names is optional, maps common.id keys to common.display_name values, and its own keys must be a subset of the validated active roster. Browser rejects malformed names, service IDs and out-of-roster keys before ACK; standard JSON Schema validates structure but cannot enforce the cross-field subset or count equality.
-    - Equal names are valid for different IDs. Missing names use ID-based labels; names never replace IDs/SIDs in media attribution, DOM keys or permission targets. An empty names map is omitted.
-    - If display_names alone makes a control snapshot exceed 65536 bytes, SFU sends the same complete roster and permissions without names, without mutating its saved snapshot or raising the browser limit.
-    - Rights do not expire on API JWT expiry or NATS failure. Partition keeps last applied rights but blocks new controls/admissions until reconciliation.
-    - Manual join resets hand and temporary true overrides to defaults; explicit false survives only while actual Origin room exists. SDK resume preserves state.
-    - New Origin epoch invalidates old commands and requires full sync. API retries lifecycle end until terminal-ended/absent acknowledgment; ended revokes publication and controls, not transport/listening.
-    - Only microphone, camera and screen are allowed; screen audio and arbitrary client data remain forbidden. Permission never starts capture automatically.
+    - API verifies JWT and current SQL assignment before upstream signaling; issuing a candidate does not displace a current transport. No SFU admission RPC, user generation, Reserve, Reservation or retired SID history.
+    - Signed attributes vks_session_id and vks_root_id bind user and route; child tokens also require vks_bridge_session=command_id:bridge_instance_id. Role, name and defaults come only from verified API claims. Internal attributes are filtered from public ParticipantInfo and preserved by refresh.
+    - Signed vks_root_started_at is a positive finite Unix epoch encoded as lossless decimal string on human and both Bridge JWTs. It comes from route.root_started_at; receiving Root compares its actual process start before Room.Join, including the stale-telemetry restart window. Refresh preserves the claim and public participant/control output omits it.
+    - JoinResponse binds SID; only ACTIVE creates presence, including listeners without tracks. Early sync waits for ACTIVE, Writable and authoritative Joined.
+    - Replacement closes the exact old session/SID and waits for Root cleanup before opening a new upstream. Late Left and commands cannot affect a newer tuple. Resume retains session, MR, pair and SID; full reconnect safely replaces SID in the same logical session.
+    - Bridge UUID greeting precedes the full Root snapshot, including empty. Child atomically assembles it then sends Ready. Each direction has one bounded FIFO; overflow, invalid frames or loss closes that Link, never drops individual transitions. New pairs never inherit queues.
+    - Root serializes Joined, Left, SetHand and SetPermission; effective rights are returned in Joined. No ACK, request_id, revision, SQL/NATS lookup or periodic roster reconciliation in this stream. Link replacement removes only that Link's people and closes its child transports, including pre-ACTIVE.
+    - Manual new session resets hand and temporary allows to defaults; explicit guest denials remain until Root room destruction. SDK recovery of the same session preserves hand and decisions. No auto Root migration or reconstruction of lost dynamic state.
+    - Browser state is snapshot, participant_joined, participant_left, hand_changed, permissions_changed, error or room_ended. Only hosts see other participants' SID and rights. Session IDs, internal route claims and credentials never enter browser control JSON.
+    - Browser snapshots use parts of at most 32 people, Bridge snapshots at most 16. Browser builds at most 512 people atomically; more=true only on nonfinal parts. If names make a browser frame exceed 65536 bytes, omit names before chunking; never truncate saved state. Slow recipients cannot block the room.
+    - End fences late entry/resume and revokes publication for every role while preserving listening. API retries SQL lifecycle deliveries per assigned MR; one Root response does not confirm child application. Unknown administrative outcome blocks conflicting replacement and empty-room confirmation.
+    - Inspect pending has empty sid even before room allocation (exists=false). Connecting, active and closing reference an exact SID; closing counts until native shutdown. Waiting only for a Root Left echo after shutdown does not count as physical occupancy.
+    - API polls local transports every 5s after a join attempt; 180s continuously confirmed empty is required. Unknown response or observation gap over 10s resets the interval. SQL entry_version and join_until fence concurrent joins and expiry; pending API attempts also count.
+    - LiveKit has no broker connection, credentials, subscriptions or publications. Established control Links keep working without NATS. API, Bridge, Node Agent and Recorder retain only their own broker permissions.
 x-audio:
   implementation: native-livekit
   slots: ['slot:0', 'slot:1', 'slot:2', 'slot:3', 'slot:4']
@@ -421,4 +366,7 @@ x-kv:
     write_policy: create-or-compare-and-set-kv-revision
 x-inbox:
   prefix: _INBOX.{role}
-  description: Separate role inboxes remain unchanged. SFU uses _INBOX.permissions.<node_id> for admission and SFU reconciliation replies; API uses _INBOX.api for lifecycle acknowledgments. ACL binds admission requests, inter-node source and recipient, and API-only lifecycle to exact configured nodes. allow_responses gives one reply within 5s without general inbox publish permission.
+  description: >-
+    API, Bridge, Node Agent and Recorder have separate inbox prefixes and scoped ACL.
+    Bridge allow_responses permits one readiness response for 5s without wildcard
+    inbox publishing. LiveKit has no NATS identity, inbox or room-control subjects.

@@ -144,15 +144,16 @@ func (h *handler) changeState(action string) operation {
 				return invalidState
 			}
 
-			var origin string
+			var root, recorder string
 			if action == "start" {
-				origin, err = h.placement.Start(r.Context(), m.ID)
+				root, err = h.placement.Start(r.Context(), m.ID)
 				if err != nil {
 					return noCapacity
 				}
+				recorder = h.placement.RecorderNode(root)
 			}
 
-			updated, err := updateMeetingState(r.Context(), tx, m.ID, next, origin)
+			updated, err := updateMeetingState(r.Context(), tx, m.ID, next, root, recorder)
 			if action == "start" && errors.Is(err, pgx.ErrNoRows) {
 				return invalidState
 			}

@@ -41,7 +41,7 @@ func decode(data []byte, target any, required ...string) error {
 
 func nullableMetric(key string) bool {
 	switch key {
-	case "uplink_used_mbps", "uplink_avail_mbps", "active_rooms", "active_participants", "published_tracks", "packet_loss_percent", "cpu_percent":
+	case "sfu_started_at", "uplink_used_mbps", "uplink_avail_mbps", "active_rooms", "active_participants", "published_tracks", "packet_loss_percent", "cpu_percent":
 		return true
 	}
 

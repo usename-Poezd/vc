@@ -128,7 +128,12 @@ export class Call {
           this.stage.update(this.room, roster, names);
         }
         onChange();
-      }, onControlError,
+      }, error => {
+        if (this.closed) return;
+        if (error.code === 'invalid_stream') {
+          void this.disconnect().then(onDisconnect, onDisconnect);
+        } else onControlError(error);
+      },
     );
     this.room.on(RoomEvent.DataReceived, (payload, participant, kind, topic, _encryption, participantIdentity) => {
       // SFU-authored packets carry an authenticated identity but no remote peer.
@@ -161,7 +166,10 @@ export class Call {
     this.room.on(RoomEvent.ConnectionStateChanged, onChange);
     this.room.on(RoomEvent.TrackSubscriptionFailed, () => onError('Не удалось получить дорожку участника.'));
     this.room.on(RoomEvent.Disconnected, () => {
-      if (!this.closed) onDisconnect();
+      if (!this.closed) {
+        this.control.interrupted();
+        onDisconnect();
+      }
     });
   }
 
@@ -196,6 +204,7 @@ export class Call {
   async connect(url: string, token: string) {
     // ICE-серверы приходят от SFU, без внешнего списка STUN на клиенте.
     await this.room.connect(url, token, { autoSubscribe: false });
+    if (this.closed) return;
     this.permissionsChanged();
     this.control.sync();
   }

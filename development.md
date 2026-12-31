@@ -14,10 +14,10 @@
 
 | Каталог | Точка входа и рекомендуемые части | Ответственность и зависимости |
 |---|---|---|
-| [services/web/](services/web/README.md) | `src/`, `public/`, `nginx.conf`, `package-lock.json` | [Браузерный клиент](web.md) на TypeScript и LiveKit JS SDK. REST через nginx, WebRTC напрямую с SFU. Нет доступа к NATS, SQL и S3. |
-| [services/api/](services/api/README.md) | `cmd/api/`, `internal/meetings/`, `internal/routing/`, `internal/tokens/`, `internal/identifier/`, `contracts/`, `migrations/`, `adopt.sql` | Авторизация, долговечные встречи, выбор SFU, маршруты, команды мостам, JWT, последнее admission и доставка lifecycle end. Без динамических рук/прав/присутствия. PostgreSQL и NATS. Позже — импорт S3, поиск и WebSocket. |
+| [services/web/](services/web/README.md) | `src/`, `public/`, `nginx.conf`, `package-lock.json` | [Браузерный клиент](web.md) на TypeScript и LiveKit JS SDK. REST и signaling через nginx/API, WebRTC напрямую с SFU. Нет доступа к NATS, SQL и S3. |
+| [services/api/](services/api/README.md) | `cmd/api/`, `internal/meetings/`, `internal/routing/`, `internal/tokens/`, `internal/identifier/`, `contracts/`, `migrations/`, `adopt.sql` | Авторизация, долговечные встречи, выбор SFU, маршруты, команды мостам, JWT, SQL кандидат/текущая сессия, signaling proxy и закрытая RTC end delivery. Без динамических рук/прав/присутствия. PostgreSQL и NATS. Позже — импорт S3, поиск и WebSocket. |
 | [services/node-agent/](services/node-agent/README.md) | `cmd/node-agent/`, `internal/agent/` | Наблюдение за своим хостом и SFU, heartbeat и `draining`. NATS и локальный LiveKit; без SQL и S3. |
-| [services/livekit/](services/livekit/) | `livekit-go.sh`, `livekit.patch`, `rtc/`, `service/`, `sfu/`, `top5/` | [Сборка SFU с персональным звуком и живыми правами источников](livekit_top5.md). Origin-authoritative room state, admission и DataChannel; контроль epoch/SID/входа/ревизии без leases и переподключения. Временная копия upstream-модуля и собственный селектор в `top5/`, без второго дерева исходников LiveKit. |
+| [services/livekit/](services/livekit/) | `livekit-go.sh`, `patches/`, `rtc/`, `service/`, `sfu/`, `audio/`, `roomcontrol/` | [Сборка SFU с персональным звуком и живыми правами источников](livekit_top5.md). Origin владеет состоянием комнаты; локальная регистрация, SID и привязка к живому Bridge отделены от аудиослотов. Надёжный упорядоченный DataChannel передаёт снимок при установлении, затем команды и изменения без ACK и ревизий. Временная копия upstream-модуля, без второго дерева исходников LiveKit. |
 | [services/bridge/](services/bridge/) | `cmd/bridge/`, `internal/control/` для команд и сессий, `internal/media/` для WebRTC и RTP/RTCP | Двунаправленный каскад Origin ↔ Edge без петель и подтверждение готовности. Персональные Top-5 Opus-слоты и reliable `audio.slots` обслуживает SFU, не Bridge. NATS и LiveKit; без SQL, ключей SFU и выбора маршрутов. |
 | [services/recorder/](services/recorder/README.md) | `cmd/recorder/`, `internal/capture/`, `internal/mux/`, `internal/recording/`, `internal/storage/` | Запись только на Origin, завершение загрузок и публикация `meetings.recorded`. LiveKit, S3, NATS; без SQL и ИИ. |
 | `services/media-worker/` | Будущие `cmd/media-worker/`, `internal/` для обработки задания, запуска FFmpeg, S3 и событий | Сборка WebM по манифесту. FFmpeg, S3, NATS; без распознавания речи и SQL. |
@@ -64,8 +64,8 @@ NATS, PostgreSQL, RustFS и Strata/`llama.cpp` — внешние компоне
 - Не подменять свежий результат запоздавшей ревизией; отчёт связывать с конкретной ревизией транскрипта. Ветки записи, транскрипции и анализа независимы: ошибка ИИ не удаляет готовое видео.
 - KV использовать для состояния нод и маршрутов, JetStream — для долговечных событий. Core NATS-команды, подтверждения и прогресс могут потеряться: готовность моста нельзя выводить из heartbeat агента или факта отправки команды. Конкретные правила подтверждения и повторов — в контрактах.
 - Вход единый: `join {}`, defaults — три boolean `microphone/camera/screen`, все запрещены без объекта. Пока фактическая комната Origin жива, у гостя явный запрет переживает ручной вход, разрешение на следующем входе заменяется default; SDK-восстановление не сбрасывает права и руку. Руки доступны всем, чужие права и управление — только владельцу.
-- Динамические права, руки, присутствие и число людей принадлежат фактической комнате Origin, сбрасываются при её удалении/restart. Браузер управляет ими через reliable DataChannel, SFU согласуются через адресный `roomctl.<target>.from.<source>`. Нет периодического REST-опроса, rights leases и renewals. Разрешение не включает устройство автоматически.
-- Допущенная управляемая сессия получает пять персональных Top-5 слотов без `/audio` и grant. Браузер использует `autoSubscribe=false`, подписывается на видео и слоты без своего голоса; reliable карта приходит при изменении и каждые 2 с. API нужен для admission и долговечного lifecycle; API/NATS-сбой не истекает уже применённые права. Не подменять реальные замеры HTTP-успехом.
+- Динамические права, руки, присутствие и число людей принадлежат фактической комнате Origin, сбрасываются при её удалении/restart. Браузер использует reliable `vks.control.request.v2` / `vks.control.state.v2`: sync, затем дельты без ACK, ID запросов и номеров состояния. SFU обмениваются Protobuf через отдельный надёжный упорядоченный `vks.roomcontrol.v2` работающего Bridge, без NATS fallback или периодической сверки. Потеря пары отключает её управляемых людей на Edge; новая пара требует свежего API join с подписанным `vks_bridge_session`. NATS-сбой блокирует новый допуск, но не команды живой пары. Разрешение не включает устройство автоматически.
+- Допущенная управляемая сессия получает пять персональных Top-5 слотов без `/audio` и grant. Браузер использует `autoSubscribe=false`, подписывается на видео и слоты без своего голоса; reliable карта приходит при изменении и каждые 2 с. API проверяет signaling и доставляет долговечный lifecycle через закрытый HTTP; API/NATS-сбой не истекает уже применённые права. Не подменять реальные замеры HTTP-успехом.
 
 ## Ошибки и остановка будущих сервисов
 
@@ -88,7 +88,7 @@ NATS, PostgreSQL, RustFS и Strata/`llama.cpp` — внешние компоне
 
 Для сборки Bridge используйте Dockerfile или `cd services/bridge && ./sdk-go.sh build ./cmd/bridge` (нужен Git). Обычный `go build` с исходным `server-sdk-go` не объявляет слои SVC и расширение Dependency Descriptor. [Скрипт](services/bridge/sdk-go.sh) применяет [патч](services/bridge/livekit.patch) только к временной копии закреплённого клиентского SDK. Кэш Go, LiveKit Server и SDK Recorder не меняются.
 
-При восстановлении в непустой комнате Bridge ограничивает количество ещё не согласованных публикаций отдельно для каждого направления. Не путайте патч SDK Bridge с [патчем сервера](services/livekit/livekit.patch): они обновляются независимо.
+При восстановлении в непустой комнате Bridge ограничивает количество ещё не согласованных публикаций отдельно для каждого направления. Не путайте патч SDK Bridge с [патчами сервера](services/livekit/patches/): они обновляются независимо.
 
 Веб-клиент: `(cd services/web && npm ci && node --test test/{api,main,room,media,audio,stage}.test.mjs && npm run build)` с Node.js 22+. После изменений медиасессии дополнительно проверьте [звонок двух участников](services/web/README.md#первая-встреча). Проверка TypeScript не доказывает передачу медиа.
 
@@ -97,7 +97,7 @@ NATS, PostgreSQL, RustFS и Strata/`llama.cpp` — внешние компоне
 ```sh
 (cd services/api && go test -race ./cmd/api ./internal/meetings ./internal/tokens ./internal/routing ./internal/recording)
 (cd services/recorder && go test -race ./internal/recording)
-services/livekit/livekit-go.sh test -race ./pkg/top5
+services/livekit/livekit-go.sh test -race ./pkg/audio ./pkg/roomcontrol
 services/livekit/livekit-go.sh test -race ./pkg/rtc -run '^(TestPermission.*|TestRoomJoin|TestResumeUsesFallbackLearnedOnReconnect|TestJoinWatchdogRegistersCloseCleanup|TestJoinedState)$'
 ```
 
@@ -112,3 +112,11 @@ services/livekit/livekit-go.sh test -race ./pkg/rtc -run '^(TestPermission.*|Tes
 - Покрывать наблюдаемое поведение: повторы, устаревшие ревизии, отказ зависимости, неверный ключ объекта, отмену и восстановление после сбоя. Использовать небольшие детерминированные данные, отдельные идентификаторы и очистку; не обращаться к чужим встречам и не запускать полный длительный медиапайплайн ради локальной правки.
 
 Изменение готово, когда реализован весь затронутый сценарий, обновлены непосредственно затронутые потребители и примеры, проверены совместимость и минимальные права, а для SQL — переход данных и восстановление. Новые параметры и пользовательское поведение должны быть описаны в профильном документе. При передаче изменения указывать выполненные проверки и их результат отдельно от ещё не выполненных; наличие схемы или Compose-сервиса не считать проверкой бизнес-логики.
+
+## Вариант B: границы изменений
+
+Root конкретной встречи — единственный владелец динамических прав, рук и активного состава. API хранит кандидат/текущее назначение и состояние попытки, но не второй roster или изменяемые права. Удаление Root room/перезапуск теряет оперативное состояние; оно не восстанавливается из SQL. Маршрут привязан к root_started_at из телеметрии sfu_started_at; неизвестное или изменившееся время запуска Root блокирует назначения и Bridge до явного восстановления маршрута.
+
+SFU не вызывает API и не подключается к NATS. Подписанный vks_root_started_at обязателен в human и обоих Bridge JWT: положительное конечное Unix-время запуска Root, lossless десятичная строка (FormatFloat f,-1). API берёт его из route.root_started_at; принимающий Root SFU перед Room.Join сравнивает со своим действительным process_start_time_seconds, не с кешем Agent. Поэтому перезапуск Root отвергает старые JWT и Bridge даже до следующего heartbeat. Атрибут сохраняется при refresh, не публикуется в ParticipantInfo и не попадает в браузерный control JSON. API проверяет вход до upstream; SFU локально проверяет подписанные vks_session_id, vks_root_id, доверенные роль/defaults и на дочернем MR vks_bridge_session текущей пары command_id:bridge_instance_id. Межсерверный reliable ordered Protobuf DataChannel — vks.roomcontrol.v2. Root отправляет полный снимок, включая пустой, Child отвечает Ready; после ACTIVE идёт Joined с именем, ролью, defaults и точной session/SID. Нет Reserve/Reservation, ACK успешных команд или NATS fallback.
+
+Новые пакеты API: internal/signaling и internal/mediaresource; SQL-сессии находятся в internal/meetings. Внутренние URLs/credentials только из trusted resource registry; Node Agent не публикует role/public_ws_url. Миграция 00010 выполняется после drain, старые миграции не переписываются; [переход и rollback](infrastructure.md#переход-на-единые-права-и-формат-2).

@@ -1,34 +1,25 @@
 package rtc
 
 import (
-	top5 "github.com/livekit/livekit-server/pkg/top5"
+	"github.com/livekit/livekit-server/pkg/roomcontrol"
 	"github.com/livekit/protocol/livekit"
 )
 
-func (s *slotSession) startPermissions() {
-	s.permissionOnce.Do(func() {
-		p := s.owner
-		join := p.ClaimGrants().Attributes["vks_join_id"]
-		if !top5.ValidID(join) || slotService(p) {
-			return
-		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		if p.IsClosed() || p.slots.Load() != s {
-			return
-		}
-		s.permissions = slotBus.Attach(s.meeting, string(p.Identity()), string(p.ID()), func(permissions top5.MediaPermissions) bool {
-			if p.IsClosed() || p.slots.Load() != s {
-				return false
-			}
-			p.SetPermission(publicationPermission(p, permissions))
-			// SetPermission returns false for identical grants, not an application failure.
-			return !p.IsClosed()
-		}, func(snapshot top5.ControlSnapshot) { s.sendControl(snapshot) })
-	})
+func (p *ParticipantImpl) applyControlPermission(session *roomcontrol.LocalSession, allowed roomcontrol.MediaPermissions) bool {
+	if p.IsClosed() || p.controlSession() != session {
+		return false
+	}
+	permission := publicationPermission(p, allowed)
+	p.SetPermission(permission)
+	// A false SetPermission result also means identical grants. Verify the
+	// actual live owner instead of treating that no-op as an application error.
+	if p.IsClosed() || p.controlSession() != session {
+		return false
+	}
+	return p.ClaimGrants().Video.MatchesPermission(permission)
 }
 
-func publicationPermission(p *ParticipantImpl, allowed top5.MediaPermissions) *livekit.ParticipantPermission {
+func publicationPermission(p *ParticipantImpl, allowed roomcontrol.MediaPermissions) *livekit.ParticipantPermission {
 	permission := p.ClaimGrants().Video.ToPermission()
 	permission.CanSubscribe = true
 	permission.CanPublishData = false

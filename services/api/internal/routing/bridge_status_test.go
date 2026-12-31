@@ -9,8 +9,8 @@ import (
 
 func TestBridgeStatusCASFailureAndRestart(t *testing.T) {
 	r, store := newTestRouter()
-	r.nodes["origin-a"] = healthy("origin-a", "origin", 70)
-	r.nodes["edge-a"] = healthy("edge-a", "edge", 0)
+	r.nodes["origin-a"] = healthy("origin-a", 70)
+	r.nodes["edge-a"] = healthy("edge-a", 0)
 
 	v := initialRoute()
 	v.Edges = []edge{readyEdge("edge-a", "origin-a")}
@@ -49,7 +49,7 @@ func TestBridgeStatusCASFailureAndRestart(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	persisted, err := parseRoute(store.data, "meeting", r.roles)
+	persisted, err := parseRoute(store.data, "meeting", r.resources)
 	if err != nil || persisted.Edges[0].State != "starting" || persisted.Edges[0].Instance != otherInstance {
 		t.Fatal("restart not CAS-persisted")
 	}

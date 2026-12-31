@@ -8,6 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"dipl/api/internal/identifier"
+	"dipl/api/internal/routing"
+
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/nats-io/nats.go"
 )
@@ -24,27 +27,39 @@ type eventReader interface {
 // Controller повторяет желаемое SQL-состояние, не сохраняя JWT и команды в KV/JetStream.
 // Потерянные команды и статусы восстанавливаются следующим обменом, в том числе после рестарта API.
 type Controller struct {
-	store  stateStore
-	nc     *nats.Conn
-	js     eventReader
-	roles  map[string]string
-	sign   func(node, meeting, recording string, now time.Time) (string, error)
-	cancel context.CancelFunc
-	subs   []*nats.Subscription
-	wg     sync.WaitGroup
-	once   sync.Once
+	store     stateStore
+	nc        *nats.Conn
+	js        eventReader
+	resources map[string]routing.Resource
+	sign      func(node, meeting, recording string, now time.Time) (string, error)
+	cancel    context.CancelFunc
+	subs      []*nats.Subscription
+	wg        sync.WaitGroup
+	once      sync.Once
 }
 
 // New запускает Core-подписку и независимый секундный цикл согласования.
-func New(parent context.Context, db *pgxpool.Pool, nc *nats.Conn, roles map[string]string,
+func New(parent context.Context, db *pgxpool.Pool, nc *nats.Conn, resources map[string]routing.Resource,
 	sign func(node, meeting, recording string, now time.Time) (string, error)) (*Controller, error) {
+	if db == nil || nc == nil || sign == nil || parent.Err() != nil {
+		return nil, errInvalid
+	}
+	for id, resource := range resources {
+		if !identifier.Valid(id) || resource.ID != id {
+			return nil, errInvalid
+		}
+	}
 	js, err := nc.JetStream()
 	if err != nil {
 		return nil, errors.New("cannot initialize recorder event verification")
 	}
 
 	ctx, cancel := context.WithCancel(parent)
-	c := &Controller{store: sqlStore{db}, nc: nc, js: js, roles: roles, sign: sign, cancel: cancel}
+	copied := make(map[string]routing.Resource, len(resources))
+	for id, resource := range resources {
+		copied[id] = resource
+	}
+	c := &Controller{store: sqlStore{db}, nc: nc, js: js, resources: copied, sign: sign, cancel: cancel}
 	messages := make(chan *nats.Msg, 128)
 	receive := func(msg *nats.Msg) {
 		if len(msg.Data) > maxMessage {
@@ -58,9 +73,9 @@ func New(parent context.Context, db *pgxpool.Pool, nc *nats.Conn, roles map[stri
 		}
 	}
 
-	// У API нет wildcard-права на статусы не настроенных оператором Origin.
-	for node, role := range roles {
-		if role != "origin" {
+	// Подписываемся только на настроенные ресурсы с возможностью записи.
+	for node, resource := range copied {
+		if !resource.Recorder {
 			continue
 		}
 
@@ -99,7 +114,7 @@ func (c *Controller) Close() {
 func makeCommand(d desired, now time.Time, sign func(string, string, string, time.Time) (string, error)) (command, error) {
 	cmd := command{Version: 2, Meeting: d.Meeting, Node: d.Node, Recording: d.Recording,
 		Started: d.Started.UTC().Format(time.RFC3339Nano),
-		Issued: now.UTC().Format(time.RFC3339Nano)}
+		Issued:  now.UTC().Format(time.RFC3339Nano)}
 
 	switch d.Phase {
 	case "live":
@@ -157,7 +172,7 @@ func (c *Controller) send(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if c.roles[d.Node] != "origin" {
+		if !c.resources[d.Node].Recorder {
 			continue
 		}
 
@@ -185,7 +200,7 @@ func (c *Controller) statusLoop(ctx context.Context, messages <-chan *nats.Msg) 
 			return
 		case msg := <-messages:
 			now := time.Now().UTC()
-			update, err := parseStatus(msg.Data, msg.Subject, c.roles, now)
+			update, err := parseStatus(msg.Data, msg.Subject, c.resources, now)
 			if err != nil {
 				continue
 			}

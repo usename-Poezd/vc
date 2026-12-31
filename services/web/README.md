@@ -2,7 +2,7 @@
 
 [Стенд](../../README.md) · [Медиасессия и ограничения](../../web.md) · [Go API](../api/README.md) · [OpenAPI](../api/contracts/openapi.yaml)
 
-Статический клиент на TypeScript и LiveKit JS SDK. В контейнере работает только nginx: он отдаёт интерфейс и передаёт `/v1/` в Go API. Для звонка нужны API, Origin и его агент. В браузере не нужны расширения, учётные записи внешних сервисов или ключи SFU.
+Статический клиент на TypeScript и LiveKit JS SDK. В контейнере работает только nginx: он отдаёт интерфейс и передаёт `/v1/` и `/signal/` в Go API. Для звонка нужны API, Origin и его агент. В браузере не нужны расширения, учётные записи внешних сервисов или ключи SFU.
 
 ## Первая встреча
 
@@ -80,3 +80,5 @@ npm run build
 - [src/media.ts](src/media.ts) и [src/stage.ts](src/stage.ts) — основная видеокомната, захват и плитки участников.
 - [src/audio.ts](src/audio.ts) — нативные слоты основной комнаты и карты говорящих; [src/vad.ts](src/vad.ts), [public/vad-worklet.js](public/vad-worklet.js) — обработка микрофона до Opus. Используется закреплённый LiveKit JS SDK 2.26.3.
 - [nginx.conf](nginx.conf), [Dockerfile](Dockerfile), [Compose](../../compose.web.yaml) — сборка и проксирование.
+
+Signaling SDK проходит публичный API proxy на `/signal/{mr}/rtc` и `/signal/{mr}/rtc/v1` (также `/validate`); ws_url не содержит адрес MR. Validate не заменяет текущую сессию. Ручной join выдаёт кандидата; новый Upgrade сначала точно закрывает прежнюю session/SID и ждёт барьер Root. Нельзя автоматически обходить отказ старым JWT или подключаться прямо к SFU. При отказе повторного входа пользователь возвращается к явному API join; WebRTC и управление установленного звонка остаются на MR.

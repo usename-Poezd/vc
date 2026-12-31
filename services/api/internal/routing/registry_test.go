@@ -81,7 +81,7 @@ func TestWatchReconnectReplacesSnapshotAndInvalidatesReady(t *testing.T) {
 	done := make(chan struct{})
 	go func() { defer close(done); r.watch(initial, events, ready) }()
 
-	n := healthy("origin-a", "origin", 0)
+	n := healthy("origin-a", 0)
 	sendUpdate(t, initial, testEntry{key: "nodes.origin-a", data: marshal(t, n.snapshot), rev: 9, created: testNow})
 
 	// Частичный начальный снимок не должен быть виден до маркера nil.
@@ -123,7 +123,7 @@ func TestWatchReconnectReplacesSnapshotAndInvalidatesReady(t *testing.T) {
 		t.Fatal("replacement Watch blocked")
 	}
 
-	replacement := healthy("origin-b", "origin", 0)
+	replacement := healthy("origin-b", 0)
 	sendUpdate(t, next, testEntry{key: "nodes.origin-b", data: marshal(t, replacement.snapshot), rev: 10, created: testNow})
 	sendUpdate(t, next, nil)
 
@@ -173,7 +173,7 @@ func TestWatchClosureReopensFullSnapshot(t *testing.T) {
 		t.Fatal("replacement Watch blocked")
 	}
 
-	n := healthy("origin-a", "origin", 0)
+	n := healthy("origin-a", 0)
 	sendUpdate(t, next, testEntry{key: "nodes.origin-a", data: marshal(t, n.snapshot), rev: 1, created: testNow})
 	sendUpdate(t, next, nil)
 	sendUpdate(t, next, testEntry{key: "nodes.origin-a", data: marshal(t, n.snapshot), rev: 1, created: testNow})
@@ -191,7 +191,7 @@ func TestWatchClosureReopensFullSnapshot(t *testing.T) {
 
 func TestRegistryRevisionsAndMalformedReplacement(t *testing.T) {
 	r, _ := newTestRouter()
-	n := healthy("origin-a", "origin", 0)
+	n := healthy("origin-a", 0)
 	entry := testEntry{key: "nodes.origin-a", data: marshal(t, n.snapshot), rev: 2, created: testNow}
 	r.applyNode(r.nodes, r.revisions, entry)
 

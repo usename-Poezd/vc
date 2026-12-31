@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"dipl/api/internal/identifier"
+	"dipl/api/internal/routing"
 	"dipl/api/internal/tokens"
 	"github.com/nats-io/nats.go"
 )
@@ -24,42 +25,50 @@ func anonymousMeetings() (bool, error) {
 	}
 }
 
-// LIVEKIT_NODES связывает ID из реестра с ролью и префиксом переменных окружения.
-// Ключи подписи и внутренние адреса Bridge не поступают в реестр Node Agent.
-func nodes() (map[string]string, map[string]tokens.LiveKitKey, map[string]string, error) {
-	roles := make(map[string]string)
+// LIVEKIT_NODES связывает ресурс с префиксом доверенной конфигурации.
+// Адреса и ключи никогда не читаются из телеметрии Node Agent.
+func nodes() (map[string]routing.Resource, map[string]tokens.LiveKitKey, error) {
+	resources := make(map[string]routing.Resource)
 	keys := make(map[string]tokens.LiveKitKey)
-	bridgeURLs := make(map[string]string)
 	used := map[string]bool{os.Getenv("API_JWT_SECRET"): true}
 
 	for entry := range strings.SplitSeq(os.Getenv("LIVEKIT_NODES"), ",") {
-		node, rest, _ := strings.Cut(entry, ":")
-		role, prefix, _ := strings.Cut(rest, ":")
-		validRole := role == "origin" || role == "edge"
-		if !identifier.Valid(node) || roles[node] != "" || !validRole || !identifier.Valid(prefix) {
-			return nil, nil, nil, errors.New("invalid LIVEKIT_NODES: expected node_id:role:env_prefix")
+		node, prefix, found := strings.Cut(entry, ":")
+		if !found || !identifier.Valid(node) || resources[node].ID != "" || !identifier.Valid(prefix) {
+			return nil, nil, errors.New("invalid LIVEKIT_NODES: expected node_id:env_prefix")
 		}
-
 		apiKey := os.Getenv(prefix + "_LIVEKIT_API_KEY")
 		secret := os.Getenv(prefix + "_LIVEKIT_API_SECRET")
-		if apiKey == "" || len(secret) < 32 || used[secret] {
-			return nil, nil, nil, fmt.Errorf("missing, short or reused LiveKit credentials for %s", node)
+		controlToken := os.Getenv(prefix + "_CONTROL_TOKEN")
+		if apiKey == "" || len(secret) < 32 || used[secret] || len(controlToken) < 32 || used[controlToken] || controlToken == secret {
+			return nil, nil, fmt.Errorf("missing, short or reused credentials for %s", node)
 		}
-
-		if address := os.Getenv(prefix + "_BRIDGE_WS_URL"); address != "" {
-			u, err := url.Parse(address)
-			if err != nil || u.Hostname() == "" || (u.Scheme != "ws" && u.Scheme != "wss") || u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
-				return nil, nil, nil, fmt.Errorf("invalid %s_BRIDGE_WS_URL", prefix)
+		signaling := os.Getenv(prefix + "_SIGNALING_URL")
+		control := os.Getenv(prefix + "_CONTROL_URL")
+		for _, address := range []struct{ value, field, plain, secure string }{
+			{signaling, "SIGNALING_URL", "ws", "wss"},
+			{control, "CONTROL_URL", "http", "https"},
+		} {
+			u, err := url.Parse(address.value)
+			if err != nil || u.Hostname() == "" || (u.Scheme != address.plain && u.Scheme != address.secure) ||
+				u.User != nil || u.Fragment != "" || u.RawQuery != "" || u.ForceQuery {
+				return nil, nil, fmt.Errorf("invalid %s_%s", prefix, address.field)
 			}
-			bridgeURLs[node] = address
 		}
-
-		used[secret] = true
-		roles[node] = role
+		var recorder bool
+		switch os.Getenv(prefix + "_RECORDER_ENABLED") {
+		case "true":
+			recorder = true
+		case "false":
+		default:
+			return nil, nil, fmt.Errorf("%s_RECORDER_ENABLED must be true or false", prefix)
+		}
+		used[secret], used[controlToken] = true, true
+		resources[node] = routing.Resource{ID: node, SignalingURL: signaling, ManagementURL: control,
+			ManagementToken: controlToken, Recorder: recorder}
 		keys[node] = tokens.LiveKitKey{APIKey: apiKey, Secret: []byte(secret)}
 	}
-
-	return roles, keys, bridgeURLs, nil
+	return resources, keys, nil
 }
 
 func broker() (*nats.Conn, error) {

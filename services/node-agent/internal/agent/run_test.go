@@ -95,7 +95,7 @@ func TestCanceledAgentPublishesOnlyFinalDrainingAndClosesPublisher(t *testing.T)
 	cancel()
 
 	publisher := &controlledPublisher{calls: make(chan Snapshot, 1), closed: make(chan struct{})}
-	config := Config{NodeID: "edge-1", Role: "edge", NICSource: "livekit_metrics", UplinkCapMbps: 100, Window: 6 * time.Second, HealthURL: "http://127.0.0.1:1/", MetricsURL: "http://127.0.0.1:1/metrics"}
+	config := Config{NodeID: "edge-1", NICSource: "livekit_metrics", UplinkCapMbps: 100, Window: 6 * time.Second, HealthURL: "http://127.0.0.1:1/", MetricsURL: "http://127.0.0.1:1/metrics"}
 
 	Run(ctx, config, publisher, slog.New(slog.NewTextHandler(io.Discard, nil)))
 

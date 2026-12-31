@@ -2,20 +2,17 @@ package meetings
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"dipl/api/internal/mediaresource"
 	"github.com/jackc/pgx/v5"
-	"github.com/nats-io/nats.go"
 )
 
-func expiryClock(now time.Time) func() time.Time {
-	return func() time.Time { return now }
-}
+func expiryClock(now time.Time) func() time.Time { return func() time.Time { return now } }
 
 func TestEmptyObservationContinuity(t *testing.T) {
 	start := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
@@ -60,63 +57,102 @@ func TestEmptyObservationContinuity(t *testing.T) {
 	}
 }
 
-type expiryBroker struct {
+type mediaCall struct{ node, meeting, user, session, sid string }
+type testMedia struct {
 	mu           sync.Mutex
-	replies      map[string]string
-	err          error
+	rooms        map[string]mediaresource.Room
+	errors       map[string]error
 	calls        []string
+	closes, ends []mediaCall
 	active, peak int
 	sqlClosed    *bool
+	inspectHook  func(context.Context, string, string) (mediaresource.Room, error)
+	closeHook    func(context.Context, mediaCall) error
+	endHook      func(context.Context, mediaCall) error
 }
 
-func (b *expiryBroker) RequestWithContext(ctx context.Context, subject string, data []byte) (*nats.Msg, error) {
+func (b *testMedia) Inspect(ctx context.Context, node, meeting string) (mediaresource.Room, error) {
+	if b.inspectHook != nil {
+		return b.inspectHook(ctx, node, meeting)
+	}
 	if b.sqlClosed != nil && !*b.sqlClosed {
-		return nil, errors.New("SQL rows still open during occupancy request")
-	}
-	var req struct {
-		Version   int    `json:"version"`
-		MeetingID string `json:"meeting_id"`
-	}
-	if !permissionObject(data, map[string]any{"version": &req.Version, "meeting_id": &req.MeetingID}) || req.Version != 1 || req.MeetingID == "" {
-		return nil, errors.New("invalid occupancy request")
+		return mediaresource.Room{}, errors.New("SQL rows remain open")
 	}
 	b.mu.Lock()
-	b.calls = append(b.calls, subject)
+	b.calls = append(b.calls, node)
 	b.active++
 	b.peak = max(b.peak, b.active)
-	reply, err := b.replies[subject], b.err
+	room, ok := b.rooms[node]
+	room.Participants = append([]mediaresource.Participant(nil), room.Participants...)
+	err := b.errors[node]
 	b.mu.Unlock()
 	defer func() { b.mu.Lock(); b.active--; b.mu.Unlock() }()
-	if err := ctx.Err(); err != nil {
-		return nil, err
+	if ctx.Err() != nil {
+		return mediaresource.Room{}, ctx.Err()
 	}
-	return &nats.Msg{Data: []byte(reply)}, err
+	if !ok && err == nil {
+		return mediaresource.Room{}, errors.New("unknown resource")
+	}
+	return room, err
+}
+func (b *testMedia) Close(ctx context.Context, node, meeting, user, session, sid string) error {
+	call := mediaCall{node, meeting, user, session, sid}
+	b.mu.Lock()
+	b.closes = append(b.closes, call)
+	b.mu.Unlock()
+	if b.closeHook != nil {
+		return b.closeHook(ctx, call)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	room := b.rooms[node]
+	kept := room.Participants[:0]
+	for _, p := range room.Participants {
+		if p.UserID != user || p.SessionID != session || p.SID != sid {
+			kept = append(kept, p)
+		}
+	}
+	room.Participants = kept
+	b.rooms[node] = room
+	return nil
+}
+func (b *testMedia) End(ctx context.Context, node, meeting string) error {
+	call := mediaCall{node: node, meeting: meeting}
+	b.mu.Lock()
+	b.ends = append(b.ends, call)
+	b.mu.Unlock()
+	if b.endHook != nil {
+		return b.endHook(ctx, call)
+	}
+	return nil
 }
 
 func TestOccupancyRequiresEveryKnownNode(t *testing.T) {
-	roles := map[string]string{"origin": "origin", "edge": "edge", "old": "edge"}
 	for _, tc := range []struct {
-		name, origin, originReply, edgeReply string
-		nodes                                []string
-		err                                  error
-		want                                 occupancy
-		calls                                int
+		name, root         string
+		nodes              []string
+		rootRoom, edgeRoom mediaresource.Room
+		failNode           string
+		want               occupancy
+		calls              int
 	}{
-		{"all empty", "origin", "empty", "empty", []string{"origin", "edge", "edge"}, nil, occupancyEmpty, 2},
-		{"edge only person without tracks", "origin", "empty", "occupied", []string{"edge"}, nil, occupancyOccupied, 2},
-		{"origin occupied stops edge requests", "origin", "occupied", "", []string{"edge"}, nil, occupancyOccupied, 1},
-		{"old replaced node unavailable", "origin", "empty", "empty", []string{"edge", "old"}, nil, occupancyUnknown, 3},
-		{"missing origin", "", "empty", "empty", []string{"edge"}, nil, occupancyUnknown, 0},
-		{"unknown node", "origin", "empty", "empty", []string{"unconfigured"}, nil, occupancyUnknown, 1},
-		{"invalid reply", "origin", "empty", "empty\n", []string{"edge"}, nil, occupancyUnknown, 2},
-		{"timeout", "origin", "", "", []string{"edge"}, context.DeadlineExceeded, occupancyUnknown, 1},
-		{"disconnected", "origin", "", "", []string{"edge"}, nats.ErrConnectionClosed, occupancyUnknown, 1},
+		{name: "all absent", root: "root", nodes: []string{"root", "edge", "edge"}, want: occupancyEmpty, calls: 2},
+		{name: "trackless edge", root: "root", nodes: []string{"edge"}, edgeRoom: mediaresource.Room{Exists: true, Participants: []mediaresource.Participant{{State: "active"}}}, want: occupancyOccupied, calls: 2},
+		{name: "pending before room", root: "root", nodes: []string{"edge"}, edgeRoom: mediaresource.Room{Participants: []mediaresource.Participant{{State: "pending"}}}, want: occupancyOccupied, calls: 2},
+		{name: "root occupied", root: "root", nodes: []string{"edge"}, rootRoom: mediaresource.Room{Exists: true, Participants: []mediaresource.Participant{{State: "joining"}}}, want: occupancyOccupied, calls: 1},
+		{name: "old node unavailable", root: "root", nodes: []string{"edge", "old"}, want: occupancyUnknown, calls: 3},
+		{name: "missing root", nodes: []string{"edge"}, want: occupancyUnknown},
+		{name: "unknown node", root: "root", nodes: []string{"unknown"}, want: occupancyUnknown, calls: 2},
+		{name: "timeout", root: "root", failNode: "root", want: occupancyUnknown, calls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			b := &expiryBroker{replies: map[string]string{"roomctl.origin.occupancy": tc.originReply, "roomctl.edge.occupancy": tc.edgeReply}, err: tc.err}
-			got := probeOccupancy(context.Background(), b, roles, occupancyMeeting{id: "meeting", origin: tc.origin, nodes: tc.nodes})
-			if got != tc.want || len(b.calls) != tc.calls {
-				t.Fatalf("result=%v requests=%v", got, b.calls)
+			media := &testMedia{rooms: map[string]mediaresource.Room{"root": tc.rootRoom, "edge": tc.edgeRoom}, errors: map[string]error{}}
+			if tc.failNode != "" {
+				media.errors[tc.failNode] = context.DeadlineExceeded
+			}
+			got := probeOccupancy(context.Background(), media, occupancyMeeting{id: "meeting", origin: tc.root, nodes: tc.nodes})
+			if got != tc.want || len(media.calls) != tc.calls {
+				t.Fatalf("result=%v requests=%v", got, media.calls)
 			}
 		})
 	}
@@ -158,63 +194,23 @@ func TestEmptySelectionFailureAndDisappearanceReset(t *testing.T) {
 	for _, failure := range []error{nil, errors.New("database unavailable")} {
 		state := map[string]emptyObservation{"gone": old}
 		db := &expiryQueryDB{err: failure}
-		err := checkEmptyMeetings(context.Background(), db, nil, nil, state, expiryClock(now))
+		err := checkEmptyMeetings(context.Background(), db, nil, state, expiryClock(now))
 		if !errors.Is(err, failure) || len(state) != 0 {
 			t.Fatalf("failure=%v state=%v", err, state)
 		}
 	}
 }
-
 func TestOccupancyPoolBoundsAndClosesSQLBeforeRequests(t *testing.T) {
 	db := &expiryQueryDB{}
 	for i := range 24 {
-		db.values = append(db.values, []any{strings.Repeat("m", i+1), int64(1), "origin", []string{"edge"}})
+		db.values = append(db.values, []any{strings.Repeat("m", i+1), int64(1), "root", []string{"edge"}})
 	}
-	b := &expiryBroker{replies: map[string]string{"roomctl.origin.occupancy": "empty", "roomctl.edge.occupancy": "empty"}, sqlClosed: &db.closed}
+	media := &testMedia{rooms: map[string]mediaresource.Room{"root": {}, "edge": {}}, sqlClosed: &db.closed}
 	state := map[string]emptyObservation{}
-	if err := checkEmptyMeetings(context.Background(), db, b, map[string]string{"origin": "origin", "edge": "edge"}, state, expiryClock(time.Now())); err != nil {
+	if err := checkEmptyMeetings(context.Background(), db, media, state, expiryClock(time.Now())); err != nil {
 		t.Fatal(err)
 	}
-	if !db.closed || b.peak > 8 || len(b.calls) != 48 || len(state) != 24 {
-		t.Fatalf("closed=%v peak=%d requests=%d states=%d", db.closed, b.peak, len(b.calls), len(state))
-	}
-}
-
-func TestOccupancyCoreNATS(t *testing.T) {
-	url := expiryNATSURL(t)
-	api, err := nats.Connect(url, nats.NoReconnect(), nats.CustomInboxPrefix("_INBOX.api"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer api.Close()
-	sfu, err := nats.Connect(url, nats.NoReconnect())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer sfu.Close()
-	node := "expiry_" + nats.NewInbox()[7:]
-	_, err = sfu.Subscribe("roomctl."+node+".occupancy", func(msg *nats.Msg) {
-		if !strings.HasPrefix(msg.Reply, "_INBOX.api.") {
-			return
-		}
-		var fields map[string]any
-		if json.Unmarshal(msg.Data, &fields) != nil || len(fields) != 2 || fields["version"] != float64(1) || fields["meeting_id"] != "meeting" {
-			return
-		}
-		_ = msg.Respond([]byte("empty"))
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err = sfu.FlushTimeout(time.Second); err != nil {
-		t.Fatal(err)
-	}
-	m := occupancyMeeting{id: "meeting", origin: node}
-	if got := probeOccupancy(context.Background(), api, map[string]string{node: "origin"}, m); got != occupancyEmpty {
-		t.Fatalf("occupancy=%v", got)
-	}
-	api.Close()
-	if got := probeOccupancy(context.Background(), api, map[string]string{node: "origin"}, m); got != occupancyUnknown {
-		t.Fatalf("disconnected occupancy=%v", got)
+	if !db.closed || media.peak > 8 || len(media.calls) != 48 || len(state) != 24 {
+		t.Fatalf("closed=%v peak=%d requests=%d states=%d", db.closed, media.peak, len(media.calls), len(state))
 	}
 }

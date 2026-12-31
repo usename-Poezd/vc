@@ -15,6 +15,7 @@ import (
 const maxMetricsBytes = 4 << 20
 
 type livekitMetrics struct {
+	startedAt                   *float64
 	bytes                       map[string]float64
 	loss                        map[string]float64
 	rooms, participants, tracks *int64
@@ -37,6 +38,18 @@ func parseMetrics(reader io.Reader) (livekitMetrics, error) {
 	}
 
 	p := metricsParser{metrics: livekitMetrics{bytes: make(map[string]float64), loss: make(map[string]float64)}}
+	// Этот показатель принадлежит процессу SFU, а не времени запуска Agent.
+	// Отсутствие источника оставляет идентичность неизвестной и закрывает размещение.
+	if family := families["process_start_time_seconds"]; family != nil {
+		if len(family.Metric) != 1 || family.Metric[0].Gauge == nil {
+			return livekitMetrics{}, errors.New("ambiguous SFU process start time")
+		}
+		started := family.Metric[0].GetGauge().GetValue()
+		if !finite(started) || started <= 0 {
+			return livekitMetrics{}, errors.New("invalid SFU process start time")
+		}
+		p.metrics.startedAt = &started
+	}
 	for _, name := range []string{"livekit_packet_bytes", "livekit_packet_loss_percent", "livekit_node_packet_total", "livekit_room_total", "livekit_participant_total", "livekit_track_published_total"} {
 		if family := families[name]; family != nil {
 			if err := p.parseFamily(name, family); err != nil {

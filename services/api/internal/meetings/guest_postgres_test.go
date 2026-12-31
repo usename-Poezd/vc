@@ -108,9 +108,8 @@ func TestGuestPostgresAdmission(t *testing.T) {
 	if w := guest(id); w.Code != 200 {
 		t.Fatalf("live issuance=%d %s", w.Code, w.Body)
 	}
-	roles := map[string]string{"origin": "origin", "edge": "edge"}
 	var previous string
-	for generation := int64(1); generation <= 2; generation++ {
+	for range 2 {
 		if w := request(h.join, p, id, `{}`); w.Code != 200 {
 			t.Fatalf("join=%d %s", w.Code, w.Body)
 		}
@@ -120,16 +119,16 @@ func TestGuestPostgresAdmission(t *testing.T) {
 			t.Fatal(err)
 		}
 		if joinID == previous || stored == nil || *stored != "Анна" {
-			t.Fatal("join failed to replace generation identity/name")
+			t.Fatal("join failed to replace candidate identity/name")
 		}
-		req := admissionRequest{Version: 1, MeetingID: id, UserID: p.UserID, NodeID: "edge", JoinID: joinID}
-		a, err := readAdmission(ctx, tx, roles, req)
-		if err != nil || a.Generation != generation || a.IsHost || a.DisplayName != "Анна" || a.DefaultPermissions != (MediaPermissions{Camera: true}) {
+		req := SessionRequest{MeetingID: id, UserID: p.UserID, NodeID: "edge", RootID: "origin", RootStartedAt: 1, BridgeSession: "command:instance", SessionID: joinID}
+		a, err := checkMediaSession(ctx, tx, req)
+		if err != nil || a.Identity.IsHost || a.Identity.Name != "Анна" || !a.Identity.DefaultCamera || a.Identity.DefaultMicrophone || a.Identity.DefaultScreen {
 			t.Fatalf("admission=%+v err=%v", a, err)
 		}
 		if previous != "" {
-			req.JoinID = previous
-			if _, err := readAdmission(ctx, tx, roles, req); !errors.Is(err, pgx.ErrNoRows) {
+			req.SessionID = previous
+			if _, err := checkMediaSession(ctx, tx, req); !errors.Is(err, pgx.ErrNoRows) {
 				t.Fatal("stale join admitted")
 			}
 		}

@@ -31,7 +31,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer cancel()
 
-	logger.Info("node agent started", "node_id", config.NodeID, "role", config.Role)
+	logger.Info("node agent started", "node_id", config.NodeID)
 	agent.Run(ctx, config, publisher, logger)
 	logger.Info("node agent stopped", "node_id", config.NodeID)
 }

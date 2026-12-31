@@ -1,12 +1,14 @@
-// Package control управляет сессиями одного Edge по командам Core NATS.
+// Package control управляет независимыми связями комнат одного MR через Core NATS.
 package control
 
 import (
 	"bytes"
 	"encoding/json"
 	"io"
+	"math"
 	"net/url"
 	"regexp"
+	"strconv"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -39,6 +41,7 @@ type command struct {
 	Parent    string      `json:"upstream_node_id,omitempty"`
 	Upstream  *connection `json:"upstream,omitempty"`
 	Edge      *connection `json:"edge,omitempty"`
+	rootEpoch string
 }
 
 type status struct {
@@ -110,7 +113,11 @@ func parse(data []byte, node, edgeURL string, now time.Time) (command, bool) {
 	if c.Operation != "start" || !validID.MatchString(c.Parent) || c.Parent == node || c.Upstream == nil || c.Edge == nil || c.Edge.URL != edgeURL || c.Upstream.URL == edgeURL {
 		return c, false
 	}
-	return c, validEndpoint(c.Upstream.URL) && c.permits(c.Upstream, now) && c.permits(c.Edge, now)
+	// Bind both arms to one Root incarnation, including subsequent probes.
+	if !validEndpoint(c.Upstream.URL) || !c.permits(c.Upstream, now) || !c.permits(c.Edge, now) {
+		return command{}, false
+	}
+	return c, true
 }
 
 func validEndpoint(endpoint string) bool {
@@ -138,9 +145,40 @@ func (c *command) permits(conn *connection, now time.Time) bool {
 	if err != nil || nbf != nil && nbf.After(now) {
 		return false
 	}
+	attributes, _ := claims["attributes"].(map[string]any)
+	if attributes["vks_root_id"] != c.Parent || attributes["vks_bridge_command"] != c.ID {
+		return false
+	}
+	epoch, ok := attributes["vks_root_started_at"].(string)
+	if !ok {
+		return false
+	}
+	started, err := strconv.ParseFloat(epoch, 64)
+	if err != nil || !(started > 0) || math.IsInf(started, 0) || strconv.FormatFloat(started, 'f', -1, 64) != epoch {
+		return false
+	}
+	if c.rootEpoch != "" && c.rootEpoch != epoch {
+		return false
+	}
+	if _, present := attributes["vks_session_id"]; present {
+		return false
+	}
+	if _, present := attributes["vks_bridge_session"]; present {
+		return false
+	}
 	video, ok := claims["video"].(map[string]any)
+	if sources, present := video["canPublishSources"]; present {
+		items, valid := sources.([]any)
+		if !valid || len(items) != 0 {
+			return false
+		}
+	}
 	hidden, hasHidden := video["hidden"]
-	return ok && video["room"] == c.Meeting && video["roomJoin"] == true &&
-		video["canPublish"] == true && video["canSubscribe"] == true && video["canPublishData"] == false &&
-		(!hasHidden || hidden == false)
+	if !ok || video["room"] != c.Meeting || video["roomJoin"] != true ||
+		video["canPublish"] != true || video["canSubscribe"] != true || video["canPublishData"] != false ||
+		video["canUpdateOwnMetadata"] != false || hasHidden && hidden != false {
+		return false
+	}
+	c.rootEpoch = epoch
+	return true
 }

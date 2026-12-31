@@ -1,0 +1,9 @@
+--- a/pkg/sfu/forwarder.go
++++ b/pkg/sfu/forwarder.go
+@@ -2297,4 +2297,4 @@
+ 	if !result.IsSelected {
+-		// the svc selector, simulcast with the dependency descriptor turns it off above
+-		if f.isDDAvailable && f.ddForwarder == nil && extPkt.DependencyDescriptor == nil {
++		// Padding has no descriptor even when every media packet carries one.
++		if f.isDDAvailable && f.ddForwarder == nil && extPkt.DependencyDescriptor == nil && len(extPkt.Packet.Payload) != 0 {
+ 			f.logger.Infow(

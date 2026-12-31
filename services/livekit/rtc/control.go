@@ -2,93 +2,210 @@ package rtc
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
-	"time"
+	"os"
+	"strings"
 
-	top5 "github.com/livekit/livekit-server/pkg/top5"
+	"github.com/livekit/livekit-server/pkg/roomcontrol"
+	"github.com/livekit/livekit-server/pkg/rtc/types"
+	"github.com/livekit/protocol/auth"
 	"github.com/livekit/protocol/livekit"
 	"google.golang.org/protobuf/proto"
 )
 
-// SetControlRoomFactory is installed by RoomManager, after its dependencies are
-// ready. The release function retains the actual Origin room during admission.
-func SetControlRoomFactory(ensure func(context.Context, string) (func(), error)) {
-	if slotBus != nil {
-		slotBus.SetRoomFactory(ensure)
+func newControlRoom(room *Room) *roomcontrol.Room {
+	return roomcontrol.NewRoom(os.Getenv("NODE_ID"), string(room.Name()))
+}
+
+func (r *Room) closeControl() {
+	if r.control != nil {
+		r.control.Close()
 	}
 }
 
-// LockControlAdmission retains this room's duplicate fence through Room.Join,
-// independently of the RTC room lock; admission performs network operations.
-func (r *Room) LockControlAdmission() func() {
-	r.controlJoinMu.Lock()
-	return r.controlJoinMu.Unlock
-}
-func CancelControlAdmission(meeting, user, sid string) {
-	if slotBus != nil {
-		slotBus.CancelAdmission(meeting, user, sid)
+// ControlClaims reads immutable, signed token attributes, never public metadata.
+func ControlClaims(user, meeting string, grants *auth.ClaimGrants) (roomcontrol.Claims, error) {
+	var claims roomcontrol.Claims
+	if grants == nil || grants.Video == nil {
+		return claims, errors.New("invalid_control_claims")
 	}
-}
-func AdmitControl(ctx context.Context, meeting, user, join, sid string) error {
-	if slotBus == nil {
-		return errors.New("room authority unavailable")
+	video := grants.Video
+	attrs := grants.Attributes
+	if !validID(user) || !validID(meeting) || !validID(attrs["vks_session_id"]) ||
+		!validID(attrs["vks_root_id"]) || !video.RoomJoin || video.Room != meeting ||
+		!video.GetCanSubscribe() || video.GetCanPublish() || video.GetCanPublishData() ||
+		video.GetCanUpdateOwnMetadata() || len(video.CanPublishSources) != 0 ||
+		video.Hidden || video.Recorder || grants.GetParticipantKind() != livekit.ParticipantInfo_STANDARD {
+		return claims, errors.New("invalid_control_claims")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
-	defer cancel()
-	return slotBus.Admit(ctx, meeting, user, join, sid)
-}
-func (r *Room) hasRemoteControlParticipants() bool {
-	return r.slots != nil && slotBus.HasRemote(string(r.Name()))
+	if err := ControlIncarnation(attrs["vks_root_id"], attrs["vks_root_started_at"]); err != nil {
+		return claims, err
+	}
+	boolean := func(key string) (bool, bool) {
+		value := attrs[key]
+		return value == "true", value == "true" || value == "false"
+	}
+	host, hostOK := boolean("vks_is_host")
+	microphone, microphoneOK := boolean("vks_default_microphone")
+	camera, cameraOK := boolean("vks_default_camera")
+	screen, screenOK := boolean("vks_default_screen")
+	if !hostOK || !microphoneOK || !cameraOK || !screenOK {
+		return claims, errors.New("invalid_control_claims")
+	}
+	return roomcontrol.Claims{
+		User: user, Session: attrs["vks_session_id"], Root: attrs["vks_root_id"],
+		DisplayName: grants.Name, Host: host,
+		Defaults: roomcontrol.MediaPermissions{Microphone: microphone, Camera: camera, Screen: screen},
+	}, nil
 }
 
-// Reserved control packets are consumed before CanPublishData. No client
-// supplied identity or SID is used for authorization; this transport owns both.
-func (p *ParticipantImpl) interceptControl(kind livekit.DataPacket_Kind, dp *livekit.DataPacket) bool {
-	packet := dp.GetUser()
-	if packet == nil || packet.GetTopic() != "vks.control.request.v1" {
+func (r *Room) RegisterControl(ctx context.Context, claims roomcontrol.Claims, sid, bridgeSession string) (*roomcontrol.LocalSession, error) {
+	if r.control == nil || r.IsClosed() {
+		return nil, errors.New("room_unavailable")
+	}
+	return r.control.Register(ctx, claims, sid, bridgeSession)
+}
+
+func (r *Room) RegisterControlParticipant(ctx context.Context, participant types.LocalParticipant) error {
+	if serviceParticipant(participant) {
+		if !r.BindControlParticipant(participant, nil) {
+			return errors.New("invalid_service_transport")
+		}
+		return nil
+	}
+	claims, err := ControlClaims(string(participant.Identity()), string(r.Name()), participant.ClaimGrants())
+	if err != nil {
+		return err
+	}
+	session, err := r.RegisterControl(ctx, claims, string(participant.ID()), participant.ClaimGrants().Attributes["vks_bridge_session"])
+	if err != nil {
+		return err
+	}
+	if !r.BindControlParticipant(participant, session) {
+		return errors.New("stale_session")
+	}
+	return nil
+}
+
+func (r *Room) InspectControl() []roomcontrol.Transport {
+	return r.control.Inspect()
+}
+
+func (r *Room) CloseControlTransport(ctx context.Context, user, session, sid string) error {
+	return r.control.CloseTransport(ctx, user, session, sid)
+}
+
+func (r *Room) EndControl(ctx context.Context) error {
+	return r.control.End(ctx)
+}
+
+// publicControlAttributes never changes the signed grants used for refresh.
+func publicControlAttributes(attributes map[string]string) map[string]string {
+	var public map[string]string
+	for key, value := range attributes {
+		if strings.HasPrefix(key, "vks_") {
+			continue
+		}
+		if public == nil {
+			public = make(map[string]string)
+		}
+		public[key] = value
+	}
+	return public
+}
+
+// BindControlParticipant binds the exact pre-Join transport, not its audio slots.
+func (r *Room) BindControlParticipant(participant types.LocalParticipant, session *roomcontrol.LocalSession) bool {
+	p, ok := participant.(*ParticipantImpl)
+	if !ok {
+		return session == nil
+	}
+	if isBridgeIdentity(string(p.Identity())) {
+		return session == nil && r.bindBridgeControl(p)
+	}
+	if session == nil {
+		return serviceParticipant(p)
+	}
+	p.controlMu.Lock()
+	p.control = session
+	p.controlMu.Unlock()
+	p.AddOnClose("vks:control", func(types.LocalParticipant) {
+		go func() {
+			<-p.controlTransportDone
+			session.Close()
+		}()
+	})
+	if p.IsClosed() || r.IsClosed() || !session.Attach(func(allowed roomcontrol.MediaPermissions) bool {
+		return p.applyControlPermission(session, allowed)
+	}, p.sendControl, func() {
+		_ = p.Close(true, types.ParticipantCloseReasonServiceRequestRemoveParticipant, false)
+		<-p.controlTransportDone
+	}) {
 		return false
 	}
-	if kind != livekit.DataPacket_RELIABLE || slotService(p) || p.ClaimGrants().Attributes["vks_join_id"] == "" {
-		return true
+	return !p.IsClosed() && session.Live()
+}
+
+func (p *ParticipantImpl) controlSession() *roomcontrol.LocalSession {
+	p.controlMu.Lock()
+	defer p.controlMu.Unlock()
+	return p.control
+}
+
+func (p *ParticipantImpl) activateControl() {
+	if session := p.controlSession(); session != nil {
+		session.Activate()
 	}
-	s := p.slots.Load()
-	if s == nil {
-		return true
+}
+
+// Reserved packets are consumed after the ordinary reliable-sequence fence.
+// Only the exact managed transport, never packet identity fields, is the actor.
+func (p *ParticipantImpl) interceptControl(kind livekit.DataPacket_Kind, dp *livekit.DataPacket) bool {
+	packet := dp.GetUser()
+	if packet == nil || packet.GetTopic() != "vks.control.request.v2" {
+		return false
 	}
-	s.mu.Lock()
-	control := s.permissions
-	s.mu.Unlock()
-	if control != nil && len(packet.Payload) <= 4096 {
-		control.SubmitControl(packet.Payload)
+	if kind == livekit.DataPacket_RELIABLE && !serviceParticipant(p) {
+		if session := p.controlSession(); session != nil {
+			session.SubmitControl(packet.Payload)
+		}
 	}
 	return true
 }
-func (s *slotSession) sendControl(snapshot top5.ControlSnapshot) {
-	if s.owner.IsClosed() {
-		return
+
+func (p *ParticipantImpl) sendControl(event roomcontrol.ControlEvent) error {
+	if p.IsClosed() {
+		return errors.New("stale_session")
 	}
-	data, err := marshalControl(snapshot)
-	if err != nil {
-		return
-	}
-	topic := "vks.control.state.v1"
-	dp := &livekit.DataPacket{Kind: livekit.DataPacket_RELIABLE, ParticipantIdentity: "vks:control", Value: &livekit.DataPacket_User{User: &livekit.UserPacket{ParticipantIdentity: "vks:control", Topic: &topic, Payload: data}}}
-	raw, err := proto.Marshal(dp)
-	if err == nil {
-		_ = s.owner.SendDataMessage(dp.Kind, raw, "", 0)
-	}
+	return sendControlEvent(event, p.sendControlData)
 }
 
-func marshalControl(snapshot top5.ControlSnapshot) ([]byte, error) {
-	data, err := json.Marshal(snapshot)
-	if err != nil || len(data) <= 65536 || snapshot.Participation == nil || len(snapshot.Participation.DisplayNames) == 0 {
-		return data, err
+func sendControlEvent(event roomcontrol.ControlEvent, send func([]byte) error) error {
+	data, err := event.JSON()
+	if err != nil {
+		return err
 	}
-	// Names are optional labels. Keep the authoritative snapshot (including
-	// LocalSession.last) intact, and preserve the complete roster and controls.
-	participation := *snapshot.Participation
-	participation.DisplayNames = nil
-	snapshot.Participation = &participation
-	return json.Marshal(snapshot)
+	if len(data) > 65536 {
+		return errors.New("control event too large")
+	}
+	return send(data)
+}
+
+func (p *ParticipantImpl) sendControlData(data []byte) error {
+	topic := "vks.control.state.v2"
+	dp := &livekit.DataPacket{Kind: livekit.DataPacket_RELIABLE, ParticipantIdentity: "vks:control", Value: &livekit.DataPacket_User{User: &livekit.UserPacket{ParticipantIdentity: "vks:control", Topic: &topic, Payload: data}}}
+	raw, err := proto.Marshal(dp)
+	if err != nil {
+		return err
+	}
+	// Control sync is already gated by ACTIVE + Writable in the room FIFO.
+	// Unlike ordinary data this must not block a revoke worker indefinitely.
+	transport := p.TransportManager.getTransport(true)
+	transport.lock.RLock()
+	channel := transport.reliableDC
+	transport.lock.RUnlock()
+	if channel == nil || p.State() != livekit.ParticipantInfo_ACTIVE {
+		return ErrDataChannelUnavailable
+	}
+	return channel.WriteControl(raw, 1<<20)
 }

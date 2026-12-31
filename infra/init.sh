@@ -17,7 +17,7 @@ else
 fi
 while IFS= read -r line || [ -n "$line" ]; do
     case "$line" in
-        *_PASSWORD=|*_SECRET=|*_SECRET_KEY=|*_SECRET_ACCESS_KEY=)
+        *_PASSWORD=|*_SECRET=|*_SECRET_KEY=|*_SECRET_ACCESS_KEY=|*_CONTROL_TOKEN=)
             secret=$(openssl rand -hex 24)
             line=$line$secret ;;
     esac

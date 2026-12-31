@@ -11,8 +11,8 @@ import (
 	"github.com/pion/webrtc/v4"
 	"google.golang.org/protobuf/proto"
 
+	"github.com/livekit/livekit-server/pkg/audio"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
-	top5 "github.com/livekit/livekit-server/pkg/top5"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/utils"
 	"github.com/livekit/protocol/utils/guid"
@@ -22,13 +22,10 @@ import (
 // RoomTrackManager or the normal subscription resolver.
 type slotSession struct {
 	owner                *ParticipantImpl
-	meeting              string
 	publisher            *livekit.ParticipantInfo
-	listener             *top5.Listener
+	listener             *audio.Listener
 	tracks               [5]*slotTrack
 	mu                   sync.Mutex
-	permissionOnce       sync.Once
-	permissions          *top5.LocalSession
 	subscribed, disabled [5]bool
 }
 
@@ -40,7 +37,7 @@ func sessionFor(participant types.LocalParticipant) *slotSession {
 }
 
 func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response *livekit.JoinResponse) error {
-	if r == nil || !top5.ValidID(string(participant.Identity())) || !participant.CanSubscribe() {
+	if r == nil || !validID(string(participant.Identity())) || !participant.CanSubscribe() {
 		return nil
 	}
 	p := participant.(*ParticipantImpl)
@@ -49,7 +46,7 @@ func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response 
 		Version: 1, IsPublisher: true, JoinedAt: time.Now().Unix(),
 		Permission: &livekit.ParticipantPermission{CanPublish: true, CanPublishData: true},
 	}
-	s := &slotSession{owner: p, publisher: pub, meeting: r.name}
+	s := &slotSession{owner: p, publisher: pub}
 	for i := range s.tracks {
 		id := guid.New(utils.TrackPrefix + "AM")
 		stream := PackStreamID(livekit.ParticipantID(pub.Sid), livekit.TrackID(id))
@@ -78,12 +75,6 @@ func (r *slotRoom) join(participant types.LocalParticipant, auto bool, response 
 	p.slots.Store(s)
 	p.AddOnClose("audio:slots", func(types.LocalParticipant) {
 		p.slots.CompareAndSwap(s, nil)
-		CancelControlAdmission(r.name, string(p.Identity()), string(p.ID()))
-		s.mu.Lock()
-		if s.permissions != nil {
-			s.permissions.Close()
-		}
-		s.mu.Unlock()
 		s.listener.Close()
 		if n := s.listener.Dropped(); n != 0 {
 			p.GetLogger().Warnw("audio slot queue drops", nil, "packets", n)

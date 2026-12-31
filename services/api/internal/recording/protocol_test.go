@@ -5,6 +5,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"dipl/api/internal/routing"
 )
 
 var testNow = time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
@@ -37,7 +39,7 @@ func validDesired() desired {
 }
 
 func TestStatusValidation(t *testing.T) {
-	roles := map[string]string{"origin-1": "origin", "edge-1": "edge"}
+	resources := map[string]routing.Resource{"origin-1": {ID: "origin-1", Recorder: true}, "edge-1": {ID: "edge-1"}}
 
 	for _, tc := range []struct {
 		name   string
@@ -52,7 +54,7 @@ func TestStatusValidation(t *testing.T) {
 		{"bad meeting", func(s *status) { s.Meeting = "other.meeting" }, false},
 		{"invalid UUID", func(s *status) { s.Recording = "not-a-uuid" }, false},
 		{"unknown node", func(s *status) { s.Node = "unknown" }, false},
-		{"edge recorder", func(s *status) { s.Node = "edge-1" }, false},
+		{"resource without recorder", func(s *status) { s.Node = "edge-1" }, false},
 		{"stale", func(s *status) { s.Observed = stamp(testNow.Add(-freshness - time.Nanosecond)) }, false},
 		{"expired boundary", func(s *status) { s.Observed = stamp(testNow.Add(-freshness)) }, false},
 		{"fresh boundary", func(s *status) { s.Observed = stamp(testNow.Add(-freshness + time.Nanosecond)) }, true},
@@ -67,7 +69,7 @@ func TestStatusValidation(t *testing.T) {
 			s := validStatus()
 			tc.modify(&s)
 
-			_, err := parseStatus(marshal(t, s), "recorder."+s.Node+".status", roles, testNow)
+			_, err := parseStatus(marshal(t, s), "recorder."+s.Node+".status", resources, testNow)
 			if (err == nil) != tc.valid {
 				t.Fatalf("valid=%v, error=%v", tc.valid, err)
 			}
@@ -75,7 +77,7 @@ func TestStatusValidation(t *testing.T) {
 	}
 
 	s := validStatus()
-	if _, err := parseStatus(marshal(t, s), "recorder.origin-2.status", roles, testNow); err == nil {
+	if _, err := parseStatus(marshal(t, s), "recorder.origin-2.status", resources, testNow); err == nil {
 		t.Fatal("accepted status from another subject")
 	}
 }
@@ -96,7 +98,7 @@ func TestStatusRejectsMalformedObjects(t *testing.T) {
 		strings.Replace(data, `"version":1`, `"version":1,"token":"forbidden"`, 1),
 		strings.Repeat(" ", maxMessage+1),
 	} {
-		if _, err := parseStatus([]byte(payload), "recorder.origin-1.status", map[string]string{"origin-1": "origin"}, testNow); err == nil {
+		if _, err := parseStatus([]byte(payload), "recorder.origin-1.status", map[string]routing.Resource{"origin-1": {ID: "origin-1", Recorder: true}}, testNow); err == nil {
 			t.Fatalf("accepted malformed object: %.128s", payload)
 		}
 	}

@@ -1,61 +1,39 @@
 package rtc
 
 import (
-	"os"
-	"strings"
 	"sync"
 
 	"github.com/livekit/protocol/codecs/mime"
 	"github.com/pion/sdp/v3"
 
+	"github.com/livekit/livekit-server/pkg/audio"
 	"github.com/livekit/livekit-server/pkg/rtc/types"
 	"github.com/livekit/livekit-server/pkg/sfu"
 	"github.com/livekit/livekit-server/pkg/sfu/buffer"
-	top5 "github.com/livekit/livekit-server/pkg/top5"
 	"github.com/livekit/protocol/livekit"
 )
 
-// The custom binary starts only with the admission and room authority channel.
-var slotBus *top5.Bus
+var audioSlotsEnabled bool
 
-func StartAudioSlots() (func(), error) {
-	bus, err := top5.Connect(os.Getenv("NODE_ID"), os.Getenv("NATS_URL"), os.Getenv("NATS_PASSWORD"), os.Getenv("NATS_CA_FILE"))
-	if err != nil {
-		return nil, err
-	}
-	slotBus = bus
-	return bus.Close, nil
+// EnableAudioSlots is called before the server creates any rooms.
+func EnableAudioSlots() {
+	audioSlotsEnabled = true
 }
 
 type slotRoom struct {
-	name      string
-	authority *top5.Authority
-	router    *top5.Room
-	inputs    sync.Map // types.MediaTrack -> *top5.Source; publications can reuse a SID
+	router *audio.Room
+	inputs sync.Map // types.MediaTrack -> *audio.Source; publications can reuse a SID
 }
 
 func newSlotRoom(room *Room) *slotRoom {
-	name := string(room.Name())
-	if slotBus == nil || !top5.ValidID(name) {
+	if !audioSlotsEnabled || !validID(string(room.Name())) {
 		return nil
 	}
-	return &slotRoom{name: name, router: top5.NewRoom(), authority: slotBus.BindRoom(name)}
+	return &slotRoom{router: audio.NewRoom()}
 }
 
 func (r *slotRoom) close() {
-	slotBus.UnbindRoom(r.name, r.authority)
 	r.router.Close()
-}
-
-// Colons are reserved by the API, not supplied by a publishing client.
-func isBridgeIdentity(id string) bool {
-	edge, ok := strings.CutPrefix(id, "bridge:")
-	return ok && top5.ValidID(edge)
-}
-
-func slotService(p types.LocalParticipant) bool {
-	id := string(p.Identity())
-	return isBridgeIdentity(id) || p.IsRecorder() && strings.HasPrefix(id, "recorder:")
 }
 
 func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
@@ -67,7 +45,7 @@ func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
 	if remote {
 		user = track.Name()
 	}
-	if !top5.ValidID(user) {
+	if !validID(user) {
 		return
 	}
 	// Receiver unwraps the DummyReceiver installed for a potential codec.
@@ -110,6 +88,6 @@ func (r *slotRoom) publish(p types.Participant, track types.MediaTrack) {
 
 func (r *slotRoom) update(track types.MediaTrack) {
 	if v, ok := r.inputs.Load(track); ok {
-		v.(*top5.Source).Mute(track.IsMuted())
+		v.(*audio.Source).Mute(track.IsMuted())
 	}
 }

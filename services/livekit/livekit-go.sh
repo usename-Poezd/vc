@@ -15,11 +15,11 @@ grep -Fq "\"Sum\": \"$sum\"" source.json || { echo 'LiveKit source checksum mism
 cp -R "$(go env GOMODCACHE)/$module" server
 chmod -R u+w server
 cd server
-git apply --no-index "$root/livekit.patch"
-# These versions already have checksums in upstream go.sum.
-go mod edit -require=github.com/nats-io/nats.go@v1.53.1 -require=github.com/nats-io/nkeys@v0.4.16 -require=github.com/nats-io/nuid@v1.0.1
-mkdir pkg/top5
-for pkg in top5 rtc service sfu sfu/videolayerselector; do
+for patch in audio-slots room-control vp9-relay dd-padding; do
+    git apply --no-index --unidiff-zero "$root/patches/$patch.patch"
+done
+for pkg in audio roomcontrol rtc service sfu sfu/videolayerselector sfu/datachannel; do
+    mkdir -p "pkg/$pkg"
     cp "$root/$pkg/"*.go "pkg/$pkg/"
 done
 export GOFLAGS="${GOFLAGS:-} -mod=readonly"

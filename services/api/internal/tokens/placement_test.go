@@ -4,6 +4,7 @@ import (
 	"context"
 	"testing"
 
+	"dipl/api/internal/meetings"
 	"dipl/api/internal/routing"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -14,19 +15,19 @@ type placementRoutes struct {
 }
 
 func (r *placementRoutes) Select(_ context.Context, _ string) (routing.Node, error) {
-	return routing.Node{ID: "edge", URL: "ws://edge"}, nil
+	return routing.Node{ID: "edge", RootID: "origin", RootStartedAt: 1700000000.125, BridgeSession: "cmd:instance"}, nil
 }
 
 func TestJoinUsesEdgeWithAdmissionBoundToken(t *testing.T) {
 	routes := &placementRoutes{}
-	p := Placement{RoutePlanner: routes, Keys: map[string]LiveKitKey{
+	p := Placement{RoutePlanner: routes, PublicURL: "https://api.example.test", Keys: map[string]LiveKitKey{
 		"origin": {"origin-key", []byte("origin secret")}, "edge": {"edge-key", []byte("edge secret")},
 	}}
-	conn, err := p.Join(context.Background(), "meeting", "user", "join_123")
+	conn, err := p.Join(context.Background(), "meeting", "user", "join_123", meetings.JoinIdentity{Name: "User", DefaultMicrophone: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if conn.NodeID != "edge" || conn.AudioMode != "native" {
+	if conn.NodeID != "edge" || conn.AudioMode != "native" || conn.WSURL != "wss://api.example.test/signal/edge" || conn.RootID != "origin" || conn.RootStartedAt != 1700000000.125 || conn.BridgeSession != "cmd:instance" {
 		t.Fatal("participant did not use the shared route")
 	}
 	key := p.Keys["edge"]
@@ -41,7 +42,7 @@ func TestJoinUsesEdgeWithAdmissionBoundToken(t *testing.T) {
 		t.Fatal("ordinary participant received unsafe grants")
 	}
 	attributes := claims["attributes"].(map[string]any)
-	if len(attributes) != 1 || attributes["vks_join_id"] != "join_123" {
+	if attributes["vks_bridge_session"] != "cmd:instance" || attributes["vks_session_id"] != "join_123" || attributes["vks_root_id"] != "origin" || attributes["vks_root_started_at"] != "1700000000.125" || attributes["vks_default_microphone"] != "true" || attributes["vks_is_host"] != "false" || claims["name"] != "User" {
 		t.Fatal("JWT lost its session binding")
 	}
 }

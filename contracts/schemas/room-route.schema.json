@@ -2,19 +2,111 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Маршрут комнаты в KV room_routes",
   "x-owner": "api",
-  "type": "object", "additionalProperties": false,
-  "required": ["version", "meeting_id", "origin_node_id", "edges", "updated_at"],
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "version",
+    "meeting_id",
+    "root_node_id",
+    "edges",
+    "updated_at",
+    "root_started_at"
+  ],
   "properties": {
-    "version": {"const": 1}, "meeting_id": {"$ref": "common.schema.json#/$defs/id"}, "origin_node_id": {"$ref": "common.schema.json#/$defs/id"}, "updated_at": {"$ref": "common.schema.json#/$defs/timestamp"},
-    "edges": {"type": "array", "items": {"$ref": "#/$defs/edge"}}
+    "version": {
+      "const": 1
+    },
+    "meeting_id": {
+      "$ref": "common.schema.json#/$defs/id"
+    },
+    "updated_at": {
+      "$ref": "common.schema.json#/$defs/timestamp"
+    },
+    "edges": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/edge"
+      }
+    },
+    "root_node_id": {
+      "$ref": "common.schema.json#/$defs/id"
+    },
+    "root_started_at": {
+      "type": "number",
+      "exclusiveMinimum": 0,
+      "description": "SFU process_start_time_seconds observed when selecting Root. Must equal fresh nodes.sfu_started_at; mismatch or unknown fences old route."
+    }
   },
   "$defs": {
     "edge": {
-      "type": "object", "additionalProperties": false,
-      "required": ["node_id", "upstream_node_id", "generation", "command_id", "state"],
-      "properties": {"node_id": {"$ref": "common.schema.json#/$defs/id"}, "upstream_node_id": {"$ref": "common.schema.json#/$defs/id"}, "generation": {"type": "integer", "minimum": 1}, "command_id": {"$ref": "common.schema.json#/$defs/uuid"}, "state": {"enum": ["pending", "starting", "ready", "stopped", "failed"]}, "bridge_instance_id": {"$ref": "common.schema.json#/$defs/uuid"}, "observed_at": {"$ref": "common.schema.json#/$defs/timestamp"}, "ready_until": {"$ref": "common.schema.json#/$defs/timestamp"}},
-      "allOf": [{"if": {"properties": {"state": {"const": "ready"}}}, "then": {"required": ["bridge_instance_id", "observed_at", "ready_until"]}, "else": {"not": {"required": ["ready_until"]}}}]
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "node_id",
+        "parent_id",
+        "generation",
+        "command_id",
+        "state"
+      ],
+      "properties": {
+        "node_id": {
+          "$ref": "common.schema.json#/$defs/id"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "command_id": {
+          "$ref": "common.schema.json#/$defs/uuid"
+        },
+        "state": {
+          "enum": [
+            "pending",
+            "starting",
+            "ready",
+            "stopped",
+            "failed"
+          ]
+        },
+        "bridge_instance_id": {
+          "$ref": "common.schema.json#/$defs/uuid"
+        },
+        "observed_at": {
+          "$ref": "common.schema.json#/$defs/timestamp"
+        },
+        "ready_until": {
+          "$ref": "common.schema.json#/$defs/timestamp"
+        },
+        "parent_id": {
+          "$ref": "common.schema.json#/$defs/id"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": {
+              "state": {
+                "const": "ready"
+              }
+            }
+          },
+          "then": {
+            "required": [
+              "bridge_instance_id",
+              "observed_at",
+              "ready_until"
+            ]
+          },
+          "else": {
+            "not": {
+              "required": [
+                "ready_until"
+              ]
+            }
+          }
+        }
+      ]
     }
   },
-  "description": "Ключ rooms.<meeting_id>, TTL=0, History=1. Только API пишет: Create для первого маршрута, Update с ожидаемой ревизией KV для изменений; ревизия хранится в метаданных KV, не дублируется в JSON. origin_node_id неизменен во время звонка. node_id в edges уникальны; upstream ссылается на origin или существующий Edge, циклы запрещены. JWT и публичные URL не хранятся. Назначение требует свежего online/healthy Node Agent, достаточного uplink и непросроченного ready всей upstream-цепочки. Метаданные времени, поколения и instance сравниваются с актуальным подтверждением Bridge, не с heartbeat Node Agent. Недоступность маршрута не мигрирует уже подключённых участников. Межполевые и графовые ограничения проверяет API."
+  "description": "Ключ rooms.<meeting_id>, TTL=0, History=1. Только API пишет Create/Update с ожидаемой KV-ревизией. root_node_id неизменен для live-встречи; он выбирается из общего пула MR, а не роли узла. edges содержит уникальные ресурсы, каждый parent_id равен root_node_id; self-link и глубокие каскады запрещены. Поколение generation относится только к командам Bridge, не пользователю. Назначение требует свежего online/healthy Node Agent, достаточного uplink и подтверждения конкретной пары command_id:bridge_instance_id с observed_at < ready_until <= observed_at+10s. Адреса и секреты берутся только из доверенной конфигурации, не из KV. Межполевые ограничения проверяет API. Отказ узла не переносит работающих участников и не выбирает новый Root автоматически."
 }
