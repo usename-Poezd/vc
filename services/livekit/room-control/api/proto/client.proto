@@ -1,0 +1,90 @@
+syntax = "proto3";
+
+package vks.client.v3;
+option go_package = "github.com/livekit/livekit-server/pkg/roomcontrol/client;clientpb";
+
+// Browser -> local SFU. LiveKit RELIABLE UserPacket, vks.control.request.v3.
+// Author and room are bound to the authenticated RTC connection.
+message Request {
+  reserved 1;
+  oneof payload {
+    SetHand set_hand = 2;
+    SetPermission set_permission = 3;
+  }
+}
+
+message SetHand {
+  optional bool raised = 1; // Presence required, false lowers the hand.
+}
+
+enum Source {
+  SOURCE_UNSPECIFIED = 0;
+  SOURCE_MICROPHONE = 1;
+  SOURCE_CAMERA = 2;
+  SOURCE_SCREEN = 3;
+}
+
+message SetPermission {
+  string user_id = 1;
+  string participant_sid = 2;
+  Source source = 3;
+  optional bool allowed = 4; // Presence required, false revokes access.
+}
+
+// Local SFU -> browser. LiveKit RELIABLE UserPacket, vks.control.state.v3.
+message Event {
+  oneof payload {
+    Snapshot snapshot = 1;
+    ParticipantsJoined participants_joined = 2;
+    ParticipantsLeft participants_left = 3;
+    HandChanged hand_changed = 4;
+    PermissionsChanged permissions_changed = 5;
+    RoomEnded room_ended = 6;
+    Error error = 7;
+  }
+}
+
+message Permissions {
+  bool microphone = 1;
+  bool camera = 2;
+  bool screen = 3;
+}
+
+message Participant {
+  string user_id = 1;
+  string display_name = 2;
+  bool is_host = 3;
+  bool hand_raised = 4;
+  // Only for the host and for the participant's own row.
+  Permissions permissions = 5;
+  string participant_sid = 6;
+}
+
+// LiveKit sends the roster on ACTIVE and on session resume.
+message Snapshot {
+  repeated Participant participants = 1;
+  bool more = 2; // Replace the roster only when the last chunk arrives.
+  string self_user_id = 3;
+}
+message ParticipantsJoined { repeated Participant participants = 1; }
+message ParticipantsLeft { repeated string user_ids = 1; }
+message HandChanged {
+  string user_id = 1;
+  bool raised = 2;
+}
+message PermissionsChanged {
+  string user_id = 1;
+  Permissions permissions = 2;
+  string participant_sid = 3;
+}
+message RoomEnded {}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_INVALID_REQUEST = 1;
+  ERROR_CODE_FORBIDDEN = 2;
+  ERROR_CODE_STALE_SESSION = 3;
+  ERROR_CODE_UNAVAILABLE = 4;
+  ERROR_CODE_MEETING_ENDED = 5;
+}
+message Error { ErrorCode code = 1; }

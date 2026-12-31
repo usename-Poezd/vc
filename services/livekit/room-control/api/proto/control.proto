@@ -1,0 +1,74 @@
+syntax = "proto3";
+
+package vks.control.v3;
+option go_package = "github.com/livekit/livekit-server/pkg/roomcontrol/control;controlpb";
+
+// One binary message per vks.roomcontrol.v3 frame. Same schema in both directions.
+// Only LiveKit decodes this protocol. The Bridge forwards opaque bytes.
+message Message {
+  reserved 6;
+  oneof payload {
+    ParticipantsJoined participants_joined = 1;
+    ParticipantsLeft participants_left = 2;
+    SetPermission set_permission = 3;
+    HandChanged hand_changed = 4;
+    PermissionsChanged permissions_changed = 5;
+    Error error = 7;
+  }
+}
+
+message ParticipantRef {
+  string user_id = 1;
+  string session_id = 2;
+  string participant_sid = 3;
+}
+message Permissions {
+  bool microphone = 1;
+  bool camera = 2;
+  bool screen = 3;
+}
+message Participant {
+  ParticipantRef ref = 1;
+  string display_name = 2;
+  bool is_host = 3;
+  bool hand_raised = 4;
+  Permissions permissions = 5; // Required, even when all rights are false.
+}
+
+// On open send the entire nonempty roster in one ordinary Joined.
+message ParticipantsJoined { repeated Participant participants = 1; }
+message ParticipantsLeft { repeated ParticipantRef participants = 1; }
+
+enum Source {
+  SOURCE_UNSPECIFIED = 0;
+  SOURCE_MICROPHONE = 1;
+  SOURCE_CAMERA = 2;
+  SOURCE_SCREEN = 3;
+}
+message SetPermission {
+  ParticipantRef actor = 1;
+  ParticipantRef target = 2;
+  Source source = 3;
+  optional bool allowed = 4;
+}
+message HandChanged {
+  ParticipantRef participant = 1;
+  bool raised = 2;
+}
+message PermissionsChanged {
+  ParticipantRef target = 1;
+  Permissions permissions = 2;
+}
+
+enum ErrorCode {
+  ERROR_CODE_UNSPECIFIED = 0;
+  ERROR_CODE_INVALID_REQUEST = 1;
+  ERROR_CODE_FORBIDDEN = 2;
+  ERROR_CODE_STALE_SESSION = 3;
+  ERROR_CODE_UNAVAILABLE = 4;
+  ERROR_CODE_MEETING_ENDED = 5;
+}
+message Error {
+  ParticipantRef actor = 1; // Route only to this exact actor.
+  ErrorCode code = 2;
+}

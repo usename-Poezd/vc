@@ -1,0 +1,250 @@
+--- a/pkg/rtc/room.go
++++ b/pkg/rtc/room.go
+@@ -106,7 +106,8 @@
+ 
+ 	lock sync.RWMutex
+ 
+-	slots *room
++	slots   *room
++	control *RoomControl
+ 
+ 	protoRoom  *livekit.Room
+ 	internal   *livekit.RoomInternal
+@@ -314,6 +315,7 @@
+ 	}
+ 	r.trackManager = NewRoomTrackManager(r.logger)
+ 	r.slots = newRoom(r)
++	r.control = newRoomControl(r)
+ 	r.localParticipantListener = &localParticipantListener{room: r}
+ 	r.participantTelemetryListener = &participantTelemetryListener{room: r}
+ 
+@@ -488,6 +490,12 @@
+ 		}
+ 	}
+ 
++	if p, ok := participant.(*ParticipantImpl); ok && p.bridge != nil {
++		if err := r.control.registerBridge(p.bridge); err != nil {
++			return err
++		}
++	}
++
+ 	if r.FirstJoinedAt() == 0 && !participant.IsDependent() {
+ 		r.joinedAt.Store(time.Now().Unix())
+ 	}
+@@ -529,6 +531,9 @@
+ 	})
+ 
+ 	participant.AddOnClose(types.ParticipantCloseKeyJoinTimer, func(types.LocalParticipant) { joinTimer.Stop() })
++	if p, ok := participant.(*ParticipantImpl); ok && p.params.Control != nil {
++		p.AddOnClose("room-control", func(types.LocalParticipant) { r.control.leave(p) })
++	}
+ 
+ 	joinResponse := r.createJoinResponseLocked(participant, iceServers)
+ 	if err := r.slots.join(participant, joinResponse); err != nil {
+@@ -642,6 +653,9 @@
+ 	_ = p.SendRoomUpdate(r.ToProto())
+ 	p.ICERestart(iceConfig)
++	if local, ok := p.(*ParticipantImpl); ok && local.control != nil {
++		r.control.resume(local.control)
++	}
+ 
+ 	// check for simulated signal disconnect on resume
+ 	r.simulationLock.Lock()
+ 	if timeout, ok := r.disconnectSignalOnResumeParticipants[p.Identity()]; ok {
+@@ -863,6 +874,9 @@
+ 		_ = p.Close(true, participantCloseReason, false)
+ 	}
+ 
++	if r.control != nil {
++		r.control.workers.Wait()
++	}
+ 	r.slots.Close()
+ 	r.protoProxy.Stop()
+ 
+@@ -1321,6 +1335,9 @@
+ 	switch p.State() {
+ 	case livekit.ParticipantInfo_ACTIVE:
+ 		r.slots.sendMap(p)
++		if local, ok := p.(*ParticipantImpl); ok && local.control != nil {
++			r.control.active(local.control)
++		}
+ 		// subscribe participant to existing published tracks
+ 		r.subscribeToExistingTracks(p, false)
+ 
+--- a/pkg/rtc/participant.go
++++ b/pkg/rtc/participant.go
+@@ -205,6 +205,7 @@
+ 	SimTracks                         map[uint32]interceptor.SimulcastTrackInfo
+ 	Grants                            *auth.ClaimGrants
+ 	BridgeNetwork                     string
++	Control                           *RoomControl
+ 	TokenExpiresAt                    time.Time
+ 	APIKey                            string
+ 	InitialVersion                    uint32
+@@ -269,7 +270,9 @@
+ 	// 64it atomics need to be at the front of a struct
+ 	timedVersion utils.TimedVersion
+ 
+-	params ParticipantParams
++	params  ParticipantParams
++	control *Participant
++	bridge  *Bridge
+ 
+ 	participantListener atomic.Pointer[types.LocalParticipantListener]
+ 	telemetryListener   atomic.Pointer[types.ParticipantTelemetryListener]
+@@ -433,6 +436,13 @@
+ 		}),
+ 	}
++	if params.Control != nil {
++		if id := params.Grants.Attributes["vks_link_id"]; id != "" {
++			p.bridge = &Bridge{ID: id, Owner: p, stop: make(chan struct{})}
++		} else {
++			p.control = &Participant{Local: p, ready: make(chan struct{})}
++		}
++	}
+ 	p.setupSignalling()
+ 
+ 	p.id.Store(params.SID)
+ 	p.setListener(params.ParticipantListener)
+@@ -1055,7 +1057,7 @@
+ 		Version:          v,
+ 		Permission:       grants.Video.ToPermission(),
+ 		Metadata:         grants.Metadata,
+-		Attributes:       grants.Attributes,
++		Attributes:       publicControlAttrs(grants.Attributes),
+ 		Region:           p.params.Region,
+ 		IsPublisher:      p.IsPublisher(),
+ 		Kind:             grants.GetParticipantKind(),
+@@ -2344,6 +2354,7 @@
+ 		DatachannelDataTrackTargetLatency: p.params.DatachannelDataTrackTargetLatency,
+ 		Logger:                            p.params.Logger.WithComponent(sutils.ComponentTransport),
++		bridge:                            p.bridge,
+ 		PublisherHandler:                  pth,
+ 		SubscriberHandler:                 sth,
+ 		DataChannelStats:                  p.dataChannelStats,
+ 		UseOneShotSignallingMode:          p.params.UseOneShotSignallingMode,
+@@ -2687,7 +2689,7 @@
+ }
+ 
+ func (p *ParticipantImpl) onReceivedDataMessage(kind livekit.DataPacket_Kind, data []byte) {
+-	if p.IsDisconnected() || !p.CanPublishData() {
++	if p.IsDisconnected() || !p.CanPublishData() && (p.params.Control == nil || len(data) > 16<<10) {
+ 		return
+ 	}
+ 
+@@ -2759,6 +2761,10 @@
+ 		p.reliableDataInfo.lastPubReliableSeq.Store(dp.Sequence)
+ 	}
+ 
++	if p.control.handleRequest(kind, dp.GetUser()) || !p.CanPublishData() {
++		return
++	}
++
+ 	// trust the channel that it came in as the source of truth
+ 	dp.Kind = kind
+ 
+@@ -4800,6 +4809,9 @@
+ 	p.reliableDataInfo.joiningUnsequencedDropped = 0
+ 
+ 	p.reliableDataInfo.joiningMessageFirstSeqs = make(map[livekit.ParticipantID]uint32)
++	if !p.reliableDataInfo.canWriteReliable && p.control != nil {
++		close(p.control.ready)
++	}
+ 	p.reliableDataInfo.canWriteReliable = true
+ 	p.reliableDataInfo.joiningMessageLock.Unlock()
+ }
+--- a/pkg/rtc/transportmanager.go
++++ b/pkg/rtc/transportmanager.go
+@@ -94,6 +94,7 @@
+ 	DatachannelLossyTargetLatency     time.Duration
+ 	DatachannelDataTrackTargetLatency time.Duration
+ 	Logger                            logger.Logger
++	bridge                            *Bridge
+ 	PublisherHandler                  transport.Handler
+ 	SubscriberHandler                 transport.Handler
+ 	DataChannelStats                  *BytesTrackStats
+@@ -169,6 +170,7 @@
+ 		Migration:                         params.Migration,
+ 		AllowPlayoutDelay:                 params.AllowPlayoutDelay,
+ 		Transport:                         livekit.SignalTarget_PUBLISHER,
++		bridge:                            params.bridge,
+ 		Handler:                           TransportManagerTransportHandler{params.PublisherHandler, t, lgr},
+ 		UseOneShotSignallingMode:          params.UseOneShotSignallingMode,
+ 		DataChannelMaxBufferedAmount:      params.DataChannelMaxBufferedAmount,
+--- a/pkg/rtc/transport.go
++++ b/pkg/rtc/transport.go
+@@ -327,6 +327,7 @@
+ 	EnabledSubscribeCodecs            []*livekit.Codec
+ 	Logger                            logger.Logger
+ 	Transport                         livekit.SignalTarget
++	bridge                            *Bridge
+ 	SimTracks                         map[uint32]sfuinterceptor.SimulcastTrackInfo
+ 	ClientInfo                        ClientInfo
+ 	IsOfferer                         bool
+@@ -419,6 +419,10 @@
+ 	if params.DatachannelMaxReceiverBufferSize > 0 {
+ 		se.SetSCTPMaxReceiveBufferSize(uint32(params.DatachannelMaxReceiverBufferSize))
+ 	}
++	if params.bridge != nil {
++		se.SetSCTPMaxMessageSize(controlFrameSize)
++		se.SetSCTPMaxReceiveBufferSize(1 << 20)
++	}
+ 	if params.FireOnTrackBySdp {
+ 		se.SetFireOnTrackBeforeFirstRTP(true)
+ 	}
+@@ -986,6 +991,14 @@
+ 	dc.OnClose(release)
+ 	dc.OnOpen(func() {
+ 		t.params.Logger.Infow("data channel open", zap.Inline(dataChannelLogObject{dc}))
++		if dc.Label() == controlLabel {
++			defer release()
++			defer dc.Close()
++			if b := t.params.bridge; b != nil {
++				b.serve(dc)
++			}
++			return
++		}
+ 		var kind livekit.DataPacket_Kind
+ 		var isDataTrack bool
+ 		var isUnlabeled bool
+@@ -1672,7 +1680,10 @@
+ 	if t.params.DatachannelSlowThreshold == 0 && t.params.DataChannelMaxBufferedAmount > 0 && dc.BufferedAmountGetter().BufferedAmount() > t.params.DataChannelMaxBufferedAmount {
+ 		return ErrDataChannelBufferFull
+ 	}
+-	_, err := dc.WriteWithBufferLimit(data, limits.MaxDataChannelBufferedAmount)
++	n, err := dc.WriteWithBufferLimit(data, limits.MaxDataChannelBufferedAmount)
++	if err == nil && n != len(data) {
++		return io.ErrShortWrite
++	}
+ 	if errors.Is(err, datachannel.ErrDataChannelBufferFull) {
+ 		// fail the connection instead of silently dropping reliable data
+ 		t.failOnLimit("data channel send buffer limit exceeded")
+--- a/pkg/service/roommanager.go
++++ b/pkg/service/roommanager.go
+@@ -348,6 +348,10 @@
+ 	apiKey, _, _ := r.getFirstKeyPair()
+ 
+ 	participant := room.GetParticipant(pi.Identity)
++	control, err := room.ControlFor(pi, participant)
++	if err != nil {
++		return err
++	}
+ 	if participant != nil {
+ 		// When reconnecting, it means WS has interrupted but underlying peer connection is still ok in this state,
+ 		// we'll keep the participant SID, and just swap the sink for the underlying connection
+@@ -534,6 +538,7 @@
+ 		SubscribeEnabledCodecs:   enabledCodecs,
+ 		Grants:                   pi.Grants,
+ 		BridgeNetwork:            bridge.Network,
++		Control:                  control,
+ 		TokenExpiresAt:           pi.TokenExpiresAt,
+ 		APIKey:                   pi.APIKey,
+ 		Reconnect:                pi.Reconnect,
+@@ -1211,6 +1216,6 @@
+ 	}
+ 
+-	grants := participant.ClaimGrants()
++	grants := rtc.ControlTokenGrants(participant)
+ 
+ 	// Preserve the original token's expiry
+ 	validFor := tokenDefaultTTL
