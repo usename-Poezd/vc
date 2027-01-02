@@ -35,10 +35,11 @@ const (
 
 var idPattern = regexp.MustCompile(`^[A-Za-z0-9_-]{1,128}$`)
 
+// Session принадлежит одной горутине. Она вызывает Connect и Close по одному разу.
+// Из других горутин сессию останавливают отменой родительского контекста.
 type Session struct {
 	ctx    context.Context
 	cancel context.CancelCauseFunc
-	mu     sync.Mutex // Close ждёт выхода обоих Connect после отмены.
 
 	writers sync.WaitGroup
 
@@ -87,9 +88,9 @@ type RoutingTable struct {
 	routes  map[*lksdk.RemoteTrackPublication]*Route
 }
 
-func NewSession() *Session {
-	// Завершение gRPC Start не должно останавливать сессию.
-	ctx, cancel := context.WithCancelCause(context.Background())
+// NewSession принимает контекст связи, а не отдельного gRPC-запроса Start.
+func NewSession(parent context.Context) *Session {
+	ctx, cancel := context.WithCancelCause(parent)
 	return &Session{
 		ctx: ctx, cancel: cancel,
 		local:  &Connection{ready: make(chan struct{}), send: make(chan []byte, controlQueueSize)},
@@ -100,17 +101,21 @@ func NewSession() *Session {
 	}
 }
 
-// Connect вызывается один раз. Успех означает готовность обоих транспортов.
+// Done сигнализирует об остановке сессии, но не о завершении Close.
+func (s *Session) Done() <-chan struct{} {
+	return s.ctx.Done()
+}
+
+// Err возвращает причину остановки сессии или nil, пока она работает.
+func (s *Session) Err() error {
+	return context.Cause(s.ctx)
+}
+
+// Успех Connect означает готовность обоих транспортов.
 // Начало RTP и синхронизация участников не входят в условие CONNECTED.
 func (s *Session) Connect(localURL, localToken, remoteURL, remoteToken string) error {
-	s.mu.Lock()
-	if err := context.Cause(s.ctx); err != nil {
-		s.mu.Unlock()
+	if err := s.Err(); err != nil {
 		return err
-	}
-	if s.local.room != nil {
-		s.mu.Unlock()
-		return errors.New("session already connected")
 	}
 
 	// Таймаут из clean-upstream ограничивает только запуск.
@@ -130,9 +135,7 @@ func (s *Session) Connect(localURL, localToken, remoteURL, remoteToken string) e
 	}
 	if err != nil {
 		s.cancel(err)
-		s.mu.Unlock()
-		s.Close()
-		return context.Cause(s.ctx)
+		return s.Err()
 	}
 
 	// Обе стороны готовы. Только эти две горутины вызывают Send.
@@ -158,9 +161,6 @@ func (s *Session) Connect(localURL, localToken, remoteURL, remoteToken string) e
 		})
 	}
 
-	// При потере транспорта закрываем обе стороны вне callback SDK.
-	context.AfterFunc(s.ctx, s.Close)
-	s.mu.Unlock()
 	return nil
 }
 
@@ -567,11 +567,9 @@ func (r *Route) Run() error {
 	}
 }
 
-// Close можно вызывать повторно, в том числе во время Connect.
+// Close вызывает владелец после возврата Connect, в том числе при ошибке.
 func (s *Session) Close() {
 	s.cancel(context.Canceled)
-	s.mu.Lock()
-	defer s.mu.Unlock()
 
 	// Отмена выше разбудит WaitReady и прервёт чтение RTP. Больше не
 	// принимаем маршруты и оставляем Room живыми до конца UnpublishTrack.
@@ -583,12 +581,10 @@ func (s *Session) Close() {
 	for _, c := range []*Connection{s.local, s.remote} {
 		if c.dc != nil {
 			_ = c.dc.Close()
-			c.dc = nil
 		}
 		if c.room != nil {
 			c.room.Disconnect()
 			<-c.room.Done()
-			c.room = nil
 		}
 	}
 
