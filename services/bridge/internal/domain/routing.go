@@ -179,11 +179,11 @@ func (r *Route) Run() error {
 			return err
 		}
 
-		if !track.IsBound() {
-			continue
-		}
 		// Выходные ID известны только после Bind и не меняются до конца маршрута.
 		if ids == nil {
+			if !track.IsBound() {
+				continue
+			}
 			ids = extensionIDs(receiver.GetParameters().HeaderExtensions, track.HeaderExtensions())
 		}
 
