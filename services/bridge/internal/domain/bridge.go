@@ -12,6 +12,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-logr/logr"
@@ -78,8 +79,8 @@ type Route struct {
 	input  *Input
 	output *Output
 
-	// ID на входе → ID на выходе. Под output.mu заменяем карту целиком.
-	extensions map[uint8]uint8
+	// ID на входе → ID на выходе. После Store карту не изменяем.
+	extensions atomic.Pointer[map[uint8]uint8]
 }
 
 type RoutingTable struct {
@@ -462,13 +463,13 @@ func (r *Route) Run() error {
 				}
 			}
 		}
-		r.extensions = ids
+		r.extensions.Store(&ids)
 	})
 	track.OnUnbind(func() {
 		out.mu.Lock()
 		// SDK вызывает callback асинхронно. Трек мог снова пройти Bind.
 		if !track.IsBound() {
-			r.extensions = nil
+			r.extensions.Store(nil)
 		}
 		out.mu.Unlock()
 	})
@@ -536,9 +537,7 @@ func (r *Route) Run() error {
 			return err
 		}
 
-		out.mu.Lock()
-		ids := r.extensions
-		out.mu.Unlock()
+		ids := r.extensions.Load()
 		if ids == nil || !track.IsBound() {
 			continue
 		}
@@ -548,7 +547,7 @@ func (r *Route) Run() error {
 		packet.Extensions = rewritten[:0]
 		packet.Extension = false
 		packet.ExtensionProfile = 0
-		for from, to := range ids {
+		for from, to := range *ids {
 			data := header.GetExtension(from)
 			if data == nil {
 				continue
