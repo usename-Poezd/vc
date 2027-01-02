@@ -6,7 +6,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/livekit/protocol/livekit"
@@ -25,9 +24,6 @@ type Route struct {
 
 	input  *Input
 	output *Output
-
-	// ID на входе → ID на выходе. После Store карту не изменяем.
-	extensions atomic.Pointer[map[uint8]uint8]
 }
 
 type RoutingTable struct {
@@ -114,43 +110,10 @@ func (r *Route) Run() error {
 	}
 	out.track = track
 
-	// Выходные ID известны только после Bind. MID, RID и TWCC остаются
-	// на своём транспорте. Нулевой ID означает отсутствие расширения на выходе.
 	receiver := in.publication.Receiver()
 	if receiver == nil || in.publication.TrackRemote() != in.track {
 		return nil
 	}
-	track.OnBind(func() {
-		out.mu.Lock()
-		defer out.mu.Unlock()
-		if r.ctx.Err() != nil || !track.IsBound() {
-			return
-		}
-		incoming := receiver.GetParameters().HeaderExtensions
-		outgoing := track.HeaderExtensions()
-		ids := make(map[uint8]uint8, 2)
-		for _, src := range incoming {
-			if (src.URI != sdp.AudioLevelURI && src.URI != dependencyDescriptorURI) || src.ID < 1 || src.ID > 255 {
-				continue
-			}
-			ids[uint8(src.ID)] = 0
-			for _, dst := range outgoing {
-				if dst.URI == src.URI && dst.ID > 0 && dst.ID <= 255 {
-					ids[uint8(src.ID)] = uint8(dst.ID)
-					break
-				}
-			}
-		}
-		r.extensions.Store(&ids)
-	})
-	track.OnUnbind(func() {
-		out.mu.Lock()
-		// SDK вызывает callback асинхронно. Трек мог снова пройти Bind.
-		if !track.IsBound() {
-			r.extensions.Store(nil)
-		}
-		out.mu.Unlock()
-	})
 
 	// Публикуем трек от имени исходного автора. SDK переносит только
 	// метаданные медиа, а идентификаторы нового транспорта создаёт сам.
@@ -195,6 +158,7 @@ func (r *Route) Run() error {
 	// Буфер и пакет переиспользуем до конца маршрута.
 	var buf [1500]byte // Стандартный ReceiveMTU Pion.
 	var packet rtp.Packet
+	var ids map[uint8]uint8
 	// Отдельный буфер позволяет менять ID местами, не затирая входные данные.
 	var rewritten [2]rtp.Extension
 	for {
@@ -215,9 +179,12 @@ func (r *Route) Run() error {
 			return err
 		}
 
-		ids := r.extensions.Load()
-		if ids == nil || !track.IsBound() {
+		if !track.IsBound() {
 			continue
+		}
+		// Выходные ID известны только после Bind и не меняются до конца маршрута.
+		if ids == nil {
+			ids = extensionIDs(receiver.GetParameters().HeaderExtensions, track.HeaderExtensions())
 		}
 
 		// Расширения переносим по ID. SSRC и payload type заменит Pion.
@@ -225,7 +192,7 @@ func (r *Route) Run() error {
 		packet.Extensions = rewritten[:0]
 		packet.Extension = false
 		packet.ExtensionProfile = 0
-		for from, to := range *ids {
+		for from, to := range ids {
 			data := header.GetExtension(from)
 			if data == nil {
 				continue
@@ -251,4 +218,23 @@ func (r *Route) Run() error {
 		// Возвращаем входной срез расширений для следующего Unmarshal.
 		packet.Extensions = header.Extensions
 	}
+}
+
+// MID, RID и TWCC остаются на своём транспорте. Нулевой ID означает,
+// что расширение не согласовано на выходе.
+func extensionIDs(incoming, outgoing []webrtc.RTPHeaderExtensionParameter) map[uint8]uint8 {
+	ids := make(map[uint8]uint8, 2)
+	for _, src := range incoming {
+		if (src.URI != sdp.AudioLevelURI && src.URI != dependencyDescriptorURI) || src.ID < 1 || src.ID > 255 {
+			continue
+		}
+		ids[uint8(src.ID)] = 0
+		for _, dst := range outgoing {
+			if dst.URI == src.URI && dst.ID > 0 && dst.ID <= 255 {
+				ids[uint8(src.ID)] = uint8(dst.ID)
+				break
+			}
+		}
+	}
+	return ids
 }
