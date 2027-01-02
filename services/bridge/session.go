@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
 	"github.com/livekit/protocol/logger"
@@ -129,6 +130,7 @@ func (s *session) callbacks() *lksdk.RoomCallback {
 	cb := lksdk.NewRoomCallback()
 	cb.OnDisconnected = func() { s.fail(linkFailure("room disconnected")) }
 	cb.OnReconnecting = func() { s.fail(linkFailure("room reconnecting")) }
+	cb.OnSignalReconnecting = cb.OnReconnecting
 	cb.OnRoomMoved = func(string, string) { s.fail(linkFailure("room moved")) }
 	cb.OnParticipantConnected = func(*lksdk.RemoteParticipant) { s.wake() }
 	cb.OnParticipantDisconnected = cb.OnParticipantConnected
@@ -189,7 +191,8 @@ func (s *session) connect(local, remote []interceptor.Factory) bool {
 }
 
 func (s *session) join(r *lksdk.Room, c *control, url, token string, factories []interceptor.Factory) error {
-	if err := r.JoinWithTokenContext(s.ctx, url, token, lksdk.WithAutoSubscribe(false), lksdk.WithDisableRegionDiscovery(),
+	if err := r.JoinWithContextAndToken(s.ctx, url, token, lksdk.WithAutoSubscribe(false), lksdk.WithDisableRegionDiscovery(),
+		lksdk.WithConnectTimeout(15*time.Second),
 		lksdk.WithInterceptors(factories), lksdk.WithIncludeDefaultInterceptors(true)); err != nil {
 		return err
 	}
@@ -218,7 +221,7 @@ func (s *session) join(r *lksdk.Room, c *control, url, token string, factories [
 		pc.OnConnectionStateChange(watch)
 		watch(pc.ConnectionState())
 	}
-	if err := p.EnsurePublisherConnected(); err != nil {
+	if err := p.EnsurePublisherConnected(s.ctx); err != nil {
 		return err
 	}
 	for _, ch := range []chan struct{}{ready[0], ready[1], c.open} {

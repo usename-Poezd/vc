@@ -1,7 +1,6 @@
 // Package bridge описывает подключение одной конференции к двум LiveKit.
 // Пересылка RTP, mute и запросы ключевых кадров. Управление слоями SVC не реализовано.
-// Для server-sdk-go v2.16.0 нужны services/bridge/livekit.patch из clean-upstream
-// затем livekit-header-extensions.patch и livekit-relay-track-info.patch. Pion без изменений.
+// Патчи server-sdk-go v2.20.1 из patches применяет bridge-go.sh. Pion без изменений.
 package bridge
 
 import (
@@ -262,6 +261,7 @@ func (c *Connection) Connect(
 
 	cb.OnDisconnected = func() { fail(errors.New("room disconnected")) }
 	cb.OnReconnecting = func() { fail(errors.New("room reconnecting")) }
+	cb.OnSignalReconnecting = cb.OnReconnecting
 	cb.OnRoomMoved = func(string, string) { fail(errors.New("room moved")) }
 	c.room = lksdk.NewRoom(cb)
 	// При отказе Join SDK может записать HTTP-заголовок с JWT в лог.
@@ -302,7 +302,7 @@ func (c *Connection) Connect(
 				fail(errors.New("invalid control frame"))
 				return
 			}
-			// Pion v4.2.6 уже выделяет отдельный срез для каждого сообщения.
+			// Pion выделяет отдельный срез для каждого сообщения.
 			select {
 			case dst.send <- msg.Data:
 			default:
@@ -316,7 +316,8 @@ func (c *Connection) Connect(
 	})
 
 	// 3. Входим в комнату без автоматической подписки на треки.
-	err := c.room.JoinWithTokenContext(ctx, url, token,
+	err := c.room.JoinWithContextAndToken(ctx, url, token,
+		lksdk.WithConnectTimeout(15*time.Second),
 		lksdk.WithAutoSubscribe(false),
 		lksdk.WithDisableRegionDiscovery(),
 	)
@@ -330,7 +331,7 @@ func (c *Connection) Connect(
 		return errors.New("missing peer connection")
 	}
 	subscriberReady := watch(sub)
-	if err := self.EnsurePublisherConnected(); err != nil {
+	if err := self.EnsurePublisherConnected(ctx); err != nil {
 		return err
 	}
 

@@ -1,146 +1,88 @@
-diff --git a/engine.go b/engine.go
-index b603ef3..6c5f6ff 100644
 --- a/engine.go
 +++ b/engine.go
-@@ -104,6 +104,8 @@ type RTCEngine struct {
+@@ -122,6 +122,7 @@
  	publisher             *PCTransport
  	pendingPublisherOffer webrtc.SessionDescription
  	subscriber            *PCTransport
 +	publisherInitializer  func(*webrtc.PeerConnection) error
-+	publisherContext      context.Context
  
  	signalling      signalling.Signalling
  	signalHandler   signalling.SignalHandler
-@@ -132,6 +134,9 @@ type RTCEngine struct {
- 	connParams *signalling.ConnectParams
+@@ -150,6 +151,7 @@
+ 	subscriberPrimary bool
+ 	hasPublish        atomic.Bool
+ 	closed            atomic.Bool
++	done              chan struct{}
  
- 	joinTimeout time.Duration
-+	closeCtx    context.Context
-+	closeCancel context.CancelFunc
-+	done        chan struct{}
+ 	dataCryptor *e2ee.DataCryptor // E2EE data channel encryption (nil = disabled)
  
- 	onClose     []func()
- 	onCloseLock sync.Mutex
-@@ -142,6 +147,7 @@ func NewRTCEngine(
- 	engineHandler engineHandler,
- 	getLocalParticipantSID func() string,
- ) *RTCEngine {
-+	closeCtx, closeCancel := context.WithCancel(context.Background())
- 	e := &RTCEngine{
- 		log:                      logger,
- 		useSinglePeerConnection:  useSinglePeerConnection,
-@@ -149,6 +155,9 @@ func NewRTCEngine(
- 		cbGetLocalParticipantSID: getLocalParticipantSID,
+@@ -175,6 +177,7 @@
  		trackPublishedListeners:  make(map[string]chan *livekit.TrackPublishedResponse),
- 		joinTimeout:              15 * time.Second,
-+		closeCtx:                 closeCtx,
-+		closeCancel:              closeCancel,
-+		done:                     make(chan struct{}),
+ 		pendingRequests:          make(map[uint32]chan proto.Message),
  		reliableMsgSeq:           1,
++		done:                     make(chan struct{}),
+ 		connectionManager:        newConnectionManager(regionProvider),
  	}
- 	if !useSinglePeerConnection {
-@@ -197,6 +206,20 @@ func (e *RTCEngine) JoinContext(
- 	token string,
- 	connectParams *signalling.ConnectParams,
- ) (bool, error) {
-+	e.pclock.Lock()
-+	e.publisherContext = ctx
-+	e.pclock.Unlock()
-+	ctx, cancel := context.WithCancel(ctx)
-+	stopClose := context.AfterFunc(e.closeCtx, cancel)
-+	defer stopClose()
-+	defer cancel()
-+	if e.closed.Load() {
-+		return false, ErrAborted
-+	}
-+	if err := ctx.Err(); err != nil {
-+		return false, err
-+	}
-+
- 	e.url = url
- 	e.token.Store(token)
- 	e.connParams = connectParams
-@@ -207,7 +230,14 @@ func (e *RTCEngine) JoinContext(
- 	)
- 	if e.signalling.PublishInJoin() {
- 		e.pclock.Lock()
--		e.createPublisherPCLocked(webrtc.Configuration{})
-+		if e.closed.Load() {
-+			e.pclock.Unlock()
-+			return false, ErrAborted
-+		}
-+		if err = e.createPublisherPCLocked(webrtc.Configuration{}); err != nil {
-+			e.pclock.Unlock()
-+			return false, err
-+		}
- 
- 		publisherOffer, err = e.publisher.GetLocalOffer()
+ 	e.signalHandler = signalling.NewSignalHandler(signalling.SignalHandlerParams{
+@@ -319,6 +322,10 @@
+ 		)
+ 		joinCtxCancel()
  		if err != nil {
-@@ -219,13 +249,16 @@ func (e *RTCEngine) JoinContext(
- 	}
++			if e.publisherInitializer != nil {
++				// Bridge owns both PCs until Disconnect and never retries a failed join.
++				return err
++			}
+ 			e.log.Infow("signal transport join failed", "error", err, "attempt", attempt, "connParams", connParams)
  
- 	if err = e.signalTransport.Join(ctx, url, token, *connectParams, nil, publisherOffer); err != nil {
-+		if ctx.Err() != nil {
-+			return false, ctx.Err()
-+		}
- 		if verr := e.validate(ctx, url, token, connectParams, ""); verr != nil {
- 			return false, verr
+ 			validateCtx, validateCtxCancel := context.WithTimeout(context.Background(), attempt.validateTimeout)
+@@ -348,7 +355,10 @@
+ 		if deadline, ok := joinCtx.Deadline(); ok {
+ 			timeout = max(0, time.Until(deadline))
  		}
- 		return false, ErrCannotConnectSignal
- 	}
- 
--	if err = e.waitUntilConnected(); err != nil {
-+	if err = e.waitUntilConnected(ctx); err != nil {
- 		return false, err
- 	}
- 
-@@ -243,8 +276,10 @@ func (e *RTCEngine) Close() {
- 	if !e.closed.CompareAndSwap(false, true) {
- 		return
- 	}
-+	e.closeCancel()
+-		if err = e.waitUntilConnected(timeout); err != nil {
++		if err = waitUntilConnected(attempt.ctx, timeout, e.IsConnected); err != nil {
++			if e.publisherInitializer != nil {
++				return err
++			}
+ 			e.cleanupConnection()
+ 			errorToReport = err
+ 			cleanupPublish()
+@@ -389,6 +399,7 @@
+ 	e.pclock.Unlock()
  
  	go func() {
 +		defer close(e.done)
- 		for e.reconnecting.Load() {
+ 		for e.connectionManager.isRecovering() {
  			time.Sleep(50 * time.Millisecond)
  		}
-@@ -258,11 +293,21 @@ func (e *RTCEngine) Close() {
- 			onCloseHandler()
- 		}
+@@ -404,9 +415,15 @@
  
--		if publisher, ok := e.Publisher(); ok {
-+		e.pclock.Lock()
-+		publisher, subscriber := e.publisher, e.subscriber
-+		waitForPCs := e.publisherInitializer != nil
-+		e.pclock.Unlock()
-+		if publisher != nil {
+ 		if publisher, ok := e.Publisher(); ok {
  			_ = publisher.Close()
-+			if waitForPCs {
++			if e.publisherInitializer != nil {
 +				_ = publisher.pc.GracefulClose()
 +			}
  		}
--		if subscriber, ok := e.Subscriber(); ok {
-+		if subscriber != nil {
+ 		if subscriber, ok := e.Subscriber(); ok {
  			_ = subscriber.Close()
-+			if waitForPCs {
++			if e.publisherInitializer != nil {
 +				_ = subscriber.pc.GracefulClose()
 +			}
  		}
  
  		e.signalTransport.Close()
-@@ -316,6 +361,9 @@ func (e *RTCEngine) configure(
+@@ -460,6 +477,9 @@
  	e.pclock.Lock()
  	defer e.pclock.Unlock()
  
 +	if e.closed.Load() {
 +		return ErrAborted
 +	}
+ 	e.iceProxyDialer.setICEServers(iceServers)
+ 
  	if subscriberPrimary != nil {
- 		e.subscriberPrimary = *subscriberPrimary
- 	}
-@@ -420,6 +468,9 @@ func (e *RTCEngine) createPublisherPCLocked(configuration webrtc.Configuration)
- 	e.reliableDC.OnMessage(e.handleDataPacket)
+@@ -590,6 +610,9 @@
+ 	e.dataTrackSender.setDataChannel(e.dataTrackDC)
  	e.dclock.Unlock()
  
 +	if e.publisherInitializer != nil {
@@ -149,169 +91,54 @@ index b603ef3..6c5f6ff 100644
  	return nil
  }
  
-@@ -549,7 +600,10 @@ func (e *RTCEngine) GetDataChannelSub(kind livekit.DataPacket_Kind) *webrtc.Data
- 	return e.lossyDCSub
- }
- 
--func waitUntilConnected(d time.Duration, test func() bool) error {
-+func waitUntilConnected(ctx context.Context, d time.Duration, test func() bool) error {
-+	if err := ctx.Err(); err != nil {
-+		return err
-+	}
- 	if test() {
- 		return nil
- 	}
-@@ -560,6 +614,8 @@ func waitUntilConnected(d time.Duration, test func() bool) error {
- 	defer ticker.Stop()
- 	for {
- 		select {
-+		case <-ctx.Done():
-+			return ctx.Err()
- 		case <-timeout.C:
- 			return ErrConnectionTimeout
- 		case <-ticker.C:
-@@ -570,8 +626,8 @@ func waitUntilConnected(d time.Duration, test func() bool) error {
- 	}
- }
- 
--func (e *RTCEngine) waitUntilConnected() error {
--	return waitUntilConnected(e.joinTimeout, func() bool {
-+func (e *RTCEngine) waitUntilConnected(ctx context.Context) error {
-+	return waitUntilConnected(ctx, e.joinTimeout, func() bool {
- 		if e.IsConnected() {
- 			e.requiresFullReconnect.Store(false)
- 			return true
-@@ -583,13 +639,21 @@ func (e *RTCEngine) waitUntilConnected() error {
- func (e *RTCEngine) ensurePublisherConnected(ensureDataReady bool) error {
- 	e.pclock.Lock()
- 	subscriberPrimary := e.subscriberPrimary
-+	ctx := e.closeCtx
-+	if e.publisherInitializer != nil && e.publisherContext != nil {
-+		ctx = e.publisherContext
-+	}
- 	e.pclock.Unlock()
-+	ctx, cancel := context.WithCancel(ctx)
-+	stopClose := context.AfterFunc(e.closeCtx, cancel)
-+	defer stopClose()
-+	defer cancel()
- 	if !subscriberPrimary {
--		return e.waitUntilConnected()
-+		return e.waitUntilConnected(ctx)
+@@ -986,6 +1009,12 @@
+ 		return
  	}
  
- 	var negotiated bool
--	return waitUntilConnected(e.joinTimeout, func() bool {
-+	return waitUntilConnected(ctx, e.joinTimeout, func() bool {
- 		if publisher, ok := e.Publisher(); ok {
- 			if publisher.IsConnected() && (!ensureDataReady || e.dataPubChannelReady()) {
- 				return true
-@@ -691,8 +755,20 @@ func (e *RTCEngine) readDataPacket(msg webrtc.DataChannelMessage) (*livekit.Data
- }
- 
- func (e *RTCEngine) handleDisconnect(fullReconnect bool) {
-+	if e.closed.Load() {
-+		return
-+	}
-+
-+	e.pclock.Lock()
-+	hasInitializer := e.publisherInitializer != nil
-+	e.pclock.Unlock()
-+	if hasInitializer {
++	// A bridge cannot resume its control channel on a replacement transport.
++	if e.publisherInitializer != nil {
 +		e.engineHandler.OnResuming()
 +		return
 +	}
 +
- 	// do not retry until fully connected
--	if e.closed.Load() || !e.hasConnected.Load() {
-+	if !e.hasConnected.Load() {
- 		return
- 	}
- 
-@@ -779,7 +855,7 @@ func (e *RTCEngine) resumeConnection() error {
- 		}
- 	}
- 
--	if err = e.waitUntilConnected(); err != nil {
-+	if err = e.waitUntilConnected(e.closeCtx); err != nil {
- 		return err
- 	}
- 
-diff --git a/localparticipant.go b/localparticipant.go
-index 810f439..f3926c8 100644
+ 	// requestRecovery applies the transition and reports whether this call must
+ 	// start the worker; if one is already running it will act on the new state.
+ 	if !e.connectionManager.requestRecovery(fullReconnect, regionSettings) {
 --- a/localparticipant.go
 +++ b/localparticipant.go
-@@ -56,6 +56,21 @@ func newLocalParticipant(engine *RTCEngine, roomcallback *RoomCallback, serverIn
- 	}
+@@ -15,6 +15,7 @@
+ package lksdk
+ 
+ import (
++	"context"
+ 	"fmt"
+ 	"mime"
+ 	"os"
+@@ -730,6 +731,17 @@
+ 	return err
  }
  
-+// EnsurePublisherConnected negotiates the publisher even without media tracks.
-+// Disconnect interrupts the connection wait.
-+func (p *LocalParticipant) EnsurePublisherConnected() error {
-+	return p.engine.ensurePublisherConnected(true)
-+}
-+
-+// SetPublisherInitializer installs a hook that runs before the publisher's first offer.
-+// Set it before Join. The hook runs under the engine's peer connection lock and
-+// must not call SDK peer connection getters. A room with this hook does not reconnect.
++// SetPublisherInitializer installs a hook before Join, run under the peer
++// connection lock before the first offer. Such rooms do not reconnect.
 +func (p *LocalParticipant) SetPublisherInitializer(f func(*webrtc.PeerConnection) error) {
-+	p.engine.pclock.Lock()
 +	p.engine.publisherInitializer = f
-+	p.engine.pclock.Unlock()
 +}
 +
- // PublishTrack publishes a local track to the room.
- // The track will be available to other participants in the room.
- func (p *LocalParticipant) PublishTrack(track webrtc.TrackLocal, opts *TrackPublicationOptions, pubOpts ...LocalTrackPublishOption) (*LocalTrackPublication, error) {
-@@ -172,6 +187,11 @@ func (p *LocalParticipant) PublishTrack(track webrtc.TrackLocal, opts *TrackPubl
- 			p.log.Warnw("backup codec publication with encryption is not supported, ignoring backup codec", nil)
- 		}
- 	}
-+	if configurable, ok := track.(interface {
-+		ConfigurePublication(*livekit.AddTrackRequest)
-+	}); ok {
-+		configurable.ConfigurePublication(req)
-+	}
- 	if err := p.engine.SendAddTrack(req); err != nil {
- 		return nil, err
- 	}
-diff --git a/room.go b/room.go
-index 5ce20a4..a79e38a 100644
++// EnsurePublisherConnected negotiates the publisher even without media tracks.
++func (p *LocalParticipant) EnsurePublisherConnected(ctx context.Context) error {
++	return p.engine.ensurePublisherConnected(ctx, true)
++}
++
+ // GetSubscriberPeerConnection is a power-user API that gives access to the underlying subscriber peer connection.
+ // Subscribed tracks are received using this PeerConnection.
+ func (p *LocalParticipant) GetSubscriberPeerConnection() *webrtc.PeerConnection {
 --- a/room.go
 +++ b/room.go
-@@ -334,8 +334,12 @@ func (r *Room) Join(url string, info ConnectInfo, opts ...ConnectOption) error {
- 
- // JoinWithToken - customize participant options by generating your own token
- func (r *Room) JoinWithToken(url, token string, opts ...ConnectOption) error {
--	ctx := context.TODO()
-+	return r.JoinWithTokenContext(context.TODO(), url, token, opts...)
-+}
- 
-+// JoinWithTokenContext joins with cancellable signaling and peer connection waits.
-+// Disable region discovery when the caller must also bound cloud region lookup.
-+func (r *Room) JoinWithTokenContext(ctx context.Context, url, token string, opts ...ConnectOption) error {
- 	params := &signalling.ConnectParams{
- 		AutoSubscribe: true,
- 	}
-@@ -374,7 +378,13 @@ func (r *Room) JoinWithToken(url, token string, opts ...ConnectOption) error {
- 						"retrying in", d,
- 						"url", bestURL,
- 					)
--					time.Sleep(d)
-+					timer := time.NewTimer(d)
-+					select {
-+					case <-ctx.Done():
-+						timer.Stop()
-+						return ctx.Err()
-+					case <-timer.C:
-+					}
- 					continue
- 				}
- 			}
-@@ -390,6 +400,12 @@ func (r *Room) JoinWithToken(url, token string, opts ...ConnectOption) error {
+@@ -561,6 +561,12 @@
  	return nil
  }
  
-+// Done closes after Disconnect finishes closing the peer connections and signaling.
++// Done closes after Disconnect finishes closing peer connections and signalling.
 +// Do not wait on it from an SDK or peer connection callback.
 +func (r *Room) Done() <-chan struct{} {
 +	return r.engine.done
@@ -320,91 +147,19 @@ index 5ce20a4..a79e38a 100644
  // Disconnect leaves the room, indicating the client initiated the disconnect.
  func (r *Room) Disconnect() {
  	r.DisconnectWithReason(livekit.DisconnectReason_CLIENT_INITIATED)
-diff --git a/transport.go b/transport.go
-index 7c2afe0..7377b7a 100644
---- a/transport.go
-+++ b/transport.go
-@@ -149,6 +149,12 @@ func NewPCTransport(params PCTransportParams) (*PCTransport, error) {
- 	} else if err := m.RegisterDefaultCodecs(); err != nil {
- 		return nil, err
- 	}
-+	dependencyDescriptorExtension := webrtc.RTPHeaderExtensionCapability{
-+		URI: "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension",
-+	}
-+	if err := m.RegisterHeaderExtension(dependencyDescriptorExtension, webrtc.RTPCodecTypeVideo); err != nil {
-+		return nil, err
-+	}
- 	audioLevelExtension := webrtc.RTPHeaderExtensionCapability{URI: sdp.AudioLevelURI}
- 	if err := m.RegisterHeaderExtension(audioLevelExtension, webrtc.RTPCodecTypeAudio); err != nil {
- 		return nil, err
-diff --git a/signalling/signaltransport_websocket.go b/signalling/signaltransport_websocket.go
-index 05988d7..0d56673 100644
 --- a/signalling/signaltransport_websocket.go
 +++ b/signalling/signaltransport_websocket.go
-@@ -230,11 +230,19 @@ func (s *signalTransportWebSocket) connect(
- 		return nil, err
- 	}
- 
-+	// DialContext only covers the handshake, not the initial signaling response.
-+	// Keep cancellation active until the response has arrived.
-+	stopCancel := context.AfterFunc(ctx, func() { _ = conn.Close() })
-+	defer stopCancel()
-+
+@@ -232,8 +232,12 @@
  	s.Close() // close previous conn, if any
  	s.conn.Store(conn)
  
- 	// server should send join as soon as connected
+-	// server should send join as soon as connected
++	// DialContext only covers the handshake, not the initial response.
++	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
  	res, err := s.readResponse()
-+	if ctx.Err() != nil {
++	if !stop() {
 +		return nil, ctx.Err()
 +	}
  	if err != nil {
  		return nil, err
  	}
-diff --git a/pkg/interceptor/nackgenerator.go b/pkg/interceptor/nackgenerator.go
---- a/pkg/interceptor/nackgenerator.go
-+++ b/pkg/interceptor/nackgenerator.go
-@@ -88,8 +88,8 @@ func (n *NackGeneratorInterceptor) BindRemoteStream(info *interceptor.StreamInfo,
- 	nackQueue := nack.NewNACKQueue(nack.NackQueueParamsDefault)
-+	nackQueue.SetRTT(70)
- 	n.lock.Lock()
- 	n.nackQueues[info.SSRC] = nackQueue
- 	n.lock.Unlock()
--	nackQueue.SetRTT(70)
- 	var (
- 		firstReceived bool
- 		highestSeq    uint16
-@@ -110,6 +110,8 @@ func (n *NackGeneratorInterceptor) BindRemoteStream(info *interceptor.StreamInfo,
- 			return 0, nil, err
- 		}
- 
-+		// SetRTT writes the same NackQueue from the RTCP reader.
-+		n.lock.Lock()
- 		if !firstReceived {
- 			firstReceived = true
- 			highestSeq = header.SequenceNumber
-@@ -123,7 +125,9 @@ func (n *NackGeneratorInterceptor) BindRemoteStream(info *interceptor.StreamInfo,
- 			}
- 		}
- 
--		if nacks, _ := nackQueue.Pairs(); len(nacks) > 0 {
-+		nacks, _ := nackQueue.Pairs()
-+		n.lock.Unlock()
-+		if len(nacks) > 0 {
- 			pkts := []rtcp.Packet{&rtcp.TransportLayerNack{
- 				SenderSSRC: ssrc,
- 				MediaSSRC:  ssrc,
-diff --git a/publication.go b/publication.go
---- a/publication.go
-+++ b/publication.go
-@@ -599,7 +599,9 @@ func (p *LocalTrackPublication) unpublish(transport *PCTransport) error {
- 		tracks = append(tracks, st)
- 	}
- 
--	tracks = append(tracks, p.backupCodecTrack)
-+	if p.backupCodecTrack != nil {
-+		tracks = append(tracks, p.backupCodecTrack)
-+	}
- 
- 	for _, st := range p.backupCodecTracksForSimulcast {
- 		tracks = append(tracks, st)

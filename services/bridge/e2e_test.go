@@ -582,11 +582,11 @@ func (h *e2eHarness) joinWith(sfu *e2eSFU, meeting, identity string, host bool, 
 	attrs := map[string]string{"vks_session_id": uuid.NewString(), "vks_is_host": strconv.FormatBool(host), "vks_default_microphone": "true", "vks_default_camera": "true", "vks_default_screen": "true"}
 	joinCtx, joinCancel := context.WithTimeout(ctx, 15*time.Second)
 	defer joinCancel()
-	options := append([]lksdk.ConnectOption{lksdk.WithAutoSubscribe(true), lksdk.WithDisableRegionDiscovery()}, opts...)
-	if err := c.Room.JoinWithTokenContext(joinCtx, sfu.URL, h.token(sfu, meeting, identity, attrs, "", false), options...); err != nil {
+	options := append([]lksdk.ConnectOption{lksdk.WithAutoSubscribe(true), lksdk.WithDisableRegionDiscovery(), lksdk.WithConnectTimeout(15 * time.Second)}, opts...)
+	if err := c.Room.JoinWithContextAndToken(joinCtx, sfu.URL, h.token(sfu, meeting, identity, attrs, "", false), options...); err != nil {
 		h.t.Fatalf("join %s at %s: %v", identity, sfu.ID, err)
 	}
-	if err := c.Room.LocalParticipant.EnsurePublisherConnected(); err != nil {
+	if err := c.Room.LocalParticipant.EnsurePublisherConnected(joinCtx); err != nil {
 		h.t.Fatalf("publisher %s: %v", identity, err)
 	}
 	return c

@@ -13,6 +13,7 @@ import (
 	"sync"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/nack"
@@ -381,7 +382,11 @@ func TestMetricsCountsRealNACKResponderRetransmissions(t *testing.T) {
 						key := metricsTestSeries{"outgoing", network}
 						want := map[metricsTestSeries]uint64{key: 112}
 						metricsTestWant(t, m, want)
-						for _, sequence := range []uint16{packet.SequenceNumber, packet.SequenceNumber, packet.SequenceNumber + 1} {
+						for i, sequence := range []uint16{packet.SequenceNumber, packet.SequenceNumber, packet.SequenceNumber + 1} {
+							if i == 1 {
+								// Pion suppresses repeat NACKs for RTT + 5 ms (no RTT samples here).
+								time.Sleep(10 * time.Millisecond)
+							}
 							nackWire, err := rtcp.Marshal([]rtcp.Packet{&rtcp.TransportLayerNack{
 								SenderSSRC: 2001, MediaSSRC: info.SSRC,
 								Nacks: []rtcp.NackPair{{PacketID: sequence}},

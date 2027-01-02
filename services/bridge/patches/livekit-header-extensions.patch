@@ -1,23 +1,22 @@
-diff --git a/localtrack.go b/localtrack.go
 --- a/localtrack.go
 +++ b/localtrack.go
-@@ -19,6 +19,7 @@
- 	"errors"
+@@ -20,6 +20,7 @@
+ 	"fmt"
  	"io"
  	"math/rand"
 +	"slices"
  	"strings"
  	"sync"
  	"time"
-@@ -64,6 +65,7 @@
- 	rtpTrack         *webrtc.TrackLocalStaticRTP
- 	ssrc             webrtc.SSRC
- 	ssrcAcked        bool
-+	headerExtensions []webrtc.RTPHeaderExtensionParameter
- 	clockRate        float64
- 	bound            atomic.Bool
- 	lock             sync.RWMutex
-@@ -189,6 +191,14 @@
+@@ -67,6 +68,7 @@
+ 	rtpTrack                 *webrtc.TrackLocalStaticRTP
+ 	ssrc                     webrtc.SSRC
+ 	ssrcAcked                bool
++	headerExtensions         []webrtc.RTPHeaderExtensionParameter
+ 	clockRate                float64
+ 	bound                    atomic.Bool
+ 	lock                     sync.RWMutex
+@@ -207,6 +209,14 @@
  	return s.bound.Load()
  }
  
@@ -32,7 +31,7 @@ diff --git a/localtrack.go b/localtrack.go
  // Bind is an interface for TrackLocal, not for external consumption.
  func (s *LocalTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
  	codec, err := s.rtpTrack.Bind(t)
-@@ -204,7 +214,8 @@
+@@ -222,7 +232,8 @@
  	s.lock.Lock()
  	s.ssrcAcked = false
  	s.ssrc = t.SSRC()
@@ -42,7 +41,7 @@ diff --git a/localtrack.go b/localtrack.go
  		if ext.URI == sdp.AudioLevelURI {
  			s.audioLevelID = uint8(ext.ID)
  		}
-@@ -253,6 +264,7 @@
+@@ -274,6 +285,7 @@
  	provider := s.provider
  	onUnbind := s.onUnbind
  	s.bound.Store(false)
@@ -50,3 +49,18 @@ diff --git a/localtrack.go b/localtrack.go
  	cancel := s.cancelWrite
  	s.lock.Unlock()
  
+--- a/transport.go
++++ b/transport.go
+@@ -162,6 +162,12 @@
+ 	} else if err := m.RegisterDefaultCodecs(); err != nil {
+ 		return nil, err
+ 	}
++	dependencyDescriptorExtension := webrtc.RTPHeaderExtensionCapability{
++		URI: "https://aomediacodec.github.io/av1-rtp-spec/#dependency-descriptor-rtp-header-extension",
++	}
++	if err := m.RegisterHeaderExtension(dependencyDescriptorExtension, webrtc.RTPCodecTypeVideo); err != nil {
++		return nil, err
++	}
+ 	audioLevelExtension := webrtc.RTPHeaderExtensionCapability{URI: sdp.AudioLevelURI}
+ 	if err := m.RegisterHeaderExtension(audioLevelExtension, webrtc.RTPCodecTypeAudio); err != nil {
+ 		return nil, err
