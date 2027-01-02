@@ -15,6 +15,8 @@ import (
 	"time"
 
 	"dipl/bridge/pb"
+	"dipl/bridge/pkg/metrics"
+	"github.com/pion/interceptor"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -27,12 +29,15 @@ func main() {
 	}
 }
 
-func (m *metrics) run(ctx context.Context, spec linkSpec, connected func(), fail func(error)) {
-	s := newSession(ctx, spec, fail)
-	defer s.close()
-	local, remote := newFeedbackRouter(), newFeedbackRouter()
-	if s.connect(m.factories("local", local), m.factories(spec.network, remote)) {
-		s.media(local, remote, connected)
+func sessionInterceptors(m *metrics.Metrics, network string, feedback *feedbackRouter) []interceptor.Factory {
+	// Счётчик ставим до NACK responder SDK, чтобы учитывать повторные передачи.
+	switch network {
+	case "local":
+		return []interceptor.Factory{feedback}
+	case "internal":
+		return []interceptor.Factory{&m.Internal, feedback}
+	default:
+		return []interceptor.Factory{&m.External, feedback}
 	}
 }
 
@@ -72,7 +77,7 @@ func serverTLS(certPath, keyPath, caPath string) (*tls.Config, error) {
 	return &tls.Config{MinVersion: tls.VersionTLS12, Certificates: []tls.Certificate{cert}, ClientCAs: pool, ClientAuth: tls.RequireAndVerifyClientCert}, nil
 }
 
-func (s *service) httpHandler(m *metrics) http.Handler {
+func (s *service) httpHandler(m *metrics.Metrics) http.Handler {
 	mux := http.NewServeMux()
 	mux.Handle("GET /metrics", m)
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, _ *http.Request) {
@@ -89,7 +94,7 @@ func (s *service) httpHandler(m *metrics) http.Handler {
 }
 
 func serve(ctx context.Context) error {
-	m := newMetrics()
+	m := metrics.New()
 	for _, key := range []string{"NODE_ID", "LIVEKIT_URL", "GRPC_ADDR", "HTTP_ADDR", "TLS_CERT_FILE", "TLS_KEY_FILE", "TLS_CA_FILE"} {
 		if os.Getenv(key) == "" {
 			return errors.New("missing " + key)
@@ -116,7 +121,15 @@ func serve(ctx context.Context) error {
 		return errors.New("cannot listen on HTTP_ADDR")
 	}
 	defer httpListener.Close()
-	s := newService(node, url, m.run)
+	run := func(ctx context.Context, spec linkSpec, connected func(), fail func(error)) {
+		session := newSession(ctx, spec, fail)
+		defer session.close()
+		local, remote := newFeedbackRouter(), newFeedbackRouter()
+		if session.connect(sessionInterceptors(m, "local", local), sessionInterceptors(m, spec.network, remote)) {
+			session.media(local, remote, connected)
+		}
+	}
+	s := newService(node, url, run)
 	rpc := grpc.NewServer(grpc.Creds(credentials.NewTLS(cfg)))
 	pb.RegisterBridgeServiceServer(rpc, s)
 	h := &http.Server{Handler: s.httpHandler(m), ReadHeaderTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}

@@ -15,6 +15,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"dipl/bridge/pkg/metrics"
 	"github.com/pion/interceptor"
 	"github.com/pion/interceptor/pkg/nack"
 	"github.com/pion/rtcp"
@@ -26,7 +27,7 @@ type metricsTestSeries struct {
 	network   string
 }
 
-func metricsTestSnapshot(t *testing.T, m *metrics) map[metricsTestSeries]uint64 {
+func metricsTestSnapshot(t *testing.T, m *metrics.Metrics) map[metricsTestSeries]uint64 {
 	t.Helper()
 	response := httptest.NewRecorder()
 	m.ServeHTTP(response, httptest.NewRequest("GET", "/metrics", nil))
@@ -67,7 +68,7 @@ func metricsTestSnapshot(t *testing.T, m *metrics) map[metricsTestSeries]uint64 
 	return got
 }
 
-func metricsTestWant(t *testing.T, m *metrics, nonzero map[metricsTestSeries]uint64) {
+func metricsTestWant(t *testing.T, m *metrics.Metrics, nonzero map[metricsTestSeries]uint64) {
 	t.Helper()
 	want := make(map[metricsTestSeries]uint64, 4)
 	for _, direction := range []string{"incoming", "outgoing"} {
@@ -81,9 +82,9 @@ func metricsTestWant(t *testing.T, m *metrics, nonzero map[metricsTestSeries]uin
 	}
 }
 
-func metricsTestChain(t *testing.T, m *metrics, network, pc string, extra ...interceptor.Factory) interceptor.Interceptor {
+func metricsTestChain(t *testing.T, m *metrics.Metrics, network, pc string, extra ...interceptor.Factory) interceptor.Interceptor {
 	t.Helper()
-	return metricsTestBuild(t, append(m.factories(network, newFeedbackRouter()), extra...), pc)
+	return metricsTestBuild(t, append(sessionInterceptors(m, network, newFeedbackRouter()), extra...), pc)
 }
 
 func metricsTestBuild(t *testing.T, factories []interceptor.Factory, pc string) interceptor.Interceptor {
@@ -132,7 +133,7 @@ func TestMetricsOutgoingCountsPlainRTPAfterSuccessfulWrite(t *testing.T) {
 		{name: "positive result with error", payload: 100, result: 128, err: writeErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := newMetrics()
+			m := metrics.New()
 			chain := metricsTestChain(t, m, "internal", "publisher")
 			packet := metricsTestPacket(tc.payload)
 			packet.Padding, packet.Header.PaddingSize = tc.padding != 0, tc.padding
@@ -181,7 +182,7 @@ func TestMetricsIncomingCountsSuccessfulReadLengthBeforeRTXUnpacking(t *testing.
 		{name: "positive result with error", payload: 100, err: readErr},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			m := newMetrics()
+			m := metrics.New()
 			chain := metricsTestChain(t, m, "external", "subscriber")
 			packet := metricsTestPacket(tc.payload)
 			packet.Padding, packet.Header.PaddingSize = tc.padding != 0, tc.padding
@@ -214,10 +215,10 @@ func TestMetricsIncomingCountsSuccessfulReadLengthBeforeRTXUnpacking(t *testing.
 }
 
 func TestMetricsSharesBothPCsButSeparatesNetworkAndLocal(t *testing.T) {
-	m := newMetrics()
+	m := metrics.New()
 	want := make(map[metricsTestSeries]uint64)
 	for _, network := range []string{"local", "internal", "external"} {
-		factories := m.factories(network, newFeedbackRouter())
+		factories := sessionInterceptors(m, network, newFeedbackRouter())
 		for _, pc := range []string{"publisher", "subscriber"} {
 			chain := metricsTestBuild(t, factories, pc)
 			info := &interceptor.StreamInfo{ID: pc, SSRC: 1001}
@@ -267,10 +268,10 @@ func TestMetricsSharesBothPCsButSeparatesNetworkAndLocal(t *testing.T) {
 }
 
 func TestMetricsConcurrentPCReadsAndWrites(t *testing.T) {
-	m := newMetrics()
+	m := metrics.New()
 	var workers sync.WaitGroup
 	for _, network := range []string{"internal", "external"} {
-		factories := m.factories(network, newFeedbackRouter())
+		factories := sessionInterceptors(m, network, newFeedbackRouter())
 		for _, pc := range []string{"publisher", "subscriber"} {
 			chain := metricsTestBuild(t, factories, pc)
 			packet := metricsTestPacket(100)
@@ -308,7 +309,7 @@ func TestMetricsIgnoresRTCP(t *testing.T) {
 	for _, network := range []string{"local", "internal", "external"} {
 		for _, pc := range []string{"publisher", "subscriber"} {
 			t.Run(network+"/"+pc, func(t *testing.T) {
-				m := newMetrics()
+				m := metrics.New()
 				chain := metricsTestChain(t, m, network, pc)
 				packets := []rtcp.Packet{
 					&rtcp.PictureLossIndication{SenderSSRC: 99, MediaSSRC: 1001},
@@ -346,7 +347,7 @@ func TestMetricsCountsRealNACKResponderRetransmissions(t *testing.T) {
 			for _, rtx := range []bool{false, true} {
 				t.Run(fmt.Sprintf("%s/%s/RTX=%t", network, pc, rtx), func(t *testing.T) {
 					synctest.Test(t, func(t *testing.T) {
-						m := newMetrics()
+						m := metrics.New()
 						responder, err := nack.NewResponderInterceptor()
 						if err != nil {
 							t.Fatal(err)

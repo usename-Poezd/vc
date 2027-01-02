@@ -3,6 +3,7 @@ WORKDIR /src
 COPY go.mod go.sum bridge-go.sh *.go ./
 COPY patches/ patches/
 COPY internal/ internal/
+COPY pkg/ pkg/
 COPY pb/ pb/
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 sh bridge-go.sh build -trimpath -buildvcs=false -o /bridge .

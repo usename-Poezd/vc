@@ -14,10 +14,13 @@ import (
 	"sync/atomic"
 	"time"
 
+	"dipl/bridge/pkg/metrics"
+
 	"github.com/go-logr/logr"
 	"github.com/livekit/protocol/livekit"
 	"github.com/livekit/protocol/logger"
 	lksdk "github.com/livekit/server-sdk-go/v2"
+	"github.com/pion/interceptor"
 	"github.com/pion/rtcp"
 	"github.com/pion/rtp"
 	"github.com/pion/sdp/v3"
@@ -113,7 +116,8 @@ func (s *Session) Err() error {
 
 // Успех Connect означает готовность обоих транспортов.
 // Начало RTP и синхронизация участников не входят в условие CONNECTED.
-func (s *Session) Connect(localURL, localToken, remoteURL, remoteToken string) error {
+// traffic учитывает только remote; nil отключает учёт трафика.
+func (s *Session) Connect(localURL, localToken, remoteURL, remoteToken string, traffic *metrics.Traffic) error {
 	if err := s.Err(); err != nil {
 		return err
 	}
@@ -123,10 +127,10 @@ func (s *Session) Connect(localURL, localToken, remoteURL, remoteToken string) e
 	defer cancel()
 	g, ctx := errgroup.WithContext(startup)
 	g.Go(func() error {
-		return s.local.Connect(ctx, localURL, localToken, s.remote, s)
+		return s.local.Connect(ctx, localURL, localToken, s.remote, s, nil)
 	})
 	g.Go(func() error {
-		return s.remote.Connect(ctx, remoteURL, remoteToken, s.local, s)
+		return s.remote.Connect(ctx, remoteURL, remoteToken, s.local, s, traffic)
 	})
 
 	err := g.Wait()
@@ -187,7 +191,7 @@ func sourceIdentity(self string, sender *lksdk.RemoteParticipant, pub *lksdk.Rem
 // Долгоживущие маршруты получают родительский контекст сессии.
 func (c *Connection) Connect(
 	ctx context.Context, url, token string,
-	dst *Connection, s *Session,
+	dst *Connection, s *Session, traffic *metrics.Traffic,
 ) error {
 	fail := s.cancel
 	// 1. Регистрируем обработчики до входа в комнату.
@@ -316,10 +320,16 @@ func (c *Connection) Connect(
 	})
 
 	// 3. Входим в комнату без автоматической подписки на треки.
+	var interceptors []interceptor.Factory
+	if traffic != nil {
+		interceptors = []interceptor.Factory{traffic}
+	}
 	err := c.room.JoinWithContextAndToken(ctx, url, token,
 		lksdk.WithConnectTimeout(15*time.Second),
 		lksdk.WithAutoSubscribe(false),
 		lksdk.WithDisableRegionDiscovery(),
+		lksdk.WithInterceptors(interceptors),
+		lksdk.WithIncludeDefaultInterceptors(true),
 	)
 	if err != nil {
 		return err

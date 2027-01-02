@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"dipl/bridge/pb"
+	"dipl/bridge/pkg/metrics"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -139,7 +140,7 @@ func TestBridgeMutualTLS(t *testing.T) {
 func TestHTTPHealthAndLifetime(t *testing.T) {
 	s, runner, instance := serviceTestNew(t, true)
 	s.setReady(false)
-	h := s.httpHandler(newMetrics())
+	h := s.httpHandler(metrics.New())
 	get := func(path string, code int) string {
 		t.Helper()
 		w := httptest.NewRecorder()
