@@ -1,0 +1,52 @@
+diff --git a/localtrack.go b/localtrack.go
+--- a/localtrack.go
++++ b/localtrack.go
+@@ -19,6 +19,7 @@
+ 	"errors"
+ 	"io"
+ 	"math/rand"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -64,6 +65,7 @@
+ 	rtpTrack         *webrtc.TrackLocalStaticRTP
+ 	ssrc             webrtc.SSRC
+ 	ssrcAcked        bool
++	headerExtensions []webrtc.RTPHeaderExtensionParameter
+ 	clockRate        float64
+ 	bound            atomic.Bool
+ 	lock             sync.RWMutex
+@@ -189,6 +191,14 @@
+ 	return s.bound.Load()
+ }
+ 
++// HeaderExtensions returns a snapshot of the negotiated RTP header extensions.
++// It returns nil while the track is unbound.
++func (s *LocalTrack) HeaderExtensions() []webrtc.RTPHeaderExtensionParameter {
++	s.lock.RLock()
++	defer s.lock.RUnlock()
++	return slices.Clone(s.headerExtensions)
++}
++
+ // Bind is an interface for TrackLocal, not for external consumption.
+ func (s *LocalTrack) Bind(t webrtc.TrackLocalContext) (webrtc.RTPCodecParameters, error) {
+ 	codec, err := s.rtpTrack.Bind(t)
+@@ -204,7 +214,8 @@
+ 	s.lock.Lock()
+ 	s.ssrcAcked = false
+ 	s.ssrc = t.SSRC()
+-	for _, ext := range t.HeaderExtensions() {
++	s.headerExtensions = slices.Clone(t.HeaderExtensions())
++	for _, ext := range s.headerExtensions {
+ 		if ext.URI == sdp.AudioLevelURI {
+ 			s.audioLevelID = uint8(ext.ID)
+ 		}
+@@ -253,6 +264,7 @@
+ 	provider := s.provider
+ 	onUnbind := s.onUnbind
+ 	s.bound.Store(false)
++	s.headerExtensions = nil
+ 	cancel := s.cancelWrite
+ 	s.lock.Unlock()
+ 

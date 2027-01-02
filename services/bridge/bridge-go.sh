@@ -19,7 +19,7 @@ grep -Fq "\"Sum\": \"$sum\"" source.json || {
 }
 cp -R "$(go env GOMODCACHE)/$module" sdk
 chmod -R u+w sdk
-(cd sdk && git apply --no-index "$root/livekit.patch")
+(cd sdk && git apply --no-index "$root/patches/livekit.patch")
 cd "$root"
 cp go.mod "$work/bridge.mod"
 cp go.sum "$work/bridge.sum"

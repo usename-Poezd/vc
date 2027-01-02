@@ -1,6 +1,7 @@
 FROM golang:1.26.12-bookworm@sha256:3b99e9aac875be108f84977411858dff8155b1ee26f154a4c025139f7b3353ff AS build
 WORKDIR /src
-COPY go.mod go.sum bridge-go.sh livekit.patch *.go ./
+COPY go.mod go.sum bridge-go.sh *.go ./
+COPY patches/livekit.patch patches/
 COPY pb/ pb/
 RUN --mount=type=cache,target=/go/pkg/mod --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 sh bridge-go.sh build -trimpath -buildvcs=false -o /bridge .

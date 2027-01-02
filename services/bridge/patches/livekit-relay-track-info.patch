@@ -1,0 +1,234 @@
+diff --git a/localtrackoptions.go b/localtrackoptions.go
+--- a/localtrackoptions.go
++++ b/localtrackoptions.go
+@@ -1,6 +1,13 @@
+ package lksdk
+ 
+-import "github.com/pion/webrtc/v4"
++import (
++	"slices"
++	"strings"
++
++	"github.com/livekit/protocol/livekit"
++	"github.com/pion/webrtc/v4"
++	"google.golang.org/protobuf/proto"
++)
+ 
+ type TrackLocalWithCodec interface {
+ 	webrtc.TrackLocal
+@@ -9,6 +16,7 @@
+ 
+ type LocalTrackPublishOptions struct {
+ 	backupCodecTrack TrackLocalWithCodec
++	relayTrackInfo   *livekit.TrackInfo
+ 	// backup codec tracks for simulcast track
+ 	backupCodecTracks []*LocalTrack
+ }
+@@ -26,3 +34,82 @@
+ 		opts.backupCodecTracks = backupCodecTracks
+ 	}
+ }
++
++// WithRelayTrackInfo preserves source media metadata for a single relayed
++// RTP track. Name, Source and Stream still come from TrackPublicationOptions;
++// the destination transport owns all track IDs and RTP identifiers.
++func WithRelayTrackInfo(info *livekit.TrackInfo) LocalTrackPublishOption {
++	return func(opts *LocalTrackPublishOptions) {
++		opts.relayTrackInfo = info
++	}
++}
++
++// applyRelayTrackInfo changes only the source metadata of the new request.
++func (opts *LocalTrackPublishOptions) applyRelayTrackInfo(req *livekit.AddTrackRequest, mimeType string) {
++	info := opts.relayTrackInfo
++	if info == nil {
++		return
++	}
++
++	req.Width, req.Height = info.Width, info.Height
++	req.Stereo, req.DisableDtx, req.DisableRed = info.Stereo, info.DisableDtx, info.DisableRed
++	req.Muted, req.Encryption = info.Muted, info.Encryption
++	req.AudioFeatures = slices.Clone(info.AudioFeatures)
++	req.BackupCodecPolicy = info.BackupCodecPolicy
++	if req.Type != livekit.TrackType_VIDEO {
++		return
++	}
++
++	// Legacy layers only describe the primary codec, never a different codec.
++	var layers []*livekit.VideoLayer
++	if info.MimeType == "" || strings.EqualFold(info.MimeType, mimeType) {
++		layers = info.Layers
++	}
++	mode := livekit.VideoLayer_MODE_UNUSED
++	for _, codec := range info.Codecs {
++		if strings.EqualFold(codec.GetMimeType(), mimeType) {
++			mode = codec.VideoLayerMode
++			if len(codec.Layers) != 0 {
++				layers = codec.Layers
++			}
++			break
++		}
++	}
++
++	req.Layers = nil
++	if mode == livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM {
++		// SVC: all spatial layers are carried in the same RTP stream.
++		for _, original := range layers {
++			if original == nil {
++				continue
++			}
++			layer := proto.CloneOf(original)
++			layer.Ssrc, layer.RepairSsrc, layer.Rid = 0, 0, ""
++			req.Layers = append(req.Layers, layer)
++		}
++	} else {
++		// A single TrackLocal cannot publish multiple independent simulcast streams.
++		// Bridge requests HIGH; report only the highest declared layer of this codec.
++		var highest *livekit.VideoLayer
++		for _, layer := range layers {
++			if layer == nil || layer.Quality == livekit.VideoQuality_OFF {
++				continue
++			}
++			if highest == nil || layer.Quality > highest.Quality ||
++				(layer.Quality == highest.Quality && uint64(layer.Width)*uint64(layer.Height) > uint64(highest.Width)*uint64(highest.Height)) {
++				highest = layer
++			}
++		}
++		if highest != nil {
++			layer := proto.CloneOf(highest)
++			layer.Ssrc, layer.RepairSsrc, layer.Rid = 0, 0, ""
++			layer.Quality, layer.SpatialLayer = livekit.VideoQuality_HIGH, 0
++			req.Layers = []*livekit.VideoLayer{layer}
++		}
++	}
++
++	// One output CID, one actual codec; never copy source CID, MID or SSRC.
++	req.SimulcastCodecs = []*livekit.SimulcastCodec{{
++		Codec: mimeType, Cid: req.Cid, Layers: req.Layers, VideoLayerMode: mode,
++	}}
++}
+diff --git a/localparticipant.go b/localparticipant.go
+--- a/localparticipant.go
++++ b/localparticipant.go
+@@ -78,6 +78,14 @@
+ 	for _, opt := range pubOpts {
+ 		opt(pubOptions)
+ 	}
++	if pubOptions.relayTrackInfo != nil {
++		if pubOptions.backupCodecTrack != nil {
++			return nil, fmt.Errorf("relay track info cannot be combined with a backup codec track")
++		}
++		if codecTrack, ok := track.(TrackLocalWithCodec); !ok || codecTrack.Codec().MimeType == "" {
++			return nil, ErrMissingPrimaryCodec
++		}
++	}
+ 	if pubOptions.backupCodecTrack != nil {
+ 		if _, ok := track.(TrackLocalWithCodec); !ok {
+ 			return nil, ErrMissingPrimaryCodec
+@@ -187,11 +195,7 @@
+ 			p.log.Warnw("backup codec publication with encryption is not supported, ignoring backup codec", nil)
+ 		}
+ 	}
+-	if configurable, ok := track.(interface {
+-		ConfigurePublication(*livekit.AddTrackRequest)
+-	}); ok {
+-		configurable.ConfigurePublication(req)
+-	}
++	pubOptions.applyRelayTrackInfo(req, primaryCodec.MimeType)
+ 	if err := p.engine.SendAddTrack(req); err != nil {
+ 		return nil, err
+ 	}
+diff --git a/relaytrackinfo_test.go b/relaytrackinfo_test.go
+new file mode 100644
+--- /dev/null
++++ b/relaytrackinfo_test.go
+@@ -0,0 +1,89 @@
++package lksdk
++
++import (
++	"github.com/livekit/protocol/livekit"
++	"github.com/pion/webrtc/v4"
++	"google.golang.org/protobuf/proto"
++	"testing"
++)
++
++func TestRelayTrackInfoSVC(t *testing.T) {
++	info := &livekit.TrackInfo{
++		Sid: "source-sid", Mid: "source-mid", Name: "old-name", Stream: "old-stream",
++		Source: livekit.TrackSource_CAMERA, Width: 1280, Height: 720,
++		Muted: true, Stereo: true, DisableDtx: true, DisableRed: true,
++		Encryption: livekit.Encryption_CUSTOM, BackupCodecPolicy: livekit.BackupCodecPolicy_REGRESSION,
++		AudioFeatures: []livekit.AudioTrackFeature{livekit.AudioTrackFeature_TF_STEREO},
++		MimeType:      webrtc.MimeTypeVP8,
++		Layers:        []*livekit.VideoLayer{{Width: 42}},
++		Codecs: []*livekit.SimulcastCodecInfo{
++			{MimeType: webrtc.MimeTypeVP8, Layers: []*livekit.VideoLayer{{Width: 42}}},
++			{MimeType: "VIDEO/VP9", Cid: "old-cid", Mid: "old-mid",
++				VideoLayerMode: livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM,
++				Layers: []*livekit.VideoLayer{
++					{Quality: livekit.VideoQuality_LOW, Width: 320, Height: 180, Ssrc: 77, RepairSsrc: 88, Rid: "old", SpatialLayer: 0},
++					{Quality: livekit.VideoQuality_MEDIUM, Width: 640, Height: 360, Ssrc: 77, SpatialLayer: 1},
++					{Quality: livekit.VideoQuality_HIGH, Width: 1280, Height: 720, Ssrc: 77, SpatialLayer: 2},
++				}},
++		},
++	}
++	before := proto.CloneOf(info)
++	var opts LocalTrackPublishOptions
++	WithRelayTrackInfo(info)(&opts)
++	req := &livekit.AddTrackRequest{Cid: "new-cid", Name: "alice", Stream: "alice/camera", Source: info.Source, Type: livekit.TrackType_VIDEO}
++	opts.applyRelayTrackInfo(req, webrtc.MimeTypeVP9)
++	if req.Cid != "new-cid" || req.Sid != "" || req.Name != "alice" || req.Stream != "alice/camera" || req.Source != info.Source ||
++		req.Width != info.Width || req.Height != info.Height || !req.Muted || !req.Stereo || !req.DisableDtx || !req.DisableRed ||
++		req.Encryption != info.Encryption || req.BackupCodecPolicy != info.BackupCodecPolicy || len(req.AudioFeatures) != 1 {
++		t.Fatalf("wrong metadata: %v", req)
++	}
++	if len(req.SimulcastCodecs) != 1 || req.SimulcastCodecs[0].Codec != webrtc.MimeTypeVP9 ||
++		req.SimulcastCodecs[0].Cid != "new-cid" || req.SimulcastCodecs[0].VideoLayerMode != livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM || len(req.Layers) != 3 {
++		t.Fatalf("wrong codec/layers: %v", req)
++	}
++	for i, layer := range req.Layers {
++		if layer.Ssrc != 0 || layer.RepairSsrc != 0 || layer.Rid != "" || layer.SpatialLayer != int32(i) || layer.Width != info.Codecs[1].Layers[i].Width {
++			t.Fatalf("wrong layer: %v", layer)
++		}
++	}
++	req.Layers[0].Width = 1
++	req.AudioFeatures[0] = livekit.AudioTrackFeature_TF_NO_DTX
++	if !proto.Equal(before, info) {
++		t.Fatal("modified original TrackInfo")
++	}
++}
++
++func TestRelayTrackInfoSimulcastSingleStream(t *testing.T) {
++	info := &livekit.TrackInfo{MimeType: webrtc.MimeTypeVP8, Codecs: []*livekit.SimulcastCodecInfo{{
++		MimeType: webrtc.MimeTypeVP8, VideoLayerMode: livekit.VideoLayer_ONE_SPATIAL_LAYER_PER_STREAM,
++		Layers: []*livekit.VideoLayer{
++			{Quality: livekit.VideoQuality_LOW, Width: 320, Height: 180, Ssrc: 1, Rid: "q"},
++			{Quality: livekit.VideoQuality_HIGH, Width: 1280, Height: 720, Ssrc: 2, Rid: "f", SpatialLayer: 2},
++		},
++	}}}
++	var opts LocalTrackPublishOptions
++	WithRelayTrackInfo(info)(&opts)
++	req := &livekit.AddTrackRequest{Cid: "new", Type: livekit.TrackType_VIDEO}
++	opts.applyRelayTrackInfo(req, webrtc.MimeTypeVP8)
++	if len(req.Layers) != 1 || req.Layers[0].Width != 1280 || req.Layers[0].Quality != livekit.VideoQuality_HIGH ||
++		req.Layers[0].SpatialLayer != 0 || req.Layers[0].Ssrc != 0 || req.Layers[0].Rid != "" || len(req.SimulcastCodecs) != 1 {
++		t.Fatalf("advertised streams not published: %v", req)
++	}
++}
++func TestRelayTrackInfoEmptyAndOtherCodec(t *testing.T) {
++	info := &livekit.TrackInfo{MimeType: webrtc.MimeTypeVP8, Layers: []*livekit.VideoLayer{{Width: 42}}, Codecs: []*livekit.SimulcastCodecInfo{
++		{MimeType: webrtc.MimeTypeVP9, VideoLayerMode: livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM},
++	}}
++	var opts LocalTrackPublishOptions
++	WithRelayTrackInfo(info)(&opts)
++	req := &livekit.AddTrackRequest{Cid: "new", Type: livekit.TrackType_VIDEO}
++	opts.applyRelayTrackInfo(req, webrtc.MimeTypeVP9)
++	if len(req.SimulcastCodecs) != 1 || req.SimulcastCodecs[0].VideoLayerMode != livekit.VideoLayer_MULTIPLE_SPATIAL_LAYERS_PER_STREAM || len(req.Layers) != 0 {
++		t.Fatalf("lost mode or advertised another codec's layers: %v", req)
++	}
++	audio := &livekit.AddTrackRequest{Type: livekit.TrackType_AUDIO, Cid: "audio"}
++	opts.applyRelayTrackInfo(audio, webrtc.MimeTypeOpus)
++	if len(audio.SimulcastCodecs) != 0 || len(audio.Layers) != 0 {
++		t.Fatal("audio got video layers")
++	}
++}
