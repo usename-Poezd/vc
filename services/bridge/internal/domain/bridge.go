@@ -507,12 +507,15 @@ func (r *Route) Run() error {
 	out.mu.Unlock()
 	r.SyncMute()
 
-	// Прерываем заблокированный ReadRTP при отмене маршрута или всей сессии.
+	// Прерываем заблокированный Read при отмене маршрута или всей сессии.
 	stop := context.AfterFunc(r.ctx, func() {
 		_ = in.track.SetReadDeadline(time.Now())
 	})
 	defer stop()
 
+	// Буфер и пакет переиспользуем до конца маршрута.
+	var buf [1500]byte // Стандартный ReceiveMTU Pion.
+	var packet rtp.Packet
 	// Отдельный буфер позволяет менять ID местами, не затирая входные данные.
 	var rewritten [2]rtp.Extension
 	for {
@@ -522,13 +525,17 @@ func (r *Route) Run() error {
 		default:
 		}
 
-		packet, _, err := in.track.ReadRTP()
+		n, _, err := in.track.Read(buf[:])
 		if err != nil {
 			return err
 		}
 		if err := r.ctx.Err(); err != nil {
 			return err
 		}
+		if err := packet.Unmarshal(buf[:n]); err != nil {
+			return err
+		}
+
 		out.mu.Lock()
 		ids := r.extensions
 		out.mu.Unlock()
@@ -561,9 +568,11 @@ func (r *Route) Run() error {
 			}
 		}
 
-		if err := track.WriteRTP(packet, nil); err != nil {
+		if err := track.WriteRTP(&packet, nil); err != nil {
 			return err
 		}
+		// Возвращаем входной срез расширений для следующего Unmarshal.
+		packet.Extensions = header.Extensions
 	}
 }
 
