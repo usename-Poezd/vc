@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 umask 077
+sh services/bridge/init-tls.sh
 # Не исполняем .env как shell-код и не меняем уже выданные пароли.
 tmp=$(mktemp .env.XXXXXX)
 trap 'rm -f "$tmp" "$tmp.ready"' EXIT

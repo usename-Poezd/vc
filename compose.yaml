@@ -13,16 +13,21 @@ services:
     networks: [media]
 
   bridge:
-    <<: *local-client
+    network_mode: !reset null
     extends: {file: compose.mr.yaml, service: bridge}
-    networks: [media, private]
-    depends_on: !override
-      livekit: {condition: service_healthy}
-      nats-init: {condition: service_completed_successfully}
+    build: ./services/bridge
+    networks: [media]
+    ports:
+      - "127.0.0.1:${MR_BRIDGE_GRPC_PORT:-9001}:9001"
+      - "127.0.0.1:${MR_BRIDGE_HTTP_PORT:-9090}:9090"
+    volumes: !override
+      - ./tls/bridge-local/bridge.crt:/tls/bridge.crt:ro
+      - ./tls/bridge-local/bridge.key:/tls/bridge.key:ro
+      - ./tls/bridge-local/api-ca.crt:/tls/api-ca.crt:ro
     environment:
       LIVEKIT_URL: ws://livekit:${MR_SIGNAL_PORT:-7880}
-      NATS_URL: nats://nats:4222
-      NATS_CA_FILE: ""
+      GRPC_ADDR: 0.0.0.0:9001
+      HTTP_ADDR: 0.0.0.0:9090
 
   node-agent:
     <<: *local-client

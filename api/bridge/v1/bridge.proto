@@ -1,0 +1,59 @@
+syntax = "proto3";
+
+package vc.bridge.v1;
+
+option go_package = "dipl/bridge/pb;pb";
+
+// Internal Go API -> Bridge. One process serves one MR.
+service BridgeService {
+  // Wait for transport and initial media. SFU synchronization is checked separately.
+  rpc Start(StartRequest) returns (Link);
+  // Only stop the exact link. A retry is safe.
+  rpc Stop(StopRequest) returns (StopResponse);
+  // Empty meeting_id lists current links for reconciliation.
+  rpc Inspect(InspectRequest) returns (InspectResponse);
+}
+
+message LinkRef {
+  string meeting_id = 1;
+  string link_id = 2;      // Unique UUID per attempt, stable across retries.
+  string instance_id = 3;  // Bridge process UUID returned by Inspect.
+}
+
+message StartRequest {
+  LinkRef ref = 1;
+  string remote_node_id = 2;
+  string remote_url = 3;
+  string local_token = 4;
+  string remote_token = 5;
+  int64 expires_at_unix = 6;  // Deadline to accept this attempt, not a call lease.
+}
+
+message StopRequest {
+  LinkRef ref = 1;
+}
+
+message StopResponse {}
+
+message InspectRequest {
+  string meeting_id = 1;
+}
+
+message InspectResponse {
+  string node_id = 1;
+  string instance_id = 2;
+  repeated Link links = 3;
+}
+
+message Link {
+  LinkRef ref = 1;
+  string remote_node_id = 2;
+  State state = 3;
+}
+
+enum State {
+  STATE_UNSPECIFIED = 0;
+  STATE_STARTING = 1;
+  STATE_CONNECTED = 2;
+  STATE_STOPPING = 3;
+}

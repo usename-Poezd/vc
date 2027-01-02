@@ -12,15 +12,11 @@ services:
       NATS_USER: '"${NATS_USER:?run make init}"'
       NATS_PASSWORD: '"${NATS_PASSWORD:?run make init}"'
       MR_NATS_NODE_PASSWORD: '"${MR_NATS_NODE_PASSWORD:?run make init}"'
-      MR_NATS_BRIDGE_PASSWORD: '"${MR_NATS_BRIDGE_PASSWORD:?run make init}"'
       NATS_RECORDER_PASSWORD: '"${NATS_RECORDER_PASSWORD:?run make init}"'
       # NATS получает готовые строки: внутри строк конфигурации подстановки нет.
       NATS_NODE_USER: '"node-${MR_ID:-mr-1}"'
       NATS_NODE_HEARTBEAT: '"$$KV.nodes.nodes.${MR_ID:-mr-1}"'
       NATS_NODE_INBOX: '"_INBOX.node-${MR_ID:-mr-1}.>"'
-      NATS_BRIDGE_USER: '"bridge-${MR_ID:-mr-1}"'
-      NATS_BRIDGE_STATUS: '"bridge.${MR_ID:-mr-1}.status"'
-      NATS_BRIDGE_COMMAND: '"bridge.${MR_ID:-mr-1}.cmd"'
     volumes:
       - nats_data:/data
     networks: [private]
